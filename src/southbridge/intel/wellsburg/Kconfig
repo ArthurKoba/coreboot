@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config SOUTHBRIDGE_INTEL_WELLSBURG
+	bool
+	select INTEL_DESCRIPTOR_MODE_CAPABLE
+	select HAVE_CF9_RESET

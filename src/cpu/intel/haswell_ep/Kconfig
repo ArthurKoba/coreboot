@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config CPU_INTEL_HASWELL_EP
+	bool
+	select ARCH_X86
+	select SSE2
+	select UDELAY_TSC
+	select TSC_MONOTONIC_TIMER
+	select CPU_INTEL_COMMON
+	select CPU_INTEL_COMMON_TIMEBASE
+	select SUPPORT_CPU_UCODE_IN_CBFS
+	select CPU_INTEL_FIRMWARE_INTERFACE_TABLE
+
+if CPU_INTEL_HASWELL_EP
+
+config DCACHE_RAM_BASE
+	default 0xfe100000
+
+config DCACHE_RAM_SIZE
+	default 0x100000
+
+config DCACHE_BSP_STACK_SIZE
+	default 0x20000
+
+config CPU_INTEL_NUM_FIT_ENTRIES
+	default 6
+
+endif

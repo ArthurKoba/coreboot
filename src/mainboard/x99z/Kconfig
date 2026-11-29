@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+if VENDOR_X99Z
+
+choice
+	prompt "Mainboard model"
+
+source "src/mainboard/x99z/*/Kconfig.name"
+
+endchoice
+
+source "src/mainboard/x99z/*/Kconfig"
+
+config MAINBOARD_VENDOR
+	default "X99Z"
+
+endif

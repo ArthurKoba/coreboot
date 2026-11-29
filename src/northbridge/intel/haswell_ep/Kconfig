@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config NORTHBRIDGE_INTEL_HASWELL_EP
+	bool
+	select CPU_INTEL_HASWELL_EP
+	select DRAM_SUPPORT_DDR4

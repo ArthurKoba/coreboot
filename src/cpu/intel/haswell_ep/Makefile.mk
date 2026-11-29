@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+bootblock-y += ../car/non-evict/cache_as_ram.S
+bootblock-y += ../car/bootblock.c
+bootblock-y += ../../x86/early_reset.S
+
+postcar-y += ../car/non-evict/exit_car.S
+
+subdirs-y += ../microcode
+cpu_microcode_bins += $(wildcard 3rdparty/intel-microcode/intel-ucode/06-3f-*)

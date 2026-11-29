@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config BOARD_X99Z_V500
+	bool "X99Z-V500 (pre-RAM development)"
+	help
+	  Experimental bootblock bring-up for this LGA2011-3 board.
+	  DRAM initialization and later stages are not implemented.
