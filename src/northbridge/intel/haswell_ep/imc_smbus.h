@@ -28,7 +28,29 @@ enum hswep_smbus_result {
 	HSWEP_SMBUS_PENDING,
 	HSWEP_SMBUS_ERROR,
 	HSWEP_SMBUS_UNAVAILABLE,
+	HSWEP_SMBUS_TIMEOUT,
 };
+
+/*
+ * Access to an independently qualified IMC configuration function.
+ * The caller owns the SMBus controller for the entire transaction.
+ * read32 returns UINT32_MAX when a register cannot be accessed.
+ */
+struct hswep_smbus_io {
+	void *ctx;
+	uint32_t (*read32)(void *ctx, unsigned int reg);
+	void (*write32)(void *ctx, unsigned int reg, uint32_t value);
+};
+
+/*
+ * Read one SPD byte with DTI 0xa using the already initialized controller.
+ * Do not change SMB_CNTL, timing, SPD page or write protection.
+ * A timeout or unavailable controller must abort subsequent transactions.
+ * On failure the output byte remains unchanged.
+ */
+enum hswep_smbus_result hswep_smbus_read_spd_byte(
+	const struct hswep_smbus_io *io, unsigned int segment, unsigned int slave,
+	uint8_t offset, uint8_t *data);
 
 /*
  * The caller must establish ECAM decoding and the IMC function's identity
