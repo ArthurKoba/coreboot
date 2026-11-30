@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <cpu/x86/post_code.h>
+#include <northbridge/intel/haswell_ep/early_fabric.h>
 
 .section .init, "ax", @progbits
 .code32
@@ -33,9 +34,15 @@
 bootblock_pre_c_board_init:
 	movl	$1, %eax
 	cpuid
-	andl	$0x0fff0ff0, %eax
-	cmpl	$0x000306f0, %eax
+	/* The pre-production stepping zero uses a different IIO layout.
+	 * Qualify the production CPU signatures supported by our microcode.
+	 */
+	andl	$0x0fff0fff, %eax
+	cmpl	$HSWEP_CPUID_306F2, %eax
+	je	.Lcpu_ok
+	cmpl	$HSWEP_CPUID_306F4, %eax
 	jne	.Lfailed
+.Lcpu_ok:
 	andl	$0x1220, %edx
 	cmpl	$0x1220, %edx
 	jne	.Lfailed

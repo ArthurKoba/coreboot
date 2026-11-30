@@ -8,9 +8,8 @@
 #define UBOX_BUS(bus, reg)	CFG(bus, 16, 7, reg)
 #define SAD(bus, reg)		CFG(bus, 15, 5, reg)
 #define IIO(reg)		CFG(HSWEP_IIO_BUS, 5, 0, reg)
-#define ECAM_FN(bus, dev, fn)	(HSWEP_ECAM_BASE + ((bus) << 20) + ((dev) << 15) + ((fn) << 12))
-#define IIO_ECAM		ECAM_FN(HSWEP_IIO_BUS, 5, 0)
-#define UBOX_ECAM		ECAM_FN(HSWEP_UNCORE_BUS, 16, 7)
+#define IIO_ECAM		HSWEP_ECAM_FN(HSWEP_IIO_BUS, 5, 0)
+#define UBOX_ECAM		HSWEP_ECAM_FN(HSWEP_UNCORE_BUS, 16, 7)
 
 /*
  * Experimental early routing fields, recovered from the observed
@@ -20,7 +19,6 @@
  */
 #define UBOX_NODE_CTRL_RAW	0x50
 #define UBOX_BOOT_STATE_RAW	0x5c
-#define UBOX_ECAM_CTRL_RAW	0xdc
 #define SAD_NODE_STRAP_RAW	0xf0
 #define SAD_NODE_MAP_RAW	0xf4
 #define SAD_ROUTE0_RAW		0xe0
@@ -28,13 +26,11 @@
 #define SAD_RANGE_LO_RAW	0x58
 #define SAD_RANGE_HI_RAW	0x5c
 #define SAD_BUS_GROUP_RAW	0xe4
-#define SAD_ECAM_CTRL_RAW	0xc0
 
 /* Four 64-bus allocation groups, with the local socket in group zero. */
 #define SAD_BUS_GROUP_PROFILE	0x006d2240
 #define SAD_RANGE_LO_PROFILE	0xff00007f
 #define SAD_RANGE_HI_PROFILE	0
-#define SAD_ECAM_PROFILE	(HSWEP_ECAM_BASE | 1)
 
 .section .init, "ax", @progbits
 .code32
@@ -102,7 +98,7 @@ hswep_early_fabric_init:
 	cfg_read UBOX_NODE(HSWEP_BOOTSTRAP_BUS, UBOX_CPUNODEID)
 	cmpl	$-1, %eax
 	je	.Lfailed
-	testl	$7, %eax
+	testl	$UBOX_CPUNODEID_MASK, %eax
 	jnz	.Lfailed
 	cfg_expect SAD(HSWEP_BOOTSTRAP_BUS, 0), HSWEP_SAD_ID
 	cfg_read SAD(HSWEP_BOOTSTRAP_BUS, SAD_NODE_STRAP_RAW)
@@ -156,7 +152,7 @@ hswep_early_fabric_init:
 	cfg_read UBOX_NODE(HSWEP_UNCORE_BUS, UBOX_CPUNODEID)
 	cmpl	$-1, %eax
 	je	.Lfailed
-	testl	$7, %eax
+	testl	$UBOX_CPUNODEID_MASK, %eax
 	jnz	.Lfailed
 	cfg_expect SAD(HSWEP_UNCORE_BUS, 0), HSWEP_SAD_ID
 	cfg_expect SAD(HSWEP_UNCORE_BUS, SAD_ECAM_CTRL_RAW), SAD_ECAM_PROFILE
@@ -178,43 +174,62 @@ hswep_early_fabric_init:
 	movl	(IIO_ECAM + IIO_CPUBUSNO), %eax
 	cmpl	$-1, %eax
 	je	.Lfailed
-	testl	$0x10000, %eax
-	jz	.Lprogram_iio
-	andl	$0x01ffffff, %eax
+	movl	%eax, %ebx
+	andl	$IIO_CPUBUSNO_MASK, %eax
 	cmpl	$HSWEP_IIO_BUSNO, %eax
-	jne	.Lfailed
-	jmp	.Lverify_iio
-
-.Lprogram_iio:
-	/* Program documented MMCFG address fields; retain reserved bits. */
+	je	.Lverify_iio
+	/* Only the documented reset values qualify an uninitialized IIO.
+	 * Check the entire tuple before the first IIO write.
+	 */
+	testl	%eax, %eax
+	jnz	.Lfailed
 	movl	(IIO_ECAM + IIO_MMCFG_BASE), %eax
 	cmpl	$-1, %eax
 	je	.Lfailed
-	andl	$0x03ffffff, %eax
-	orl	$HSWEP_ECAM_BASE, %eax
-	movl	%eax, (IIO_ECAM + IIO_MMCFG_BASE)
+	movl	%eax, %ecx
+	andl	$IIO_MMCFG_ADDR_MASK, %eax
+	cmpl	$IIO_MMCFG_RESET_BASE, %eax
+	jne	.Lfailed
 	movl	(IIO_ECAM + IIO_MMCFG_LIMIT), %eax
 	cmpl	$-1, %eax
 	je	.Lfailed
-	andl	$0x03ffffff, %eax
-	orl	$HSWEP_ECAM_LIMIT, %eax
-	movl	%eax, (IIO_ECAM + IIO_MMCFG_LIMIT)
+	movl	%eax, %edi
+	andl	$IIO_MMCFG_ADDR_MASK, %eax
+	cmpl	$IIO_MMCFG_RESET_LIMIT, %eax
+	jne	.Lfailed
+
+	/* Assign IIO bus numbers before programming its MMCFG window.
+	 * The processor's SAD decoder was qualified above.
+	 */
+	andl	$~IIO_CPUBUSNO_MASK, %ebx
+	orl	$HSWEP_IIO_BUSNO, %ebx
+	movl	%ebx, (IIO_ECAM + IIO_CPUBUSNO)
 	movl	(IIO_ECAM + IIO_CPUBUSNO), %eax
-	andl	$0xfe000000, %eax
-	orl	$HSWEP_IIO_BUSNO, %eax
-	movl	%eax, (IIO_ECAM + IIO_CPUBUSNO)
+	andl	$IIO_CPUBUSNO_MASK, %eax
+	cmpl	$HSWEP_IIO_BUSNO, %eax
+	jne	.Lfailed
+	andl	$~IIO_MMCFG_ADDR_MASK, %ecx
+	orl	$HSWEP_ECAM_BASE, %ecx
+	movl	%ecx, (IIO_ECAM + IIO_MMCFG_BASE)
+	movl	(IIO_ECAM + IIO_MMCFG_BASE), %eax
+	andl	$IIO_MMCFG_ADDR_MASK, %eax
+	cmpl	$HSWEP_ECAM_BASE, %eax
+	jne	.Lfailed
+	andl	$~IIO_MMCFG_ADDR_MASK, %edi
+	orl	$HSWEP_ECAM_LIMIT, %edi
+	movl	%edi, (IIO_ECAM + IIO_MMCFG_LIMIT)
 
 .Lverify_iio:
 	movl	(IIO_ECAM + IIO_CPUBUSNO), %eax
-	andl	$0x01ffffff, %eax
+	andl	$IIO_CPUBUSNO_MASK, %eax
 	cmpl	$HSWEP_IIO_BUSNO, %eax
 	jne	.Lfailed
 	movl	(IIO_ECAM + IIO_MMCFG_BASE), %eax
-	andl	$0xfc000000, %eax
+	andl	$IIO_MMCFG_ADDR_MASK, %eax
 	cmpl	$HSWEP_ECAM_BASE, %eax
 	jne	.Lfailed
 	movl	(IIO_ECAM + IIO_MMCFG_LIMIT), %eax
-	andl	$0xfc000000, %eax
+	andl	$IIO_MMCFG_ADDR_MASK, %eax
 	cmpl	$HSWEP_ECAM_LIMIT, %eax
 	jne	.Lfailed
 
