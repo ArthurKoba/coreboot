@@ -24,6 +24,7 @@
 .code32
 .global wellsburg_early_lpc_init
 wellsburg_early_lpc_init:
+	post_code(POSTCODE_WELLSBURG_LPC_INIT)
 	movw	$0xcf8, %dx
 	inl	%dx, %eax
 	movl	%eax, %esi
@@ -86,7 +87,7 @@ wellsburg_early_lpc_init:
 	movw	$0xcf8, %dx
 	movl	%esi, %eax
 	outl	%eax, %dx
-	post_code(POSTCODE_HW_INIT_FAILURE)
+	post_code(POSTCODE_WELLSBURG_LPC_FAILURE)
 .Lhalt:
 	cli
 	hlt

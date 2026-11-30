@@ -16,6 +16,7 @@
  * address. Do not attempt an x2APIC-to-xAPIC transition.
  */
 hswep_early_cpu_init:
+	post_code(POSTCODE_HSWEP_APIC_INIT)
 	movl	$LAPIC_BASE_MSR, %ecx
 	rdmsr
 	testl	$LAPIC_BASE_MSR_BOOTSTRAP_PROCESSOR, %eax
@@ -49,7 +50,7 @@ hswep_early_cpu_init:
 	jmp	*%ebp
 
 .Lfailed:
-	post_code(POSTCODE_HW_INIT_FAILURE)
+	post_code(POSTCODE_HSWEP_APIC_FAILURE)
 .Lhalt:
 	cli
 	hlt

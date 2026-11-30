@@ -375,6 +375,72 @@
  */
 #define POSTCODE_FSP_MULTI_PHASE_MEM_INIT_EXIT		0xa5
 
+/** \brief Haswell-EP BSP identity and CPU prerequisites qualified. */
+#define POSTCODE_HSWEP_CPU_CHECK		0xb0
+
+/** \brief Haswell-EP bootstrap UBOX discovery. */
+#define POSTCODE_HSWEP_FABRIC_BOOTSTRAP		0xb1
+
+/** \brief Haswell-EP initial node and SAD qualification. */
+#define POSTCODE_HSWEP_FABRIC_NODE		0xb2
+
+/** \brief Haswell-EP bus assignment and SAD routing. */
+#define POSTCODE_HSWEP_FABRIC_ROUTE		0xb3
+
+/** \brief Haswell-EP mapped UBOX and SAD qualification. */
+#define POSTCODE_HSWEP_FABRIC_MAPPED		0xb4
+
+/** \brief Haswell-EP legacy/ECAM identity comparison. */
+#define POSTCODE_HSWEP_FABRIC_ECAM		0xb5
+
+/** \brief Haswell-EP IIO bus and MMCFG qualification. */
+#define POSTCODE_HSWEP_FABRIC_IIO		0xb6
+
+/** \brief Wellsburg LPC and POST routing initialization. */
+#define POSTCODE_WELLSBURG_LPC_INIT		0xb7
+
+/** \brief X99Z-V500 Super I/O initialization. */
+#define POSTCODE_X99Z_V500_SIO_INIT		0xb8
+
+/** \brief X99Z-V500 UART initialization. */
+#define POSTCODE_X99Z_V500_UART_INIT		0xb9
+
+/** \brief Haswell-EP local APIC preparation for CAR. */
+#define POSTCODE_HSWEP_APIC_INIT		0xba
+
+/** \brief Haswell-EP CPU prerequisites not met. */
+#define POSTCODE_HSWEP_CPU_FAILURE		0xc0
+
+/** \brief Haswell-EP bootstrap UBOX qualification failed. */
+#define POSTCODE_HSWEP_FABRIC_BOOTSTRAP_FAILURE		0xc1
+
+/** \brief Haswell-EP initial node or SAD qualification failed. */
+#define POSTCODE_HSWEP_FABRIC_NODE_FAILURE		0xc2
+
+/** \brief Haswell-EP bus assignment or SAD routing failed. */
+#define POSTCODE_HSWEP_FABRIC_ROUTE_FAILURE		0xc3
+
+/** \brief Haswell-EP mapped UBOX or SAD qualification failed. */
+#define POSTCODE_HSWEP_FABRIC_MAPPED_FAILURE		0xc4
+
+/** \brief Haswell-EP ECAM identity comparison failed. */
+#define POSTCODE_HSWEP_FABRIC_ECAM_FAILURE		0xc5
+
+/** \brief Haswell-EP IIO bus or MMCFG qualification failed. */
+#define POSTCODE_HSWEP_FABRIC_IIO_FAILURE		0xc6
+
+/** \brief Wellsburg LPC or POST routing initialization failed. */
+#define POSTCODE_WELLSBURG_LPC_FAILURE		0xc7
+
+/** \brief X99Z-V500 Super I/O qualification failed. */
+#define POSTCODE_X99Z_V500_SIO_FAILURE		0xc8
+
+/** \brief X99Z-V500 UART qualification or transmission failed. */
+#define POSTCODE_X99Z_V500_UART_FAILURE		0xc9
+
+/** \brief Haswell-EP local APIC preparation failed. */
+#define POSTCODE_HSWEP_APIC_FAILURE		0xca
+
 /**
  * \brief Invalid or corrupt ROM
  *

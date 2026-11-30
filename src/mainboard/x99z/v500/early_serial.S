@@ -53,6 +53,8 @@ bootblock_pre_c_board_init:
 	testl	$0x100, %eax
 	jz	.Lhalt
 
+	post_code(POSTCODE_HSWEP_CPU_CHECK)
+
 	/* Establish the processor's PCI routing before touching the PCH. */
 	movl	$.Llpc_init, %ebp
 	jmp	hswep_early_fabric_init
@@ -60,6 +62,7 @@ bootblock_pre_c_board_init:
 	movl	$.Lsio_init, %ebp
 	jmp	wellsburg_early_lpc_init
 .Lsio_init:
+	post_code(POSTCODE_X99Z_V500_SIO_INIT)
 	/* Board uses the NCT6779D config interface at 2eh. */
 	movw	$0x2e, %dx
 	movb	$0x87, %al
@@ -106,6 +109,8 @@ bootblock_pre_c_board_init:
 	movb	$0xaa, %al
 	outb	%al, %dx
 
+	post_code(POSTCODE_X99Z_V500_UART_INIT)
+
 	/* 16550, 115200 baud at the standard UART input clock, 8N1. */
 	uart_write 3, 0x03
 	uart_write 1, 0x00
@@ -118,11 +123,11 @@ bootblock_pre_c_board_init:
 	uart_write 7, 0x5a
 	inb	%dx, %al
 	cmpb	$0x5a, %al
-	jne	.Lfailed
+	jne	.Luart_failed
 	uart_write 7, 0xa5
 	inb	%dx, %al
 	cmpb	$0xa5, %al
-	jne	.Lfailed
+	jne	.Luart_failed
 	uart_write 7, 0
 
 	cld
@@ -137,11 +142,11 @@ bootblock_pre_c_board_init:
 .Lwait:
 	inb	%dx, %al
 	cmpb	$0xff, %al
-	je	.Lfailed
+	je	.Luart_failed
 	testb	$0x20, %al
 	jnz	.Lsend
 	loop	.Lwait
-	jmp	.Lfailed
+	jmp	.Luart_failed
 .Lsend:
 	movw	$0x3f8, %dx
 	movb	%bl, %al
@@ -153,11 +158,11 @@ bootblock_pre_c_board_init:
 .Lempty:
 	inb	%dx, %al
 	cmpb	$0xff, %al
-	je	.Lfailed
+	je	.Luart_failed
 	testb	$0x40, %al
 	jnz	.Lcontinue
 	loop	.Lempty
-	jmp	.Lfailed
+	jmp	.Luart_failed
 .Lcontinue:
 	movl	$bootblock_pre_c_entry, %ebp
 	jmp	hswep_early_cpu_init
@@ -166,8 +171,13 @@ bootblock_pre_c_board_init:
 	movw	$0x2e, %dx
 	movb	$0xaa, %al
 	outb	%al, %dx
+	post_code(POSTCODE_X99Z_V500_SIO_FAILURE)
+	jmp	.Lhalt
+.Luart_failed:
+	post_code(POSTCODE_X99Z_V500_UART_FAILURE)
+	jmp	.Lhalt
 .Lfailed:
-	post_code(POSTCODE_HW_INIT_FAILURE)
+	post_code(POSTCODE_HSWEP_CPU_FAILURE)
 .Lhalt:
 	cli
 	hlt
