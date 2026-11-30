@@ -1,3 +1,4 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+bootblock-$(CONFIG_NORTHBRIDGE_INTEL_HASWELL_EP) += early_fabric.S
 romstage-$(CONFIG_NORTHBRIDGE_INTEL_HASWELL_EP) += imc_smbus.c romstage.c

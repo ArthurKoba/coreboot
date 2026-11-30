@@ -46,6 +46,10 @@ bootblock_pre_c_board_init:
 	testl	$0x100, %eax
 	jz	.Lhalt
 
+	/* Establish the processor's PCI routing before touching the PCH. */
+	movl	$.Llpc_init, %ebp
+	jmp	hswep_early_fabric_init
+.Llpc_init:
 	/* C610 series PCH datasheet (330788-003), LPC IO_DEC/IO_EN. */
 	movw	$0xcf8, %dx
 	inl	%dx, %eax
