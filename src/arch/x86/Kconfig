@@ -190,6 +190,13 @@ config PC80_SYSTEM
 	bool
 	default y if ARCH_X86
 
+config BOOTBLOCK_PRE_C_BOARD_INIT
+	bool
+	help
+	  Run a mainboard assembly hook before cache-as-RAM setup. The hook
+	  must not use a stack or RAM, must preserve MM0-MM2 (BIST and
+	  timestamp), and must jump to bootblock_pre_c_entry.
+
 config BOOTBLOCK_DEBUG_SPINLOOP
 	bool
 	default n

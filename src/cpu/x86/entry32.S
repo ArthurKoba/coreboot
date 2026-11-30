@@ -80,5 +80,9 @@ enable_sse:
 	orl	$7, %eax
 	xsetbv
 #endif
-	/* We're done. Now it's up to platform-specific code */
+	/* We're done. Now it's up to platform-specific code. */
+#if CONFIG(BOOTBLOCK_PRE_C_BOARD_INIT)
+	jmp	bootblock_pre_c_board_init
+#else
 	jmp	bootblock_pre_c_entry
+#endif

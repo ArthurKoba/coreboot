@@ -10,6 +10,11 @@ config BOARD_SPECIFIC_OPTIONS
 	select SUPERIO_NUVOTON_NCT6779D
 	select SUPERIO_NUVOTON_COMMON_COM_A
 	select NO_ECAM_MMCONF_SUPPORT
+	select BOOTBLOCK_PRE_C_BOARD_INIT
+
+# Wellsburg forwards port 90h to LPC independently of GCS.RPR.
+config POST_IO_PORT
+	default 0x90
 
 config FMDFILE
 	default "src/mainboard/x99z/v500/flashmap.fmd"
