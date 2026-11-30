@@ -159,7 +159,8 @@ bootblock_pre_c_board_init:
 	loop	.Lempty
 	jmp	.Lfailed
 .Lcontinue:
-	jmp	bootblock_pre_c_entry
+	movl	$bootblock_pre_c_entry, %ebp
+	jmp	hswep_early_cpu_init
 
 .Lsio_failed:
 	movw	$0x2e, %dx
