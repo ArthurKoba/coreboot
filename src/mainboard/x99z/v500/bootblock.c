@@ -28,5 +28,4 @@ void bootblock_mainboard_early_init(void)
 void bootblock_mainboard_init(void)
 {
 	printk(BIOS_INFO, "Haswell-EP bootblock reached\n");
-	die("DRAM initialization is not implemented\n");
 }

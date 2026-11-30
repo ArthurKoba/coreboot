@@ -11,6 +11,9 @@ config BOARD_SPECIFIC_OPTIONS
 	select SUPERIO_NUVOTON_COMMON_COM_A
 	select NO_ECAM_MMCONF_SUPPORT
 
+config FMDFILE
+	default "src/mainboard/x99z/v500/flashmap.fmd"
+
 config MAINBOARD_DIR
 	default "x99z/v500"
 
