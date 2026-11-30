@@ -57,34 +57,9 @@ bootblock_pre_c_board_init:
 	movl	$.Llpc_init, %ebp
 	jmp	hswep_early_fabric_init
 .Llpc_init:
-	/* C610 series PCH datasheet (330788-003), LPC IO_DEC/IO_EN. */
-	movw	$0xcf8, %dx
-	inl	%dx, %eax
-	movl	%eax, %esi
-	movl	$0x8000f800, %eax
-	outl	%eax, %dx
-	movw	$0xcfc, %dx
-	inl	%dx, %eax
-	cmpl	$0x8d448086, %eax
-	jne	.Lpci_failed
-	movw	$0xcf8, %dx
-	movl	$0x8000f880, %eax
-	outl	%eax, %dx
-	movw	$0xcfc, %dx
-	inl	%dx, %eax
-	cmpl	$-1, %eax
-	je	.Lpci_failed
-	andl	$0xfffffff8, %eax
-	orl	$0x10010000, %eax
-	outl	%eax, %dx
-	inl	%dx, %eax
-	andl	$0x10010007, %eax
-	cmpl	$0x10010000, %eax
-	jne	.Lpci_failed
-	movw	$0xcf8, %dx
-	movl	%esi, %eax
-	outl	%eax, %dx
-
+	movl	$.Lsio_init, %ebp
+	jmp	wellsburg_early_lpc_init
+.Lsio_init:
 	/* Board uses the NCT6779D config interface at 2eh. */
 	movw	$0x2e, %dx
 	movb	$0x87, %al
@@ -186,11 +161,6 @@ bootblock_pre_c_board_init:
 .Lcontinue:
 	jmp	bootblock_pre_c_entry
 
-.Lpci_failed:
-	movw	$0xcf8, %dx
-	movl	%esi, %eax
-	outl	%eax, %dx
-	jmp	.Lfailed
 .Lsio_failed:
 	movw	$0x2e, %dx
 	movb	$0xaa, %al

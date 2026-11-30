@@ -29,15 +29,21 @@ void bootblock_early_southbridge_init(void)
 	if (lpc_id != LPC_ID)
 		halt();
 
-	pci_io_write_config32(LPC_DEV, LPC_RCBA, rcba | 1);
-	if (pci_io_read_config32(LPC_DEV, LPC_RCBA) != (rcba | 1))
-		halt();
+	if (pci_io_read_config32(LPC_DEV, LPC_RCBA) != (rcba | 1)) {
+		pci_io_write_config32(LPC_DEV, LPC_RCBA, rcba | 1);
+		if (pci_io_read_config32(LPC_DEV, LPC_RCBA) != (rcba | 1))
+			halt();
+	}
 
-	/* Route POST port 80 to LPC. */
+	/* Revalidate the LPC POST route after CAR initialization. */
 	gcs = read32((void *)(uintptr_t)(rcba + RCBA_GCS));
 	if (gcs == UINT32_MAX)
 		halt();
-	write32((void *)(uintptr_t)(rcba + RCBA_GCS), gcs & ~GCS_RPR);
+	if (gcs & GCS_RPR) {
+		write32((void *)(uintptr_t)(rcba + RCBA_GCS), gcs & ~GCS_RPR);
+		if (read32((void *)(uintptr_t)(rcba + RCBA_GCS)) & GCS_RPR)
+			halt();
+	}
 
 	/* COMA at 3f8h and Super I/O configuration at 2eh/2fh. */
 	dec = pci_io_read_config16(LPC_DEV, LPC_IO_DEC);
