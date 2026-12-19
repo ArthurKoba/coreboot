@@ -10,3 +10,4 @@ i2c-test-mocks += platform_i2c_transfer
 ddr4-test-srcs += tests/device/ddr4-test.c
 ddr4-test-srcs += tests/stubs/console.c
 ddr4-test-srcs += src/device/dram/ddr4.c
+ddr4-test-srcs += src/device/dram/ddr_common.c

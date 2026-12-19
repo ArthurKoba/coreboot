@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+#ifndef SOUTHBRIDGE_INTEL_WELLSBURG_PM_H
+#define SOUTHBRIDGE_INTEL_WELLSBURG_PM_H
+
+#include <stdbool.h>
+
+#define WELLSBURG_PMBASE	CONFIG_WELLSBURG_PMBASE
+
+/* Establish PM register access without changing sleep or wake policy. */
+bool wellsburg_init_pm(void);
+
+#endif

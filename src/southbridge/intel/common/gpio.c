@@ -101,6 +101,100 @@ void setup_pch_gpios(const struct pch_gpio_map *gpio)
 		outl(*((u32 *)gpio->set3.reset), gpiobase + GP_RST_SEL3);
 }
 
+/* The masked API shares the legacy register map and level/mux/direction
+ * ordering with setup_pch_gpios(), but retains unowned configuration bits.
+ * Do not assume that reading a native GPIO direction or level reveals its
+ * output latch. The caller owns decoder qualification and serialization.
+ */
+static const struct {
+	uint8_t use, direction, level, reset;
+} gpio_banks[PCH_GPIO_BANKS] = {
+	{ GPIO_USE_SEL, GP_IO_SEL, GP_LVL, GP_RST_SEL1 },
+	{ GPIO_USE_SEL2, GP_IO_SEL2, GP_LVL2, GP_RST_SEL2 },
+	{ GPIO_USE_SEL3, GP_IO_SEL3, GP_LVL3, GP_RST_SEL3 },
+};
+
+bool pch_gpio_masked_map_valid(const struct pch_gpio_masked_bank map[PCH_GPIO_BANKS])
+{
+	if (CONFIG_SOUTHBRIDGE_INTEL_COMMON_NUM_GPIOS != 76)
+		return false;
+	for (unsigned int i = 0; i < PCH_GPIO_BANKS; i++) {
+		const struct pch_gpio_masked_bank *c = &map[i];
+
+		if ((c->gpio & ~c->mux_mask) || (c->input & ~c->gpio) ||
+		    (c->high & ~(c->gpio & ~c->input)) ||
+		    (i == 2 && (c->mux_mask & ~0xfffu)))
+			return false;
+	}
+	return true;
+}
+
+bool pch_gpio_read_banks(uint16_t base, struct pch_gpio_bank_state state[PCH_GPIO_BANKS])
+{
+	if (CONFIG_SOUTHBRIDGE_INTEL_COMMON_NUM_GPIOS != 76)
+		return false;
+	for (unsigned int i = 0; i < PCH_GPIO_BANKS; i++) {
+		state[i].use = inl(base + gpio_banks[i].use);
+		state[i].direction = inl(base + gpio_banks[i].direction);
+		state[i].level = inl(base + gpio_banks[i].level);
+		state[i].reset = inl(base + gpio_banks[i].reset);
+		if (state[i].use == UINT32_MAX || state[i].direction == UINT32_MAX ||
+		    state[i].level == UINT32_MAX || state[i].reset == UINT32_MAX)
+			return false;
+	}
+	return !(state[2].use & ~0xfffu);
+}
+
+bool pch_gpio_configure_masked(uint16_t base,
+			      const struct pch_gpio_masked_bank map[PCH_GPIO_BANKS])
+{
+	struct pch_gpio_bank_state state[PCH_GPIO_BANKS];
+
+	if (!pch_gpio_masked_map_valid(map) || !pch_gpio_read_banks(base, state))
+		return false;
+
+	for (unsigned int i = 0; i < PCH_GPIO_BANKS; i++) {
+		const struct pch_gpio_masked_bank *c = &map[i];
+		const struct pch_gpio_bank_state *s = &state[i];
+		const uint32_t outputs = c->gpio & ~c->input;
+		const uint16_t use = base + gpio_banks[i].use;
+		const uint16_t direction = base + gpio_banks[i].direction;
+		const uint16_t level = base + gpio_banks[i].level;
+		const uint32_t mux = (s->use & ~c->mux_mask) | c->gpio;
+		const uint32_t lvl = (s->level & ~outputs) | c->high;
+		uint32_t dir, value;
+
+		if ((s->use & c->mux_mask) == c->gpio &&
+		    (s->direction & c->gpio) == c->input &&
+		    (s->level & outputs) == c->high)
+			continue;
+
+		if (outputs)
+			outl(lvl, level);
+		if (mux != s->use)
+			outl(mux, use);
+		value = inl(use);
+		if (value == UINT32_MAX || (value & c->mux_mask) != c->gpio)
+			return false;
+
+		/* Native direction is not meaningful; sample again after mux. */
+		dir = inl(direction);
+		if (dir == UINT32_MAX)
+			return false;
+		if ((dir & c->gpio) != c->input)
+			outl((dir & ~c->gpio) | c->input, direction);
+		value = inl(direction);
+		if (value == UINT32_MAX || (value & c->gpio) != c->input)
+			return false;
+		if (outputs)
+			outl(lvl, level);
+		value = inl(level);
+		if (value == UINT32_MAX || (value & outputs) != c->high)
+			return false;
+	}
+	return true;
+}
+
 /*
  * return current gpio level.
  */
@@ -183,7 +277,7 @@ static void gpio_set_gpio(gpio_t gpio_num)
 		return;
 
 	config |= GPIO_MODE_GPIO << bit;
-	outl(gpio_base + gpio_use_reg_offsets[index], config);
+	outl(config, gpio_base + gpio_use_reg_offsets[index]);
 }
 
 void gpio_input(gpio_t gpio_num)
@@ -208,7 +302,7 @@ void gpio_input(gpio_t gpio_num)
 		return;
 
 	config |= 1 << bit;
-	outl(gpio_base + gpio_io_reg_offsets[index], config);
+	outl(config, gpio_base + gpio_io_reg_offsets[index]);
 }
 
 void gpio_output(gpio_t gpio_num, int value)
@@ -234,7 +328,7 @@ void gpio_output(gpio_t gpio_num, int value)
 		return;
 
 	config &= ~(1 << bit);
-	outl(gpio_base + gpio_io_reg_offsets[index], config);
+	outl(config, gpio_base + gpio_io_reg_offsets[index]);
 
 	/* Set value again in case output register was gated */
 	gpio_set(gpio_num, value);

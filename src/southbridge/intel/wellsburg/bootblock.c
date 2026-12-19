@@ -3,17 +3,17 @@
 #include <arch/bootblock.h>
 #include <arch/pci_io_cfg.h>
 #include <device/mmio.h>
+#include <console/console.h>
 #include <halt.h>
 #include <stdint.h>
+#include <southbridge/intel/common/lpc_def.h>
+#include <southbridge/intel/common/rcba.h>
+
+#include "pm.h"
 
 #define LPC_DEV		PCI_DEV(0, 0x1f, 0)
 #define LPC_ID		0x8d448086
-#define LPC_IO_DEC	0x80
-#define LPC_IO_EN	0x82
-#define LPC_RCBA	0xf0
 #define LPC_COMA_MASK	7
-#define LPC_COMA_EN	(1 << 0)
-#define LPC_CNF1_EN	(1 << 12)
 #define RCBA_GCS	0x3410
 #define GCS_RPR		(1 << 2)
 
@@ -29,9 +29,9 @@ void bootblock_early_southbridge_init(void)
 	if (lpc_id != LPC_ID)
 		halt();
 
-	if (pci_io_read_config32(LPC_DEV, LPC_RCBA) != (rcba | 1)) {
-		pci_io_write_config32(LPC_DEV, LPC_RCBA, rcba | 1);
-		if (pci_io_read_config32(LPC_DEV, LPC_RCBA) != (rcba | 1))
+	if (pci_io_read_config32(LPC_DEV, RCBA) != (rcba | 1)) {
+		pci_io_write_config32(LPC_DEV, RCBA, rcba | 1);
+		if (pci_io_read_config32(LPC_DEV, RCBA) != (rcba | 1))
 			halt();
 	}
 
@@ -47,13 +47,21 @@ void bootblock_early_southbridge_init(void)
 
 	/* COMA at 3f8h and Super I/O configuration at 2eh/2fh. */
 	dec = pci_io_read_config16(LPC_DEV, LPC_IO_DEC);
-	en = pci_io_read_config16(LPC_DEV, LPC_IO_EN);
+	en = pci_io_read_config16(LPC_DEV, LPC_EN);
 	if (dec == UINT16_MAX || en == UINT16_MAX)
 		halt();
 	pci_io_write_config16(LPC_DEV, LPC_IO_DEC, dec & ~LPC_COMA_MASK);
-	pci_io_write_config16(LPC_DEV, LPC_IO_EN, en | LPC_COMA_EN | LPC_CNF1_EN);
+	pci_io_write_config16(LPC_DEV, LPC_EN, en | COMA_LPC_EN | CNF1_LPC_EN);
 	if ((pci_io_read_config16(LPC_DEV, LPC_IO_DEC) & LPC_COMA_MASK) ||
-	    (pci_io_read_config16(LPC_DEV, LPC_IO_EN) & (LPC_COMA_EN | LPC_CNF1_EN)) !=
-	    (LPC_COMA_EN | LPC_CNF1_EN))
+	    (pci_io_read_config16(LPC_DEV, LPC_EN) & (COMA_LPC_EN | CNF1_LPC_EN)) !=
+	    (COMA_LPC_EN | CNF1_LPC_EN))
 		halt();
+}
+
+void bootblock_southbridge_init(void)
+{
+	if (wellsburg_init_pm())
+		printk(BIOS_INFO, "Wellsburg: PM I/O ready at %04x\n", WELLSBURG_PMBASE);
+	else
+		printk(BIOS_ERR, "Wellsburg: PM initialization incomplete\n");
 }

@@ -62,11 +62,58 @@ struct dimm_attr_ddr4_st {
 	u16 manufacturer_id;
 	u16 vdd_voltage;
 	bool ecc_extension;
+	/* JEDEC base-block address geometry; widths above retain their SPD codes. */
+	u8 row_bits, column_bits, bank_address_bits, bank_group_bits;
+	u8 bus_extension_code;
+	bool monolithic, symmetric_ranks;
 };
 
 typedef u8 spd_ddr4_raw_data[SPD_SIZE_MAX_DDR4];
 
 int spd_decode_ddr4(struct dimm_attr_ddr4_st *dimm, spd_ddr4_raw_data spd);
+
+/* JEDEC SPD time minima, before controller-specific constraints. */
+enum ddr4_timing {
+	DDR4_TAA, DDR4_TRCD, DDR4_TRP, DDR4_TRAS, DDR4_TRC,
+	DDR4_TRFC1, DDR4_TRFC2, DDR4_TRFC4, DDR4_TFAW,
+	DDR4_TRRD_S, DDR4_TRRD_L, DDR4_TCCD_L,
+	DDR4_TWR, DDR4_TWTR_S, DDR4_TWTR_L,
+	DDR4_TIMING_COUNT
+};
+
+struct ddr4_spd_timings {
+	uint32_t tck_min_ps;
+	uint32_t tck_max_ps;
+	uint64_t cas_supported; /* bit number is the actual CAS latency */
+	uint32_t minimum_ps[DDR4_TIMING_COUNT];
+};
+
+struct ddr4_cycle_minima {
+	uint32_t tck_ps;
+	uint32_t minimum[DDR4_TIMING_COUNT];
+	uint8_t cas;
+};
+
+/* Input must contain a complete base block. No controller access.
+ * Unsupported timebases, missing timings and bad CRC are rejected.
+ * All output structures remain unchanged on failure.
+ */
+enum spd_status spd_decode_ddr4_timings(struct ddr4_spd_timings *out,
+				       const uint8_t spd[SPD_SIZE_MAX_DDR4]);
+
+/* Intersect two successfully decoded sets of constraints. */
+bool ddr4_merge_timings(struct ddr4_spd_timings *common,
+			const struct ddr4_spd_timings *dimm);
+
+/* Convert SPD time minima to clocks at a caller-qualified tCK.
+ * Select the smallest common allowed CL meeting tAAmin/tAAmax.
+ * These are lower bounds, NOT a complete programmable controller profile:
+ * JEDEC minimum cycle counts, MRS encodings, topology, clock capabilities,
+ * refresh/temperature and platform register limits still need qualification.
+ */
+bool ddr4_timing_minima(const struct ddr4_spd_timings *spd, uint32_t tck_ps,
+		       uint64_t allowed_cas, uint32_t taa_max_ps,
+		       struct ddr4_cycle_minima *out);
 
 enum cb_err spd_add_smbios17_ddr4(const u8 channel, const u8 slot,
 				const u16 selected_freq,

@@ -14,9 +14,11 @@
 #define HSWEP_BOOTSTRAP_BUS	1
 #define HSWEP_IIO_BUS		0
 #define HSWEP_UNCORE_BUS	0x3f
+#define HSWEP_UNCORE_BUS_ALT	0xff
 #define HSWEP_ECAM_BASE		0x80000000
 #define HSWEP_ECAM_LIMIT	0x8c000000
 #define HSWEP_UBOX_BUSNO	(0x80000000 | (HSWEP_UNCORE_BUS << 8) | HSWEP_IIO_BUS)
+#define HSWEP_UBOX_BUSNO_ALT	(0x80000000 | (HSWEP_UNCORE_BUS_ALT << 8) | HSWEP_IIO_BUS)
 #define HSWEP_IIO_BUSNO		(IIO_CPUBUSNO_VALID | (HSWEP_UNCORE_BUS << 8) | HSWEP_IIO_BUS)
 
 #define HSWEP_UBOX_BUS_ID	0x2f1f8086
@@ -53,6 +55,9 @@
 	(HSWEP_ECAM_BASE + ((bus) << 20) + ((dev) << 15) + ((fn) << 12))
 
 #ifndef __ASSEMBLER__
+/* Returns the qualified single-socket uncore bus, or -1. */
+int hswep_uncore_bus(void);
+
 /* Returns the qualified IMC0 configuration window, or NULL if unavailable. */
 void *hswep_imc0_config(void);
 #endif

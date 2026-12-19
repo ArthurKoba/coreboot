@@ -131,6 +131,28 @@ struct pch_gpio_map {
 	} set3;
 };
 
+/* Legacy Intel GPIO controllers with the three-bank (76 pin) register map.
+ * A masked map describes only board-owned mux and GPIO direction/output bits.
+ * The caller must qualify and enable the GPIO I/O decoder before access.
+ */
+#define PCH_GPIO_BANKS 3
+
+struct pch_gpio_masked_bank {
+	uint32_t mux_mask;
+	uint32_t gpio;
+	uint32_t input;
+	uint32_t high;
+};
+
+struct pch_gpio_bank_state {
+	uint32_t use, direction, level, reset;
+};
+
+bool pch_gpio_masked_map_valid(const struct pch_gpio_masked_bank map[PCH_GPIO_BANKS]);
+bool pch_gpio_read_banks(uint16_t base, struct pch_gpio_bank_state state[PCH_GPIO_BANKS]);
+bool pch_gpio_configure_masked(uint16_t base,
+			      const struct pch_gpio_masked_bank map[PCH_GPIO_BANKS]);
+
 extern const struct pch_gpio_map mainboard_gpio_map;
 
 /* Configure GPIOs with mainboard provided settings */

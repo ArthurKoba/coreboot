@@ -225,6 +225,13 @@ int spd_decode_ddr4(struct dimm_attr_ddr4_st *dimm, spd_ddr4_raw_data spd)
 	dimm->size_mb = cap_per_die_mbit / 8 * bus_width / sdram_width * dimm->ranks;
 
 	dimm->ecc_extension = spd[SPD_PRIMARY_SDRAM_WIDTH] & SPD_ECC_8BIT;
+	dimm->row_bits = 12 + ((spd[5] >> 3) & 7);
+	dimm->column_bits = 9 + (spd[5] & 7);
+	dimm->bank_address_bits = 2 + ((spd[4] >> 4) & 3);
+	dimm->bank_group_bits = spd[4] >> 6;
+	dimm->bus_extension_code = (spd[13] >> 3) & 3;
+	dimm->monolithic = !(spd[6] & 0x80);
+	dimm->symmetric_ranks = !(spd[12] & 0x40);
 
 	/* make sure we have the manufacturing information block */
 	if (spd_bytes_used > 320) {
@@ -234,6 +241,143 @@ int spd_decode_ddr4(struct dimm_attr_ddr4_st *dimm, spd_ddr4_raw_data spd)
 		memcpy(dimm->serial_number, &spd[325], sizeof(dimm->serial_number));
 	}
 	return SPD_STATUS_OK;
+}
+
+/* JEDEC 21-C Annex L, base configuration bytes 17–45 and 117–125.
+ * Use the same MTB/FTB arithmetic as the Cavium BDK DDR4 initialization
+ * and keep the result independent of that controller's register layout.
+ */
+static int32_t ddr4_time_ps(unsigned int mtb, uint8_t fine)
+{
+	return (int32_t)mtb * 125 + (int8_t)fine;
+}
+
+static uint32_t ddr4_spd_word(const uint8_t *p)
+{
+	return p[0] | ((uint32_t)p[1] << 8);
+}
+
+enum spd_status spd_decode_ddr4_timings(struct ddr4_spd_timings *out,
+				       const uint8_t spd[SPD_SIZE_MAX_DDR4])
+{
+	struct ddr4_spd_timings t;
+	uint32_t cas;
+	int32_t min_ps[DDR4_TIMING_COUNT];
+	int32_t tck_min, tck_max;
+
+	if (!out || !spd || spd[2] != SPD_MEMORY_TYPE_DDR4_SDRAM ||
+	    (spd[1] >> 4) != 1 || (spd[0] & 0x70) != 0x20 ||
+	    !(spd[0] & 0xf) || (spd[0] & 0xf) > 4)
+		return SPD_STATUS_INVALID;
+	if (ddr_crc16(spd, 126) != ddr4_spd_word(spd + 126))
+		return SPD_STATUS_CRC_ERROR;
+	if (spd[17] || (spd[23] & 0x40) || (spd[41] & 0xf0) ||
+	    (spd[36] & 0xf0))
+		return SPD_STATUS_INVALID_FIELD;
+
+	tck_min = ddr4_time_ps(spd[18], spd[125]);
+	tck_max = ddr4_time_ps(spd[19], spd[124]);
+	if (tck_min <= 0 || tck_max < tck_min)
+		return SPD_STATUS_INVALID_FIELD;
+
+	cas = spd[20] | ((uint32_t)spd[21] << 8) |
+		((uint32_t)spd[22] << 16) | ((uint32_t)(spd[23] & 0x3f) << 24);
+	if (!cas)
+		return SPD_STATUS_INVALID_FIELD;
+
+	t.tck_min_ps = tck_min;
+	t.tck_max_ps = tck_max;
+	t.cas_supported = (uint64_t)cas << ((spd[23] & 0x80) ? 23 : 7);
+
+	min_ps[DDR4_TAA] = ddr4_time_ps(spd[24], spd[123]);
+	min_ps[DDR4_TRCD] = ddr4_time_ps(spd[25], spd[122]);
+	min_ps[DDR4_TRP] = ddr4_time_ps(spd[26], spd[121]);
+	min_ps[DDR4_TRAS] = ddr4_time_ps(((spd[27] & 0xf) << 8) | spd[28], 0);
+	min_ps[DDR4_TRC] = ddr4_time_ps(((spd[27] & 0xf0) << 4) | spd[29], spd[120]);
+	min_ps[DDR4_TRFC1] = ddr4_time_ps(ddr4_spd_word(spd + 30), 0);
+	min_ps[DDR4_TRFC2] = ddr4_time_ps(ddr4_spd_word(spd + 32), 0);
+	min_ps[DDR4_TRFC4] = ddr4_time_ps(ddr4_spd_word(spd + 34), 0);
+	min_ps[DDR4_TFAW] = ddr4_time_ps(((spd[36] & 0xf) << 8) | spd[37], 0);
+	min_ps[DDR4_TRRD_S] = ddr4_time_ps(spd[38], spd[119]);
+	min_ps[DDR4_TRRD_L] = ddr4_time_ps(spd[39], spd[118]);
+	min_ps[DDR4_TCCD_L] = ddr4_time_ps(spd[40], spd[117]);
+	min_ps[DDR4_TWR] = ddr4_time_ps(((spd[41] & 0xf) << 8) | spd[42], 0);
+	min_ps[DDR4_TWTR_S] = ddr4_time_ps(((spd[43] & 0xf) << 8) | spd[44], 0);
+	min_ps[DDR4_TWTR_L] = ddr4_time_ps(((spd[43] & 0xf0) << 4) | spd[45], 0);
+
+	/* Some early SPD revisions do not describe the last three timings.
+	   Do not guess missing values in the common decoder. */
+	for (unsigned int i = 0; i < DDR4_TIMING_COUNT; i++) {
+		if (min_ps[i] <= 0)
+			return SPD_STATUS_INVALID_FIELD;
+		t.minimum_ps[i] = min_ps[i];
+	}
+	*out = t;
+	return SPD_STATUS_OK;
+}
+
+static bool ddr4_timings_valid(const struct ddr4_spd_timings *t)
+{
+	if (!t || !t->tck_min_ps || t->tck_max_ps < t->tck_min_ps ||
+	    !t->cas_supported)
+		return false;
+	for (unsigned int i = 0; i < DDR4_TIMING_COUNT; i++)
+		if (!t->minimum_ps[i])
+			return false;
+	return true;
+}
+
+bool ddr4_merge_timings(struct ddr4_spd_timings *common,
+			const struct ddr4_spd_timings *dimm)
+{
+	struct ddr4_spd_timings merged;
+
+	if (!ddr4_timings_valid(common) || !ddr4_timings_valid(dimm))
+		return false;
+
+	/* Same aggregation as Haswell native RAM-init: all populated DIMMs
+	   must meet the chosen period, timings and CAS latency. */
+	merged.tck_min_ps = MAX(common->tck_min_ps, dimm->tck_min_ps);
+	merged.tck_max_ps = MIN(common->tck_max_ps, dimm->tck_max_ps);
+	merged.cas_supported = common->cas_supported & dimm->cas_supported;
+	for (unsigned int i = 0; i < DDR4_TIMING_COUNT; i++)
+		merged.minimum_ps[i] = MAX(common->minimum_ps[i], dimm->minimum_ps[i]);
+	if (!ddr4_timings_valid(&merged))
+		return false;
+	*common = merged;
+	return true;
+}
+
+bool ddr4_timing_minima(const struct ddr4_spd_timings *spd, uint32_t tck_ps,
+		       uint64_t allowed_cas, uint32_t taa_max_ps,
+		       struct ddr4_cycle_minima *out)
+{
+	struct ddr4_cycle_minima result;
+	uint64_t cas;
+
+	if (!out || !ddr4_timings_valid(spd) || tck_ps < spd->tck_min_ps ||
+	    tck_ps > spd->tck_max_ps || !taa_max_ps)
+		return false;
+
+	result.tck_ps = tck_ps;
+	for (unsigned int i = 0; i < DDR4_TIMING_COUNT; i++) {
+		/* Round up without an addition that could overflow. */
+		result.minimum[i] = spd->minimum_ps[i] / tck_ps +
+			!!(spd->minimum_ps[i] % tck_ps);
+	}
+
+	cas = spd->cas_supported & allowed_cas;
+	for (unsigned int cl = MAX(7u, result.minimum[DDR4_TAA]); cl <= 52; cl++) {
+		if (!(cas & (1ull << cl)))
+			continue;
+		if (cl > taa_max_ps / tck_ps)
+			break;
+		result.cas = cl;
+		result.minimum[DDR4_TAA] = cl;
+		*out = result;
+		return true;
+	}
+	return false;
 }
 
 enum cb_err spd_add_smbios17_ddr4(const u8 channel, const u8 slot, const u16 selected_freq,

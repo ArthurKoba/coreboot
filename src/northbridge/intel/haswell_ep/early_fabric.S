@@ -9,7 +9,6 @@
 #define SAD(bus, reg)		CFG(bus, 15, 5, reg)
 #define IIO(reg)		CFG(HSWEP_IIO_BUS, 5, 0, reg)
 #define IIO_ECAM		HSWEP_ECAM_FN(HSWEP_IIO_BUS, 5, 0)
-#define UBOX_ECAM		HSWEP_ECAM_FN(HSWEP_UNCORE_BUS, 16, 7)
 
 /*
  * Experimental early routing fields, recovered from the observed
@@ -64,6 +63,22 @@
 	cfg_expect \selector, \value, \failure
 .endm
 
+/* EDI contains the selected, already assigned uncore bus in CF8 format. */
+.macro cfg_read_mapped selector
+	movw	$0xcf8, %dx
+	movl	$\selector, %eax
+	orl	%edi, %eax
+	outl	%eax, %dx
+	movw	$0xcfc, %dx
+	inl	%dx, %eax
+.endm
+
+.macro cfg_expect_mapped selector, value, failure
+	cfg_read_mapped \selector
+	cmpl	$\value, %eax
+	jne	\failure
+.endm
+
 /*
  * BSP only, Haswell-EP, flat protected mode, no stack or RAM.
  * EBP is the continuation address; preserve ESP and MM0-MM2.
@@ -84,6 +99,8 @@ hswep_early_fabric_init:
 	jne	.Lfail_bootstrap
 	cfg_read UBOX_BUS(HSWEP_BOOTSTRAP_BUS, UBOX_CPUBUSNO)
 	cmpl	$HSWEP_UBOX_BUSNO, %eax
+	je	.Lmapped
+	cmpl	$HSWEP_UBOX_BUSNO_ALT, %eax
 	je	.Lmapped
 	testl	%eax, %eax
 	jnz	.Lfail_bootstrap
@@ -149,18 +166,32 @@ hswep_early_fabric_init:
 
 .Lmapped:
 	post_code(POSTCODE_HSWEP_FABRIC_MAPPED)
-	/* No ECAM access until legacy identity and routing match. */
-	cfg_expect UBOX_BUS(HSWEP_UNCORE_BUS, 0), HSWEP_UBOX_BUS_ID, .Lfail_mapped
-	cfg_expect UBOX_BUS(HSWEP_UNCORE_BUS, UBOX_CPUBUSNO), HSWEP_UBOX_BUSNO, .Lfail_mapped
-	cfg_expect UBOX_NODE(HSWEP_UNCORE_BUS, 0), HSWEP_UBOX_NODE_ID, .Lfail_mapped
-	cfg_read UBOX_NODE(HSWEP_UNCORE_BUS, UBOX_CPUNODEID)
+	/* Accept the two observed single-socket maps. Reuse an alternate
+	   assigned map without modifying its fabric or IIO registers. */
+	movl	$(HSWEP_UNCORE_BUS << 16), %edi
+	cfg_read_mapped UBOX_BUS(0, 0)
+	cmpl	$-1, %eax
+	jne	.Lcheck_mapped_id
+	movl	$(HSWEP_UNCORE_BUS_ALT << 16), %edi
+	cfg_read_mapped UBOX_BUS(0, 0)
+.Lcheck_mapped_id:
+	cmpl	$HSWEP_UBOX_BUS_ID, %eax
+	jne	.Lfail_mapped
+	movl	%edi, %ebx
+	shrl	$8, %ebx
+	orl	$0x80000000, %ebx
+	cfg_read_mapped UBOX_BUS(0, UBOX_CPUBUSNO)
+	cmpl	%ebx, %eax
+	jne	.Lfail_mapped
+	cfg_expect_mapped UBOX_NODE(0, 0), HSWEP_UBOX_NODE_ID, .Lfail_mapped
+	cfg_read_mapped UBOX_NODE(0, UBOX_CPUNODEID)
 	cmpl	$-1, %eax
 	je	.Lfail_mapped
 	testl	$UBOX_CPUNODEID_MASK, %eax
 	jnz	.Lfail_mapped
-	cfg_expect SAD(HSWEP_UNCORE_BUS, 0), HSWEP_SAD_ID, .Lfail_mapped
-	cfg_expect SAD(HSWEP_UNCORE_BUS, SAD_ECAM_CTRL_RAW), SAD_ECAM_PROFILE, .Lfail_mapped
-	cfg_read UBOX_BUS(HSWEP_UNCORE_BUS, UBOX_ECAM_CTRL_RAW)
+	cfg_expect_mapped SAD(0, 0), HSWEP_SAD_ID, .Lfail_mapped
+	cfg_expect_mapped SAD(0, SAD_ECAM_CTRL_RAW), SAD_ECAM_PROFILE, .Lfail_mapped
+	cfg_read_mapped UBOX_BUS(0, UBOX_ECAM_CTRL_RAW)
 	cmpl	$-1, %eax
 	je	.Lfail_mapped
 	andl	$7, %eax
@@ -168,9 +199,12 @@ hswep_early_fabric_init:
 	jne	.Lfail_mapped
 	post_code(POSTCODE_HSWEP_FABRIC_ECAM)
 	cfg_expect IIO(0), HSWEP_IIO_ID, .Lfail_ecam
-	cmpl	$HSWEP_UBOX_BUS_ID, UBOX_ECAM
+	movl	%edi, %ecx
+	shll	$4, %ecx
+	orl	$HSWEP_ECAM_FN(0, 16, 7), %ecx
+	cmpl	$HSWEP_UBOX_BUS_ID, (%ecx)
 	jne	.Lfail_ecam
-	cmpl	$HSWEP_UBOX_BUSNO, (UBOX_ECAM + UBOX_CPUBUSNO)
+	cmpl	%ebx, UBOX_CPUBUSNO(%ecx)
 	jne	.Lfail_ecam
 	cmpl	$HSWEP_IIO_ID, IIO_ECAM
 	jne	.Lfail_ecam
@@ -180,10 +214,16 @@ hswep_early_fabric_init:
 	movl	(IIO_ECAM + IIO_CPUBUSNO), %eax
 	cmpl	$-1, %eax
 	je	.Lfail_iio
+	movl	%ebx, %ecx
+	andl	$0xffff, %ecx
+	orl	$IIO_CPUBUSNO_VALID, %ecx
 	movl	%eax, %ebx
 	andl	$IIO_CPUBUSNO_MASK, %eax
-	cmpl	$HSWEP_IIO_BUSNO, %eax
-	je	.Lverify_iio
+	cmpl	%ecx, %eax
+	je	.Lverify_window
+	/* The alternate map is supported only if already initialized. */
+	cmpl	$(HSWEP_UNCORE_BUS << 16), %edi
+	jne	.Lfail_iio
 	/* Only the documented reset values qualify an uninitialized IIO.
 	 * Check the entire tuple before the first IIO write.
 	 */
@@ -230,6 +270,7 @@ hswep_early_fabric_init:
 	andl	$IIO_CPUBUSNO_MASK, %eax
 	cmpl	$HSWEP_IIO_BUSNO, %eax
 	jne	.Lfail_iio
+.Lverify_window:
 	movl	(IIO_ECAM + IIO_MMCFG_BASE), %eax
 	andl	$IIO_MMCFG_ADDR_MASK, %eax
 	cmpl	$HSWEP_ECAM_BASE, %eax
