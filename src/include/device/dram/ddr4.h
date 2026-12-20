@@ -44,12 +44,20 @@ enum spd_dimm_type_ddr4 {
 	SPD_DDR4_DIMM_TYPE_MASK			= 0xf
 };
 
+struct ddr4_rcd {
+	bool valid;
+	bool mirrored;
+	u8 ca_drive;
+	u8 clock_drive;
+};
+
 /**
  * \brief DIMM characteristics
  *
  * The characteristics of each DIMM, as presented by the SPD
  */
 struct dimm_attr_ddr4_st {
+	struct ddr4_rcd rcd;
 	enum spd_memory_type dram_type;
 	enum spd_dimm_type_ddr4 dimm_type;
 	char part_number[SPD_DDR4_PART_LEN + 1];
@@ -95,7 +103,8 @@ struct ddr4_cycle_minima {
 };
 
 /* Input must contain a complete base block. No controller access.
- * Unsupported timebases, missing timings and bad CRC are rejected.
+ * SPD 1.0 may omit the entire tWR/tWTR tuple. Other missing timings,
+ * unsupported timebases and bad CRC are rejected.
  * All output structures remain unchanged on failure.
  */
 enum spd_status spd_decode_ddr4_timings(struct ddr4_spd_timings *out,
@@ -114,6 +123,13 @@ bool ddr4_merge_timings(struct ddr4_spd_timings *common,
 bool ddr4_timing_minima(const struct ddr4_spd_timings *spd, uint32_t tck_ps,
 		       uint64_t allowed_cas, uint32_t taa_max_ps,
 		       struct ddr4_cycle_minima *out);
+
+/* Fractional tCK = period_ps / clocks. Only the SPD comparison and
+ * the reported tck_ps are rounded to the nearest picosecond.
+ */
+bool ddr4_timing_minima_ratio(const struct ddr4_spd_timings *spd, uint32_t period_ps,
+			     uint32_t clocks, uint64_t allowed_cas, uint32_t taa_max_ps,
+			     struct ddr4_cycle_minima *out);
 
 enum cb_err spd_add_smbios17_ddr4(const u8 channel, const u8 slot,
 				const u16 selected_freq,

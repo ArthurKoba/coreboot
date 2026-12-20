@@ -153,11 +153,7 @@ const struct hswep_spd_inventory *hswep_spd_inventory(void)
 static void report_timing_candidate(void)
 {
 	struct hswep_memory_caps caps;
-	static const struct {
-		unsigned int mts, tck_ps;
-	} rates[] = {
-		{ 2133, 937 }, { 1866, 1071 }, { 1600, 1250 }, { 1333, 1500 },
-	};
+	static const unsigned int rates[] = { 2133, 1866, 1600, 1333 };
 	/* Conventional DDR4 MR0 encodings in the shared DDR4 library.
 	   CAPID3[19] limits CAS to 14 when extended latency is disabled. */
 	uint64_t cas = ((1ull << 27) - 1) & ~((1ull << 9) - 1);
@@ -197,15 +193,15 @@ static void report_timing_candidate(void)
 		return;
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(rates); i++) {
-		if (rates[i].mts > caps.max_mts)
+		if (rates[i] > caps.max_mts)
 			continue;
-		if (!ddr4_timing_minima(&inventory.common_timings, rates[i].tck_ps,
-				       cas, 18000, &inventory.candidate))
+		if (!hswep_timing_candidate(&inventory.common_timings, rates[i], cas,
+					    &inventory.candidate))
 			continue;
-		inventory.candidate_mts = rates[i].mts;
+		inventory.candidate_mts = rates[i];
 		const struct ddr4_cycle_minima *t = &inventory.candidate;
 		printk(BIOS_INFO, "DDR4 SPD/DMFC candidate (not applied): %u MT/s CL=%u RCD>=%u RP>=%u RAS>=%u RFC1>=%u\n",
-		       rates[i].mts, t->cas, t->minimum[DDR4_TRCD],
+		       rates[i], t->cas, t->minimum[DDR4_TRCD],
 		       t->minimum[DDR4_TRP], t->minimum[DDR4_TRAS],
 		       t->minimum[DDR4_TRFC1]);
 		return;
@@ -360,6 +356,18 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 			return false;
 		cfg.channel[ch] = (void *)HSWEP_ECAM_FN(bus, 19, ch + 2);
 	}
+	/* Reject unsupported populations before changing any controller state. */
+	struct hswep_ddr4_policy policy;
+	if (cpuid_eax(1) != 0x306f2 || plan.channel_mask != 0xa ||
+	    !mainboard_ddr4_policy(slots, &policy)) {
+		printk(BIOS_ERR, "Haswell-EP common DDRIO profile unavailable\n");
+		return false;
+	}
+	uint32_t mr[7];
+	if (!hswep_plan_mrs(&inventory.candidate, inventory.candidate_mts, &policy, mr)) {
+		printk(BIOS_ERR, "Haswell-EP JEDEC MR plan invalid\n");
+		return false;
+	}
 	if (!hswep_configure_imc_geometry(&cfg, &plan))
 		return false;
 	printk(BIOS_INFO, "Haswell-EP IMC geometry programmed: %u MiB channels=%02x ECC-capable=%u\n",
@@ -367,7 +375,7 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 	/* Legacy PCI and ECAM must identify the same PCU function. */
 	if (read_config(PCI_DEV(bus, 30, 1), 0) != 0x2f998086u) {
 		printk(BIOS_ERR, "PCU clock function unavailable\n");
-		return true;
+		return false;
 	}
 	const enum hswep_clock_request_result clock = hswep_request_mem_clock(
 		(void *)HSWEP_ECAM_FN(bus, 30, 1), cfg.global,
@@ -393,12 +401,6 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 		if (!hswep_program_timings(&cfg, csr, plan.channel_mask,
 						  &inventory.candidate, inventory.candidate_mts))
 			return false;
-		struct hswep_ddr4_policy policy;
-		if (cpuid_eax(1) != 0x306f2 || plan.channel_mask != 0xa || plan.ecc ||
-		    !mainboard_ddr4_policy(slots, &policy)) {
-			printk(BIOS_ERR, "Haswell-EP common DDRIO profile unavailable\n");
-			return false;
-		}
 		msr_t uncore = rdmsr(HSWEP_UNCORE_RATIO_LIMIT_MSR);
 		uint32_t limit;
 		if (!hswep_prepare_uncore_ratio((void *)HSWEP_ECAM_FN(bus, 30, 1),
@@ -441,6 +443,8 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 			if (!(plan.channel_mask & (1u << ch)))
 				continue;
+			if (plan.slot[ch][0].rcd.valid)
+				feedback[ch].rcd = &plan.slot[ch][0].rcd;
 			unsigned int dev = ch < 2 ? 20 : 23;
 			for (unsigned int i = 0; i < 2; i++) {
 				unsigned int fn = 4 + 2 * (ch & 1) + i;
@@ -470,56 +474,65 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 			return false;
 		}
 		capture_phy(trace, HSWEP_TRACE_PHY_AFTER, &cfg, bus, csr, feedback, plan.channel_mask);
-		uint32_t mr[7];
 		uint32_t ras_id = read_config(PCI_DEV(bus, 19, 1), 0);
 		if (ras_id != 0x2f718086) {
 			printk(BIOS_ERR, "Haswell-EP RAS ID=%08x expected=2f718086\n", ras_id);
 			return false;
 		}
-		if (!hswep_plan_mrs(&inventory.candidate, inventory.candidate_mts, &policy, mr)) {
-			printk(BIOS_ERR, "Haswell-EP JEDEC MR plan invalid\n");
-			return false;
-		}
-		if (!hswep_jedec_init(&cfg, (void *)HSWEP_ECAM_FN(bus, 19, 1), csr, &plan, mr)) {
+		if (!hswep_jedec_init(&cfg, (void *)HSWEP_ECAM_FN(bus, 19, 1), csr, &plan,
+				       inventory.candidate_mts, mr)) {
 			printk(BIOS_ERR, "Haswell-EP JEDEC initialization incomplete\n");
 			return false;
 		}
 		printk(BIOS_INFO, "Haswell-EP JEDEC sequencer ready; starting receive-enable\n");
-		bool rcven_ok = true;
+		unsigned int aligned = 0, observed = 0;
+		volatile void *ras = (void *)HSWEP_ECAM_FN(bus, 19, 1);
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 			if (!(plan.channel_mask & (1u << ch)))
 				continue;
 			unsigned int dev = 20 + ch / 2, fn = 2 + ch % 2;
-			uint32_t expected = ids[ch] + 0x20000;
-			uint32_t id = read_config(PCI_DEV(bus, dev, fn), 0);
-			if (id != expected) {
-				printk(BIOS_ERR, "IMC CH%u rank/IOSAV D%u:F%u ID=%08x expected=%08x\n",
-				       ch, dev, fn, id, expected);
-				rcven_ok = false;
+			if (read_config(PCI_DEV(bus, dev, fn), 0) != ids[ch] + 0x20000) {
+				printk(BIOS_ERR, "IMC CH%u rank/IOSAV unavailable\n", ch);
 				continue;
 			}
-			if (!hswep_train_receive_enable(&cfg,
-					(void *)HSWEP_ECAM_FN(bus, 19, 1), csr[ch],
-					(void *)HSWEP_ECAM_FN(bus, dev, fn),
-					&feedback[ch], ch, inventory.candidate_mts, mr, trace))
-				rcven_ok = false;
+			volatile void *aux = (void *)HSWEP_ECAM_FN(bus, dev, fn);
+			unsigned int ranks = plan.slot[ch][0].rank_mask;
+			unsigned int rcven = 0, mpr = 0;
+			for (unsigned int rank = 0; (ranks >> rank) != 0; rank++) {
+				if (!(ranks & (1u << rank)))
+					continue;
+				feedback[ch].rank = rank;
+				printk(BIOS_INFO, "IMC CH%u rank%u RCVEN start\n", ch, rank);
+				enum hswep_rcven_result result = hswep_train_receive_enable(
+					&cfg, ras, csr[ch], aux, &feedback[ch], ch,
+					inventory.candidate_mts, mr, trace);
+				if (result == HSWEP_RCVEN_ERROR)
+					return false;
+				if (result == HSWEP_RCVEN_MISSED)
+					continue;
+				rcven |= 1u << rank;
+				if (!hswep_probe_mpr(&cfg, ras, csr[ch], &feedback[ch], ch, mr[3])) {
+					printk(BIOS_ERR, "IMC CH%u rank%u MPR probe failed\n", ch, rank);
+					return false;
+				}
+				mpr |= 1u << rank;
+			}
+			if (rcven == ranks)
+				aligned |= 1u << ch;
+			if (mpr == ranks)
+				observed |= 1u << ch;
+			printk(BIOS_INFO, "IMC CH%u rank masks present=%x aligned=%x MPR observed=%x\n",
+			       ch, ranks, rcven, mpr);
 		}
-		if (!rcven_ok) {
-			printk(BIOS_ERR, "Haswell-EP receive-enable training incomplete\n");
+		printk(BIOS_INFO, "IMC channels present=%x aligned=%x MPR observed=%x\n",
+		       plan.channel_mask, aligned, observed);
+		if (aligned != plan.channel_mask || observed != plan.channel_mask)
 			return false;
-		}
-		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
-			if (!(plan.channel_mask & (1u << ch)))
-				continue;
-			if (!hswep_probe_mpr(&cfg, (void *)HSWEP_ECAM_FN(bus, 19, 1),
-					     csr[ch], &feedback[ch], ch, mr[3])) {
-				printk(BIOS_ERR, "Haswell-EP CH%u MPR observation incomplete\n", ch);
-				return false;
-			}
-		}
 		printk(BIOS_INFO, "Haswell-EP receive-enable complete; further DRAM training pending\n");
-	} else
+	} else {
 		printk(BIOS_ERR, "PCU clock request unavailable\n");
+		return false;
+	}
 	return true;
 }
 

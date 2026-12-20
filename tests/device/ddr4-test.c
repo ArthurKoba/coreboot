@@ -180,11 +180,87 @@ static void ddr4_high_cas_range_test(void **state)
 	assert_int_equal(spd_decode_ddr4_timings(&t, spd), SPD_STATUS_INVALID_FIELD);
 }
 
+static void ddr4_rev10_rdimm_test(void **state)
+{
+	/* Two-rank x4 DDR4-2133 RDIMM. Only the CRC-protected blocks matter. */
+	spd_ddr4_raw_data spd = {
+		[0] = 0x23, 0x10, 0x0c, 0x01, 0x84, 0x21, 0x00, 0x08,
+			0x00, 0x00, 0x00, 0x03, 0x08, 0x0b, 0x80, 0x00,
+		[16] = 0x00, 0x00, 0x08, 0x0c, 0xf4, 0x03, 0x00, 0x00,
+			0x6c, 0x6c, 0x6c, 0x11, 0x08, 0x74, 0x20, 0x08,
+		[32] = 0x00, 0x05, 0x70, 0x03, 0x00, 0x78, 0x1e, 0x2b,
+			0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		[48] = 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x0b, 0x0b, 0x0b, 0x0b,
+		[64] = 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b,
+			0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x00, 0x00,
+		[112] = 0x00, 0x00, 0x00, 0x00, 0x00, 0x86, 0xb5, 0xce,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0xc2, 0x00, 0xa2,
+		[128] = 0x11, 0x11, 0x00, 0x09, 0x00, 0x80, 0xb3, 0x30,
+			0x01, 0x65, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
+		[240] = 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x54, 0xed,
+	};
+	struct dimm_attr_ddr4_st d = { 0 };
+	struct ddr4_spd_timings t;
+
+	assert_int_equal(spd_decode_ddr4(&d, spd), SPD_STATUS_OK);
+	assert_int_equal(d.dimm_type, SPD_DDR4_DIMM_TYPE_RDIMM);
+	assert_int_equal(d.ranks, 2);
+	assert_int_equal(d.size_mb, 16384);
+	assert_int_equal(d.sdram_width, 0);
+	assert_true(d.ecc_extension);
+	assert_true(d.rcd.valid && d.rcd.mirrored);
+	assert_int_equal(d.rcd.ca_drive, 0x65);
+	assert_int_equal(d.rcd.clock_drive, 5);
+	assert_int_equal(spd_decode_ddr4_timings(&t, spd), SPD_STATUS_OK);
+	assert_int_equal(t.tck_min_ps, 938);
+	assert_int_equal(t.minimum_ps[DDR4_TWR], 15000);
+	assert_int_equal(t.minimum_ps[DDR4_TWTR_S], 2500);
+	assert_int_equal(t.minimum_ps[DDR4_TWTR_L], 7500);
+	struct ddr4_cycle_minima cycles;
+	assert_true(ddr4_timing_minima_ratio(&t, 15000, 16, UINT64_MAX, 18000, &cycles));
+	assert_int_equal(cycles.tck_ps, 938);
+	assert_int_equal(cycles.minimum[DDR4_TWR], 16);
+	assert_int_equal(cycles.minimum[DDR4_TWTR_L], 8);
+	assert_int_equal(cycles.minimum[DDR4_TWTR_S], 3);
+	assert_int_equal(t.tck_min_ps, 938);
+	t.tck_min_ps = 939;
+	assert_false(ddr4_timing_minima_ratio(&t, 15000, 16, UINT64_MAX, 18000, &cycles));
+	t.tck_min_ps = 938;
+	t.minimum_ps[DDR4_TWR]++;
+	assert_true(ddr4_timing_minima_ratio(&t, 15000, 16, UINT64_MAX, 18000, &cycles));
+	assert_int_equal(cycles.minimum[DDR4_TWR], 17);
+	t.minimum_ps[DDR4_TWR] = UINT32_MAX;
+	assert_false(ddr4_timing_minima_ratio(&t, 15000, 16, UINT64_MAX, 18000, &cycles));
+	assert_false(ddr4_timing_minima_ratio(&t, 15000, 0, UINT64_MAX, 18000, &cycles));
+	assert_int_equal(cycles.minimum[DDR4_TWR], 17);
+
+	spd[137] ^= 1;
+	assert_int_equal(spd_decode_ddr4(&d, spd), SPD_STATUS_CRC_ERROR);
+	spd[137] ^= 1;
+	spd[3] = SPD_DDR4_DIMM_TYPE_UDIMM;
+	set_base_crc(spd);
+	assert_int_equal(spd_decode_ddr4(&d, spd), SPD_STATUS_OK);
+	assert_false(d.rcd.valid);
+	assert_false(d.rcd.mirrored);
+	assert_int_equal(d.rcd.ca_drive, 0);
+	assert_int_equal(d.rcd.clock_drive, 0);
+	spd[42] = 120;
+	set_base_crc(spd);
+	assert_int_equal(spd_decode_ddr4_timings(&t, spd), SPD_STATUS_INVALID_FIELD);
+	spd[42] = 0;
+	spd[1] = 0x11;
+	set_base_crc(spd);
+	assert_int_equal(spd_decode_ddr4_timings(&t, spd), SPD_STATUS_INVALID_FIELD);
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(ddr4_speed_mhz_to_mts_test),
 		cmocka_unit_test(ddr4_spd_timings_test),
+		cmocka_unit_test(ddr4_rev10_rdimm_test),
 		cmocka_unit_test(ddr4_timing_failures_test),
 		cmocka_unit_test(ddr4_common_timings_test),
 		cmocka_unit_test(ddr4_high_cas_range_test),

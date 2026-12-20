@@ -88,9 +88,7 @@ bool mainboard_get_dimm_slots(const struct hswep_spd_inventory *inv,
 	return true;
 }
 
-/* Initial JEDEC values for the observed 1DPC single-rank x8 UDIMMs.
- * These are bring-up defaults, not measured termination or Vref results.
- */
+/* Initial 1DPC settings. Final ODT and Vref require training. */
 bool mainboard_ddr4_policy(
 	const struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL],
 	struct hswep_ddr4_policy *policy)
@@ -100,13 +98,24 @@ bool mainboard_ddr4_policy(
 			const struct hswep_dimm_slot *s = &slots[ch][slot];
 			if (s->state != HSWEP_SLOT_POPULATED)
 				continue;
-			if (slot || !s->dimm || s->dimm->ranks != 1 ||
-			    s->dimm->dimm_type != SPD_DDR4_DIMM_TYPE_UDIMM ||
-			    s->dimm->sdram_width != 1 || s->dimm->ecc_extension)
+			const struct dimm_attr_ddr4_st *d = s->dimm;
+			if (slot || !d)
 				return false;
+			if (d->dimm_type == SPD_DDR4_DIMM_TYPE_RDIMM) {
+				if (!d->rcd.valid || d->ranks != 2 || d->sdram_width != 0 ||
+				    !d->ecc_extension || d->row_bits > 17)
+					return false;
+			} else if (d->dimm_type != SPD_DDR4_DIMM_TYPE_UDIMM ||
+				   d->ranks != 1 || d->sdram_width != 1 || d->ecc_extension) {
+				return false;
+			}
 		}
 	}
+	if (!slots[1][0].dimm || !slots[3][0].dimm ||
+	    slots[1][0].dimm->dimm_type != slots[3][0].dimm->dimm_type)
+		return false;
 	*policy = (struct hswep_ddr4_policy) {
+		.x4 = slots[1][0].dimm->sdram_width == 0,
 		.rtt_nom = DDR4_MR1_RTT_NOM_RZQ_4,
 		.drive = DDR4_MR1_ODIMP_RZQ_7,
 		.rtt_wr = DDR4_MR2_RTT_WR_OFF,
@@ -387,7 +396,7 @@ exit:
 	return ok;
 }
 
-/* 330788-003 sections 10.1.49–51 and 12.9.1: preserve reset evidence. */
+/* 330788-003 sections 10.1.49-51 and 12.9.1: preserve reset evidence. */
 static bool lab_pm_policy(void)
 {
 	const pci_devfn_t lpc = PCI_DEV(0, 31, 0);

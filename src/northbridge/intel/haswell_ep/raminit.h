@@ -5,7 +5,7 @@
 
 #include <device/dram/ddr4.h>
 
-/* Intel 330784-003 §2.3.2. Only the documented geometry fields.
+/* Intel 330784-003 section 2.3.2. Only the documented geometry fields.
  * Preserve all other fields. Paired-channel DDR4 mode, rank-disable,
  * empty-slot policy and the actual write sequence belong to IMC setup.
  */
@@ -15,6 +15,7 @@ struct hswep_dimm_geometry {
 	uint32_t mtr;
 	uint32_t size_mib;
 	uint8_t rank_mask;
+	struct ddr4_rcd rcd;
 };
 
 /* Input: successfully decoded SPD for a conventional symmetric monolithic
@@ -87,6 +88,9 @@ enum hswep_clock_request_result hswep_request_mem_clock(
 bool hswep_prepare_uncore_ratio(volatile void *pcu, volatile void *imc,
 	unsigned int mts, uint32_t current, uint32_t *target);
 
+bool hswep_timing_candidate(const struct ddr4_spd_timings *spd, unsigned int mts,
+			    uint64_t allowed_cas, struct ddr4_cycle_minima *out);
+
 /* Per-channel timing CSRs are distinct from the TAD windows used for
  * DIMMMTR. Primary, secondary, bank-group and refresh fields are planned
  * before writing. Turnaround, power policy and JEDEC remain separate.
@@ -114,7 +118,7 @@ bool hswep_prepare_ddrio(volatile void *imc);
 bool hswep_ddrio_common_init(volatile void *imc,
 	volatile void *const pair[2], unsigned int mts);
 
-/* Initial mode registers for a conventional one-rank DDR4 UDIMM. The
+/* Initial mode registers for DDR4 UDIMM and RDIMM. The
  * electrical policy is supplied by the board; this is not trained ODT/Vref.
  */
 struct hswep_ddr4_policy {
@@ -123,6 +127,7 @@ struct hswep_ddr4_policy {
 	enum ddr4_mr2_rtt_wr rtt_wr;
 	enum ddr4_mr5_rtt_park rtt_park;
 	uint8_t vref;
+	bool x4;
 };
 
 bool mainboard_ddr4_policy(
@@ -139,15 +144,18 @@ bool hswep_plan_mrs(const struct ddr4_cycle_minima *timings, unsigned int mts,
 bool hswep_encode_ddr4_command(unsigned int rank, uint32_t command, uint32_t words[2]);
 bool hswep_encode_mpr_read(unsigned int rank, unsigned int location, uint32_t words[2]);
 
-/* Single-HA x8 UDIMM byte-lane feedback windows. This mapping is not a
+/* Single-HA byte-lane feedback includes the optional check byte. This is not a
  * training result. Each function must be qualified before accessing CSR.
  */
 #define HSWEP_DATA_BYTES 8
+#define HSWEP_MAX_LANES (HSWEP_DATA_BYTES + 1)
 struct hswep_ddrio_feedback_config {
 	volatile void *group[2];
+	const struct ddr4_rcd *rcd; /* NULL for an unbuffered DIMM */
+	uint8_t rank;
 };
-/* Initial command/address, byte-lane and rank-zero PHY controls for
- * Haswell-EP stepping 2, 1.2 V DDR4, one rank of x8 UDIMM.
+/* Initial command/address, byte-lane and per-rank PHY controls for
+ * Haswell-EP stepping 2, 1.2 V DDR4, 1Rx8 UDIMM or 2Rx4 RDIMM.
  * Caller qualifies CPU and board topology. Receiver termination and rank
  * register seeds are initialization values, not trained delay settings.
  */
@@ -156,7 +164,7 @@ bool hswep_ddrio_lane_init(volatile void *imc,
 	unsigned int channel_mask, unsigned int receiver_ohms);
 
 bool hswep_ddrio_feedback(const struct hswep_ddrio_feedback_config *ddrio,
-	unsigned int channel, uint16_t feedback[HSWEP_DATA_BYTES][2]);
+	unsigned int channel, uint16_t feedback[HSWEP_MAX_LANES][2]);
 
 /* Send MPR reads at locations 0 and 3 and observe the raw feedback fields.
  * True means the observation sequence completed and normal MR3 restored;
@@ -171,23 +179,29 @@ bool hswep_probe_mpr(const struct hswep_imc_config *config, volatile void *ras,
  */
 bool hswep_rcven_window(const uint32_t pass[4], uint16_t *center, uint16_t *width);
 
-/* Receive-enable alignment on one qualified rank-zero x8 UDIMM channel.
- * True requires a measured window and completed preamble alignment.
- * This is only receive-enable training, not a complete DRAM data test.
+/* A missed window permits the next rank only after verified rollback.
+ * Controller errors, timeouts and incomplete cleanup stop the sequence.
  */
+enum hswep_rcven_result {
+	HSWEP_RCVEN_ERROR,
+	HSWEP_RCVEN_MISSED,
+	HSWEP_RCVEN_ALIGNED,
+};
+
 struct hswep_trace_plan;
 struct hswep_trace_plan *mainboard_trace_prepare(void);
 
-bool hswep_train_receive_enable(const struct hswep_imc_config *config, volatile void *ras,
+enum hswep_rcven_result hswep_train_receive_enable(
+	const struct hswep_imc_config *config, volatile void *ras,
 	volatile void *csr, volatile void *aux, const struct hswep_ddrio_feedback_config *ddrio,
 	unsigned int ch, unsigned int mts, const uint32_t mr[7], struct hswep_trace_plan *trace);
 
-/* Cold JEDEC RESET/CKE, MRS and ZQCL for 1DPC, single-rank UDIMM.
+/* Cold JEDEC RESET/CKE, MRS and ZQCL for 1DPC DDR4.
  * Completion means the controller executed the command sequence, not that
  * memory reads, leveling or Vref training have passed.
  */
 bool hswep_jedec_init(const struct hswep_imc_config *config, volatile void *ras,
 	volatile void *const csr[HSWEP_CHANNELS], const struct hswep_imc_geometry *plan,
-	const uint32_t mr[7]);
+	unsigned int mts, const uint32_t mr[7]);
 
 #endif

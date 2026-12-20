@@ -51,7 +51,7 @@ bool hswep_imc_prepare_spd(const struct hswep_smbus_io *io)
 	struct hswep_smbus_segment seg;
 	uint32_t period, init;
 
-	/* 330784-003 §2.1.4 and reference pre-SPD observation:
+	/* 330784-003 section 2.1.4 and reference pre-SPD observation:
 	   all clocks/refresh/training inactive; RESET_IO remains set.
 	   Accept only the observed pre-RAM states, not a trained or resumed MC. */
 	if (!spd_preconditions(io, &period) || io->read32(io->ctx, IMC_MCMTR) != 0)
@@ -313,7 +313,7 @@ enum hswep_smbus_result hswep_spd_dump(const struct hswep_smbus_io *io,
 	return read_image(io, segment, slave, data, true);
 }
 
-/* 330784-003 §§2.1.14-15. A locked controller may reject the request
+/* 330784-003 sections 2.1.14-15. A locked controller may reject the request
  * outside SMM. Never issue CMD without first observing write permission.
  * This does not change any EEPROM protection register.
  */

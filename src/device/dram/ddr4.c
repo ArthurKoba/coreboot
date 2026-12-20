@@ -194,7 +194,16 @@ int spd_decode_ddr4(struct dimm_attr_ddr4_st *dimm, spd_ddr4_raw_data spd)
 	}
 
 	dimm->dram_type = SPD_MEMORY_TYPE_DDR4_SDRAM;
-	dimm->dimm_type = spd[3] & ((1 << 4) - 1);
+	dimm->dimm_type = spd[3] & SPD_DDR4_DIMM_TYPE_MASK;
+	/* RDIMM module-specific block, covered by the second CRC. */
+	dimm->rcd = (struct ddr4_rcd) { 0 };
+	dimm->rcd.valid = dimm->dimm_type == SPD_DDR4_DIMM_TYPE_RDIMM &&
+		spd_bytes_used >= 256 && !(spd[3] & 0xf0);
+	if (dimm->rcd.valid) {
+		dimm->rcd.mirrored = spd[136] & 1;
+		dimm->rcd.ca_drive = spd[137];
+		dimm->rcd.clock_drive = spd[138] & 0xf;
+	}
 
 	reg8 = spd[13] & ((1 << 4) - 1);
 	dimm->bus_width = reg8;
@@ -243,7 +252,7 @@ int spd_decode_ddr4(struct dimm_attr_ddr4_st *dimm, spd_ddr4_raw_data spd)
 	return SPD_STATUS_OK;
 }
 
-/* JEDEC 21-C Annex L, base configuration bytes 17–45 and 117–125.
+/* JEDEC 21-C Annex L, base configuration bytes 17-45 and 117-125.
  * Use the same MTB/FTB arithmetic as the Cavium BDK DDR4 initialization
  * and keep the result independent of that controller's register layout.
  */
@@ -305,8 +314,15 @@ enum spd_status spd_decode_ddr4_timings(struct ddr4_spd_timings *out,
 	min_ps[DDR4_TWTR_S] = ddr4_time_ps(((spd[43] & 0xf) << 8) | spd[44], 0);
 	min_ps[DDR4_TWTR_L] = ddr4_time_ps(((spd[43] & 0xf0) << 4) | spd[45], 0);
 
-	/* Some early SPD revisions do not describe the last three timings.
-	   Do not guess missing values in the common decoder. */
+	/* SPD 1.0 predates the write recovery and turnaround fields.
+	 * Use the DDR4 speed-bin minima only for a wholly absent tuple.
+	 * Controller-specific nCK limits still apply after conversion.
+	 */
+	if (spd[1] == 0x10 && !spd[41] && !spd[42] && !spd[43] && !spd[44] && !spd[45]) {
+		min_ps[DDR4_TWR] = 15000;
+		min_ps[DDR4_TWTR_S] = 2500;
+		min_ps[DDR4_TWTR_L] = 7500;
+	}
 	for (unsigned int i = 0; i < DDR4_TIMING_COUNT; i++) {
 		if (min_ps[i] <= 0)
 			return SPD_STATUS_INVALID_FIELD;
@@ -352,25 +368,39 @@ bool ddr4_timing_minima(const struct ddr4_spd_timings *spd, uint32_t tck_ps,
 		       uint64_t allowed_cas, uint32_t taa_max_ps,
 		       struct ddr4_cycle_minima *out)
 {
+	return ddr4_timing_minima_ratio(spd, tck_ps, 1, allowed_cas, taa_max_ps, out);
+}
+
+bool ddr4_timing_minima_ratio(const struct ddr4_spd_timings *spd, uint32_t period_ps,
+			     uint32_t clocks, uint64_t allowed_cas, uint32_t taa_max_ps,
+			     struct ddr4_cycle_minima *out)
+{
 	struct ddr4_cycle_minima result;
 	uint64_t cas;
 
-	if (!out || !ddr4_timings_valid(spd) || tck_ps < spd->tck_min_ps ||
-	    tck_ps > spd->tck_max_ps || !taa_max_ps)
+	if (!out || !ddr4_timings_valid(spd) || !clocks || period_ps < clocks ||
+	    !taa_max_ps || taa_max_ps > UINT32_MAX / clocks)
 		return false;
 
-	result.tck_ps = tck_ps;
+	/* SPD expresses the clock period to the nearest picosecond. Use
+	 * the exact ratio for all nCK limits to avoid accumulating error.
+	 */
+	result.tck_ps = period_ps / clocks +
+		(period_ps % clocks >= clocks - clocks / 2);
+	if (result.tck_ps < spd->tck_min_ps || result.tck_ps > spd->tck_max_ps)
+		return false;
 	for (unsigned int i = 0; i < DDR4_TIMING_COUNT; i++) {
-		/* Round up without an addition that could overflow. */
-		result.minimum[i] = spd->minimum_ps[i] / tck_ps +
-			!!(spd->minimum_ps[i] % tck_ps);
+		if (spd->minimum_ps[i] > UINT32_MAX / clocks)
+			return false;
+		uint32_t scaled = spd->minimum_ps[i] * clocks;
+		result.minimum[i] = scaled / period_ps + !!(scaled % period_ps);
 	}
 
 	cas = spd->cas_supported & allowed_cas;
 	for (unsigned int cl = MAX(7u, result.minimum[DDR4_TAA]); cl <= 52; cl++) {
 		if (!(cas & (1ull << cl)))
 			continue;
-		if (cl > taa_max_ps / tck_ps)
+		if (cl > taa_max_ps * clocks / period_ps)
 			break;
 		result.cas = cl;
 		result.minimum[DDR4_TAA] = cl;
