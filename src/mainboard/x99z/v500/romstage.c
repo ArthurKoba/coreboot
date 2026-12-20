@@ -22,6 +22,7 @@
 #include <southbridge/intel/common/pmutil.h>
 #include <southbridge/intel/wellsburg/pm.h>
 #include <southbridge/intel/wellsburg/gpio.h>
+#include "spd_service.h"
 
 static uint32_t imc_read32(void *ctx, unsigned int reg)
 {
@@ -790,8 +791,8 @@ void mainboard_romstage_entry(void)
 	const uintptr_t base = uart_platform_base(CONFIG_UART_FOR_CONSOLE);
 	unsigned int pos = 0, received = 0, errors = 0, rejected = 0;
 	uint8_t command = 0;
-	char trace_args[HSWEP_TRACE_ARG_LEN];
-	unsigned int trace_len = 0;
+	char args[SPD_FRAME_MAX];
+	unsigned int arg_len = 0;
 	bool scan_allowed;
 
 	lab_capid_report();
@@ -821,7 +822,7 @@ void mainboard_romstage_entry(void)
 			continue;
 		}
 		if (!(status & 1)) {
-			udelay(100);
+			udelay(1);
 			continue;
 		}
 
@@ -830,7 +831,7 @@ void mainboard_romstage_entry(void)
 		/* Synchronize on the full prefix. Never log individual invalid bytes. */
 		if (ch == '!') {
 			pos = 1;
-			trace_len = 0;
+			arg_len = 0;
 			continue;
 		}
 		if (pos < sizeof(prefix) - 1) {
@@ -846,22 +847,22 @@ void mainboard_romstage_entry(void)
 			if (ch != '?' && ch != 'p' && ch != 'i' && ch != 's' && ch != 'q' &&
 			    ch != 'r' && ch != 'm' && ch != 'b' &&
 			    ch != 'o' && ch != 'w' && ch != 'n' && ch != 'R' && ch != 'F' &&
-			    ch != '8' && ch != '9' && ch != 't' && ch != 'c') {
+			    ch != '8' && ch != '9' && ch != 't' && ch != 'c' && ch != 'd') {
 				pos = 0;
 				rejected++;
 				continue;
 			}
 			command = ch;
-			trace_len = 0;
+			arg_len = 0;
 			pos++;
 			continue;
 		}
-		if (command == 't' && ch != '\n') {
-			if (trace_len == sizeof(trace_args)) {
+		if ((command == 't' || command == 'd') && ch != '\n') {
+			if (arg_len == (command == 't' ? HSWEP_TRACE_ARG_LEN : sizeof(args))) {
 				pos = 0;
 				rejected++;
 			} else {
-				trace_args[trace_len++] = ch;
+				args[arg_len++] = ch;
 			}
 			continue;
 		}
@@ -873,17 +874,28 @@ void mainboard_romstage_entry(void)
 		pos = 0;
 
 		switch (command) {
+		case 'd': {
+			struct hswep_smbus_io io;
+			char reply[SPD_REPLY_SIZE];
+			bool ready = scan_allowed && hswep_spd_service_io(&io);
+
+			scan_allowed = spd_service(ready ? &io : NULL, args, arg_len,
+						   reply, udelay);
+			if (reply[0])
+				printk(BIOS_INFO, "SPD1 %s\n", reply);
+			break;
+		}
 		case 'c':
 			lab_trace_capture_report();
 			break;
 		case 't':
-			if (trace_len == sizeof(trace_args))
-				lab_trace_read(trace_args);
+			if (arg_len == HSWEP_TRACE_ARG_LEN)
+				lab_trace_read(args);
 			else
 				printk(BIOS_INFO, "TRACE ERR length\n");
 			break;
 		case '?':
-			printk(BIOS_INFO, "LAB commands: !DRS:p ping; i IMC; s SPD; r route; m PM; b arm button test; o direct S5; w direct S5 without PCIe wake; n S5 with SIO preparation; R board reset; F full reset; 8 POST80; 9 POST90; q halt (LF)\n");
+			printk(BIOS_INFO, "LAB commands: !DRS:p ping; i IMC; s SPD; d SPD service; r route; m PM; b arm button test; o direct S5; w direct S5 without PCIe wake; n S5 with SIO preparation; R board reset; F full reset; 8 POST80; 9 POST90; q halt (LF)\n");
 			break;
 		case 'p':
 			printk(BIOS_INFO, "LAB PONG RX=%u ERR=%u REJECT=%u\n",

@@ -4,6 +4,7 @@ tests-y += haswell-ep-imc-smbus-test
 haswell-ep-imc-smbus-test-srcs += tests/northbridge/haswell-ep-imc-smbus-test.c
 haswell-ep-imc-smbus-test-srcs += src/northbridge/intel/haswell_ep/imc_snapshot.c
 haswell-ep-imc-smbus-test-srcs += src/northbridge/intel/haswell_ep/imc_smbus.c
+haswell-ep-imc-smbus-test-srcs += src/mainboard/x99z/v500/spd_service.c
 haswell-ep-imc-smbus-test-srcs += src/northbridge/intel/haswell_ep/raminit.c
 haswell-ep-imc-smbus-test-srcs += src/northbridge/intel/haswell/native_raminit/ranges.c
 haswell-ep-imc-smbus-test-srcs += src/device/dram/ddr_common.c

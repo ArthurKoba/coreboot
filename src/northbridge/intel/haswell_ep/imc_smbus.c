@@ -189,9 +189,16 @@ static bool valid_ddr4_base(const uint8_t *spd)
 		ddr_crc16(spd, 126) == ((uint16_t)spd[127] << 8 | spd[126]);
 }
 
-enum hswep_smbus_result hswep_smbus_read_ddr4_spd(
+static bool ddr4_header(const uint8_t *spd, bool raw)
+{
+	if (!raw)
+		return valid_ddr4_base(spd);
+	return spd[2] == SPD_MEMORY_TYPE_DDR4_SDRAM && (spd[0] & 0x70) == 0x20;
+}
+
+static enum hswep_smbus_result read_image(
 	const struct hswep_smbus_io *io, unsigned int segment, unsigned int slave,
-	spd_ddr4_raw_data data)
+	spd_ddr4_raw_data data, bool raw)
 {
 	spd_ddr4_raw_data spd;
 	const unsigned int page_size = sizeof(spd) / 2;
@@ -209,7 +216,18 @@ enum hswep_smbus_result hswep_smbus_read_ddr4_spd(
 	if (r != HSWEP_SMBUS_OK)
 		return r;
 
-	if (!valid_ddr4_base(spd)) {
+	/* DDR3 has no DDR4 page register. During normal discovery reject it
+	 * as a training candidate without sending EE1004 page commands. */
+	if (spd[2] == 0x0b && (spd[0] & 0x70) == 0x10) {
+		if (!raw)
+			return HSWEP_SMBUS_BAD_SPD;
+		r = read_spd_range(io, segment, slave, spd, 128, page_size);
+		if (r == HSWEP_SMBUS_OK)
+			memcpy(data, spd, page_size);
+		return r;
+	}
+
+	if (!ddr4_header(spd, raw)) {
 		/* A warm reset need not reset an EEPROM's selected page.
 		 * Only attempt recovery after a responding endpoint and an
 		 * unsuccessful RPA; a NACK alone does not establish page one.
@@ -228,7 +246,7 @@ enum hswep_smbus_result hswep_smbus_read_ddr4_spd(
 		r = read_spd_range(io, segment, slave, spd, 0, 128);
 		if (r != HSWEP_SMBUS_OK)
 			return r;
-		if (!valid_ddr4_base(spd))
+		if (!ddr4_header(spd, raw))
 			return HSWEP_SMBUS_BAD_SPD;
 	}
 
@@ -242,15 +260,20 @@ enum hswep_smbus_result hswep_smbus_read_ddr4_spd(
 	upper = spd_page_op(io, segment, SPD_PAGE_1, true);
 	if (spd_result_uncertain(upper))
 		return upper;
-	if (upper == HSWEP_SMBUS_OK) {
-		r = spd_page_op(io, segment, SPD_PAGE_0, false);
-		if (spd_result_uncertain(r))
-			return r;
-		upper = r == HSWEP_SMBUS_ERROR ?
-			read_spd_range(io, segment, slave, spd + page_size, 0, page_size) :
-			HSWEP_SMBUS_BAD_SPD;
+	/* Some EE1004 devices change pages without acknowledging SPA1.
+	 * Check RPA even after a completed select error. SBE is ambiguous:
+	 * require a full, distinct upper page and verified return to page zero.
+	 * Never use this fallback to authorize an EEPROM write.
+	 */
+	r = spd_page_op(io, segment, SPD_PAGE_0, false);
+	if (spd_result_uncertain(r))
+		return r;
+	if (r == HSWEP_SMBUS_ERROR) {
+		upper = read_spd_range(io, segment, slave, spd + page_size, 0, page_size);
 		if (spd_result_uncertain(upper))
 			return upper;
+	} else if (upper == HSWEP_SMBUS_OK) {
+		upper = HSWEP_SMBUS_BAD_SPD;
 	}
 
 	/* A completed NACK may still have selected a page. Restore page zero
@@ -275,4 +298,120 @@ enum hswep_smbus_result hswep_smbus_read_ddr4_spd(
 		return HSWEP_SMBUS_BAD_SPD;
 	memcpy(data, spd, sizeof(spd));
 	return HSWEP_SMBUS_OK;
+}
+
+enum hswep_smbus_result hswep_smbus_read_ddr4_spd(
+	const struct hswep_smbus_io *io, unsigned int segment, unsigned int slave,
+	spd_ddr4_raw_data data)
+{
+	return read_image(io, segment, slave, data, false);
+}
+
+enum hswep_smbus_result hswep_spd_dump(const struct hswep_smbus_io *io,
+	unsigned int segment, unsigned int slave, spd_ddr4_raw_data data)
+{
+	return read_image(io, segment, slave, data, true);
+}
+
+/* 330784-003 §§2.1.14-15. A locked controller may reject the request
+ * outside SMM. Never issue CMD without first observing write permission.
+ * This does not change any EEPROM protection register.
+ */
+static enum hswep_smbus_result program_byte(const struct hswep_smbus_io *io,
+	unsigned int seg, unsigned int sa, uint8_t off, uint8_t value,
+	void (*delay_us)(unsigned int))
+{
+	struct hswep_smbus_segment before;
+	uint32_t period;
+	uint8_t check;
+
+	if (!spd_preconditions(io, &period) || !spd_segment_idle(io, seg, &before))
+		return HSWEP_SMBUS_UNAVAILABLE;
+	uint32_t control = before.control & ~(1u << 26);
+	io->write32(io->ctx, HSWEP_IMC_SMB_CNTL(seg), control);
+	uint32_t actual = io->read32(io->ctx, HSWEP_IMC_SMB_CNTL(seg));
+	if (actual != control)
+		return actual == before.control ? HSWEP_SMBUS_LOCKED : HSWEP_SMBUS_UNAVAILABLE;
+
+	io->write32(io->ctx, HSWEP_IMC_SMB_CMD(seg), SMB_TRIGGER | (1u << 27) |
+		    (sa << 24) | ((uint32_t)off << 16) | value);
+	for (unsigned int i = 0; i < SMB_POLL_LIMIT; i++) {
+		uint32_t cmd = io->read32(io->ctx, HSWEP_IMC_SMB_CMD(seg));
+		uint32_t status = io->read32(io->ctx, HSWEP_IMC_SMB_STAT(seg));
+
+		if (cmd == UINT32_MAX || status == UINT32_MAX)
+			return HSWEP_SMBUS_UNAVAILABLE;
+		if (cmd & SMB_TRIGGER || status & SMB_BUSY || !(status & (SMB_WOD | SMB_SBE))) {
+			__asm__ volatile ("pause" ::: "memory");
+			continue;
+		}
+		io->write32(io->ctx, HSWEP_IMC_SMB_CNTL(seg), before.control);
+		if (io->read32(io->ctx, HSWEP_IMC_SMB_CNTL(seg)) != before.control)
+			return HSWEP_SMBUS_UNAVAILABLE;
+		if (status & SMB_SBE)
+			return HSWEP_SMBUS_ERROR;
+		delay_us(10000);
+		enum hswep_smbus_result r = hswep_smbus_read_spd_byte(io, seg, sa, off, &check);
+
+		if (r != HSWEP_SMBUS_OK)
+			return r;
+		return check == value ? HSWEP_SMBUS_OK : HSWEP_SMBUS_VERIFY;
+	}
+	return HSWEP_SMBUS_TIMEOUT;
+}
+
+static bool crc_matches(const uint8_t *block, unsigned int count)
+{
+	return ddr_crc16(block, count) == (block[126] | (block[127] << 8));
+}
+
+enum hswep_smbus_result hswep_spd_program(const struct hswep_smbus_io *io,
+	unsigned int seg, unsigned int sa, const uint8_t *original, const uint8_t *image,
+	unsigned int size, void (*delay_us)(unsigned int))
+{
+	spd_ddr4_raw_data check;
+	enum hswep_smbus_result r;
+	bool ddr3 = size == 256;
+
+	if (!original || !image || !delay_us || (!ddr3 && size != 512) ||
+	    original[2] != image[2] ||
+	    (ddr3 ? (image[2] != 0x0b || (image[0] & 0x70) != 0x10 ||
+		     !crc_matches(image, image[0] & 0x80 ? 117 : 126)) :
+		    (!valid_ddr4_base(image) || !crc_matches(image + 128, 126) ||
+		     !memcmp(image, image + 256, 256))))
+		return HSWEP_SMBUS_BAD_SPD;
+	r = hswep_spd_dump(io, seg, sa, check);
+	if (r != HSWEP_SMBUS_OK)
+		return r;
+	if (check[2] != image[2] || memcmp(check, original, size))
+		return HSWEP_SMBUS_CHANGED;
+
+	for (unsigned int base = 0; base < size; base += 256) {
+		if (!memcmp(original + base, image + base, 256))
+			continue;
+		if (base) {
+			r = spd_page_op(io, seg, SPD_PAGE_1, true);
+			if (r == HSWEP_SMBUS_OK) {
+				r = spd_page_op(io, seg, SPD_PAGE_0, false);
+				if (!spd_result_uncertain(r))
+					r = r == HSWEP_SMBUS_ERROR ? HSWEP_SMBUS_OK :
+						HSWEP_SMBUS_VERIFY;
+			}
+		}
+		for (unsigned int i = base; i < base + 256 && r == HSWEP_SMBUS_OK; i++)
+			if (original[i] != image[i])
+				r = program_byte(io, seg, sa, i - base, image[i], delay_us);
+		if (spd_result_uncertain(r))
+			return r;
+		if (base && (spd_result_uncertain(spd_page_op(io, seg, SPD_PAGE_0, true)) ||
+			     spd_page_op(io, seg, SPD_PAGE_0, false) != HSWEP_SMBUS_OK))
+			return HSWEP_SMBUS_UNAVAILABLE;
+		if (r != HSWEP_SMBUS_OK)
+			return r;
+	}
+	r = hswep_spd_dump(io, seg, sa, check);
+	if (r != HSWEP_SMBUS_OK)
+		return r;
+	return check[2] == image[2] && !memcmp(check, image, size) ?
+		HSWEP_SMBUS_OK : HSWEP_SMBUS_VERIFY;
 }

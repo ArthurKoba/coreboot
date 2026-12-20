@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <northbridge/intel/haswell_ep/imc_smbus.h>
+#include <mainboard/x99z/v500/spd_service.h>
 #include <string.h>
 #include <tests/test.h>
 
@@ -673,6 +674,9 @@ struct paged_spd_mock {
 	unsigned int page, control_writes, page_writes;
 	bool fail_upper, fail_restore, alias_upper, stall_select;
 	bool fail_first, fail_later;
+	bool nack_select, ignore_select;
+	bool locked, ignore_write;
+	unsigned int programmed;
 };
 
 static uint32_t paged_read32(void *ctx, unsigned int reg)
@@ -697,7 +701,9 @@ static void paged_write32(void *ctx, unsigned int reg, uint32_t value)
 	struct paged_spd_mock *m = ctx;
 
 	if (reg == HSWEP_IMC_SMB_CNTL(1)) {
-		assert_true(value == 0x6c000000 || value == 0xac000000);
+		assert_true(value == 0x6c000000 || value == 0xac000000 || value == 0xa8000000);
+		if (value == 0xa8000000 && m->locked)
+			return;
 		assert_true(!(m->command & (1u << 31)));
 		m->control = value;
 		m->control_writes++;
@@ -717,8 +723,9 @@ static void paged_write32(void *ctx, unsigned int reg, uint32_t value)
 				m->status = 1u << 28;
 				return;
 			}
-			m->page = 1;
-			m->status = 1u << 30;
+			if (!m->ignore_select)
+				m->page = 1;
+			m->status = m->nack_select ? SMB_SBE : SMB_WOD;
 			return;
 		case 0x9e000000:
 			m->page_writes++;
@@ -729,6 +736,14 @@ static void paged_write32(void *ctx, unsigned int reg, uint32_t value)
 		default:
 			fail_msg("Unexpected page operation %x", value);
 		}
+	}
+	if (m->control == 0xa8000000) {
+		assert_int_equal(value & 0xff00ff00, 0x8c000000);
+		if (!m->ignore_write)
+			m->bytes[m->page * 256 + ((value >> 16) & 255)] = value;
+		m->programmed++;
+		m->status = SMB_WOD;
+		return;
 	}
 	assert_int_equal(m->control, 0xac000000);
 	assert_int_equal(value & 0xff00ffff, 0x84000000);
@@ -762,6 +777,128 @@ static void init_paged_spd(struct paged_spd_mock *m)
 	memcpy(m->bytes + SPD_DDR4_PART_OFF, "TEST DDR4", 9);
 }
 
+static void write_delay(unsigned int us)
+{
+	assert_int_equal(us, 10000);
+}
+
+static void service_frame(const struct hswep_smbus_io *io, char op, uint8_t block,
+	const uint8_t *data, unsigned int length, uint8_t status)
+{
+	static const char digits[] = "0123456789abcdef";
+	uint8_t frame[SPD_FRAME_MAX / 2] = { 1, 2, 3, 4, 3, op, block };
+	unsigned int n = 7 + length;
+	char hex[SPD_FRAME_MAX], reply[SPD_REPLY_SIZE];
+
+	if (length)
+		memcpy(frame + 7, data, length);
+	uint16_t crc = ddr_crc16(frame, n);
+
+	frame[n++] = crc >> 8;
+	frame[n++] = crc;
+	for (unsigned int i = 0; i < n; i++) {
+		hex[2 * i] = digits[frame[i] >> 4];
+		hex[2 * i + 1] = digits[frame[i] & 15];
+	}
+	assert_true(spd_service(io, hex, n * 2, reply, write_delay));
+	assert_int_equal(strlen(reply), op == 'R' && !status ? 148 : 20);
+	assert_memory_equal(hex, reply, 14);
+	assert_int_equal(reply[14], '0');
+	assert_int_equal(reply[15], digits[status]);
+}
+
+static void test_spd_service(void **unused)
+{
+	struct paged_spd_mock m;
+	const struct hswep_smbus_io io = {
+		.ctx = &m, .read32 = paged_read32, .write32 = paged_write32,
+	};
+	char reply[SPD_REPLY_SIZE];
+	spd_ddr4_raw_data target;
+
+	init_paged_spd(&m);
+	memcpy(target, m.bytes, 512);
+	target[511] ^= 1;
+	uint16_t old = ddr_crc16(m.bytes, 512), new = ddr_crc16(target, 512);
+	uint8_t tag[] = { old >> 8, old, new >> 8, new };
+
+	assert_true(spd_service(&io, "010203040352000000", 18, reply, write_delay));
+	assert_int_equal(reply[0], 0);
+	service_frame(&io, 'R', 0, NULL, 0, 0);
+	service_frame(&io, 'R', 7, NULL, 0, 0);
+	service_frame(&io, 'W', 1, target + 64, 64, HSWEP_SMBUS_CHANGED);
+	service_frame(&io, 'C', 0, tag, 4, HSWEP_SMBUS_CHANGED);
+	for (unsigned int i = 0; i < 8; i++)
+		service_frame(&io, 'W', i, target + i * 64, 64, 0);
+	assert_int_equal(m.programmed, 0);
+	service_frame(&io, 'C', 0, tag, 4, 0);
+	service_frame(&io, 'C', 0, tag, 4, HSWEP_SMBUS_CHANGED);
+	assert_int_equal(m.programmed, 1);
+	assert_memory_equal(m.bytes, target, 512);
+}
+
+static void test_spd_program(void **unused)
+{
+	struct paged_spd_mock m;
+	const struct hswep_smbus_io io = {
+		.ctx = &m, .read32 = paged_read32, .write32 = paged_write32,
+	};
+	spd_ddr4_raw_data old, target;
+
+	init_paged_spd(&m);
+	uint16_t crc = ddr_crc16(m.bytes + 128, 126);
+
+	m.bytes[254] = crc;
+	m.bytes[255] = crc >> 8;
+	memcpy(target, m.bytes, 512);
+	m.bytes[126] ^= 1;
+	assert_int_equal(hswep_spd_dump(&io, 1, 4, old), HSWEP_SMBUS_OK);
+	target[511] ^= 1;
+	target[254] ^= 1;
+	assert_int_equal(hswep_spd_program(&io, 1, 4, old, target, 512, write_delay),
+			 HSWEP_SMBUS_BAD_SPD);
+	target[254] ^= 1;
+	m.bytes[300] ^= 1;
+	assert_int_equal(hswep_spd_program(&io, 1, 4, old, target, 512, write_delay),
+			 HSWEP_SMBUS_CHANGED);
+	m.bytes[300] ^= 1;
+	m.locked = true;
+	assert_int_equal(hswep_spd_program(&io, 1, 4, old, target, 512, write_delay),
+			 HSWEP_SMBUS_LOCKED);
+	assert_int_equal(m.programmed, 0);
+	m.locked = false;
+	assert_int_equal(hswep_spd_program(&io, 1, 4, old, target, 512, write_delay),
+			 HSWEP_SMBUS_OK);
+	assert_int_equal(m.programmed, 2);
+	assert_memory_equal(m.bytes, target, 512);
+	assert_int_equal(m.page, 0);
+	assert_int_equal(m.control, 0xac000000);
+	memcpy(old, target, 512);
+	target[256] ^= 1;
+	m.ignore_write = true;
+	assert_int_equal(hswep_spd_program(&io, 1, 4, old, target, 512, write_delay),
+			 HSWEP_SMBUS_VERIFY);
+	assert_int_equal(m.page, 0);
+	assert_int_equal(m.control, 0xac000000);
+
+	init_paged_spd(&m);
+	m.bytes[0] = 0x92;
+	m.bytes[2] = 0x0b;
+	crc = ddr_crc16(m.bytes, 117);
+	m.bytes[126] = crc;
+	m.bytes[127] = crc >> 8;
+	assert_int_equal(hswep_smbus_read_ddr4_spd(&io, 1, 4, old), HSWEP_SMBUS_BAD_SPD);
+	assert_int_equal(m.control_writes, 0);
+	assert_int_equal(hswep_spd_dump(&io, 1, 4, old), HSWEP_SMBUS_OK);
+	memcpy(target, old, 256);
+	target[255] ^= 1;
+	assert_int_equal(hswep_spd_program(&io, 1, 4, old, target, 256, write_delay),
+			 HSWEP_SMBUS_OK);
+	assert_int_equal(m.programmed, 1);
+	assert_int_equal(m.page_writes, 0);
+	assert_memory_equal(m.bytes, target, 256);
+}
+
 static void test_full_spd(void **unused)
 {
 	struct paged_spd_mock m;
@@ -791,6 +928,49 @@ static void test_full_spd(void **unused)
 	assert_memory_equal(dimm.part_number, "TEST DDR4", 9);
 	data[130] ^= 1;
 	assert_int_equal(spd_decode_ddr4(&dimm, data), SPD_STATUS_CRC_ERROR);
+}
+
+static void test_spd_page_select_nack(void **unused)
+{
+	struct paged_spd_mock m;
+	spd_ddr4_raw_data data, before;
+	const struct hswep_smbus_io io = {
+		.ctx = &m, .read32 = paged_read32, .write32 = paged_write32,
+	};
+
+	/* Both the boot inventory and the service must read all 512 bytes. */
+	init_paged_spd(&m);
+	m.nack_select = true;
+	assert_int_equal(hswep_smbus_read_ddr4_spd(&io, 1, 4, data), HSWEP_SMBUS_OK);
+	assert_memory_equal(data, m.bytes, sizeof(data));
+	memset(data, 0, sizeof(data));
+	assert_int_equal(hswep_spd_dump(&io, 1, 4, data), HSWEP_SMBUS_OK);
+	assert_memory_equal(data, m.bytes, sizeof(data));
+	assert_int_equal(m.page, 0);
+	assert_int_equal(m.programmed, 0);
+
+	/* An ignored selector, duplicate page or failed read must never
+	 * publish a partial image, even on an otherwise responsive bus.
+	 */
+	memset(before, 0xa5, sizeof(before));
+	memcpy(data, before, sizeof(data));
+	m.ignore_select = true;
+	assert_int_equal(hswep_spd_dump(&io, 1, 4, data), HSWEP_SMBUS_ERROR);
+	assert_memory_equal(data, before, sizeof(data));
+	m.ignore_select = false;
+	m.alias_upper = true;
+	assert_int_equal(hswep_spd_dump(&io, 1, 4, data), HSWEP_SMBUS_BAD_SPD);
+	assert_memory_equal(data, before, sizeof(data));
+	m.alias_upper = false;
+	m.fail_upper = true;
+	assert_int_equal(hswep_spd_dump(&io, 1, 4, data), HSWEP_SMBUS_ERROR);
+	assert_memory_equal(data, before, sizeof(data));
+	assert_int_equal(m.page, 0);
+	assert_int_equal(m.programmed, 0);
+	m.fail_upper = false;
+	m.fail_restore = true;
+	assert_int_equal(hswep_spd_dump(&io, 1, 4, data), HSWEP_SMBUS_UNAVAILABLE);
+	assert_memory_equal(data, before, sizeof(data));
 }
 
 static void test_full_spd_stale_page(void **unused)
@@ -1716,6 +1896,9 @@ int main(void)
 		cmocka_unit_test(test_set_period_guards),
 		cmocka_unit_test(test_prepare_spd),
 		cmocka_unit_test(test_full_spd),
+		cmocka_unit_test(test_spd_service),
+		cmocka_unit_test(test_spd_program),
+		cmocka_unit_test(test_spd_page_select_nack),
 		cmocka_unit_test(test_full_spd_stale_page),
 		cmocka_unit_test(test_full_spd_errors),
 		cmocka_unit_test(test_dimm_geometry),

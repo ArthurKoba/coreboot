@@ -31,6 +31,9 @@ enum hswep_smbus_result {
 	HSWEP_SMBUS_TIMEOUT,
 	HSWEP_SMBUS_BAD_SPD,
 	HSWEP_SMBUS_NO_RESPONSE, /* first byte failed; not proof of empty slot */
+	HSWEP_SMBUS_LOCKED,
+	HSWEP_SMBUS_CHANGED,
+	HSWEP_SMBUS_VERIFY,
 };
 
 #define IMC0_ID		0x2fa88086

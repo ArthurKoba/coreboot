@@ -217,17 +217,22 @@ static void report_timing_candidate(void)
  * platform transport, then use the common JEDEC DDR4 decoder.
  * An endpoint is not a DIMM/channel mapping until board topology is known.
  */
-bool hswep_collect_spd(void)
+bool hswep_spd_service_io(struct hswep_smbus_io *io)
 {
-	const struct hswep_smbus_io io = {
+	*io = (struct hswep_smbus_io) {
 		.ctx = hswep_imc0_config(),
 		.read32 = spd_read_config,
 		.write32 = spd_write_config,
 	};
+	return !spd_controller_uncertain && io->ctx;
+}
 
+bool hswep_collect_spd(void)
+{
+	struct hswep_smbus_io io;
 	bool timing_error = false;
 
-	if (spd_controller_uncertain || !io.ctx)
+	if (!hswep_spd_service_io(&io))
 		return false;
 	memset(&inventory, 0, sizeof(inventory));
 	uint32_t init = spd_read_config(io.ctx, 0xb4);

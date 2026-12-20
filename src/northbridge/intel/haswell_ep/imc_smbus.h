@@ -59,6 +59,16 @@ enum hswep_smbus_result hswep_smbus_read_ddr4_spd(
 	const struct hswep_smbus_io *io, unsigned int segment, unsigned int slave,
 	spd_ddr4_raw_data data);
 
+/* Service operations only. A dump includes bad CRCs for repair. DDR3 uses
+ * the first 256 bytes, DDR4 uses all 512. The caller must own the bus.
+ */
+enum hswep_smbus_result hswep_spd_dump(const struct hswep_smbus_io *io,
+	unsigned int segment, unsigned int slave, spd_ddr4_raw_data data);
+enum hswep_smbus_result hswep_spd_program(const struct hswep_smbus_io *io,
+	unsigned int seg, unsigned int sa, const uint8_t *original, const uint8_t *image,
+	unsigned int size, void (*delay_us)(unsigned int));
+bool hswep_spd_service_io(struct hswep_smbus_io *io);
+
 /* Inventory is keyed by the electrical endpoint, not by an inferred DIMM
  * channel or slot. The board mapping is a separate platform contract.
  * All storage is in CAR until RAM initialization is complete.
