@@ -93,7 +93,7 @@ bool hswep_timing_candidate(const struct ddr4_spd_timings *spd, unsigned int mts
 
 /* Per-channel timing CSRs are distinct from the TAD windows used for
  * DIMMMTR. Primary, secondary, bank-group and refresh fields are planned
- * before writing. Turnaround, power policy and JEDEC remain separate.
+ * before writing. Module type selects the DDR4 exit timing profile.
  */
 bool hswep_primary_timing_value(const struct ddr4_cycle_minima *timings,
 				unsigned int mts, uint32_t *value);
@@ -101,12 +101,12 @@ bool hswep_extended_timing_values(const struct ddr4_cycle_minima *t,
 	unsigned int mts, uint32_t *secondary, uint32_t *bank_group, uint32_t *refresh);
 bool hswep_program_timings(const struct hswep_imc_config *config,
 	volatile void *const csr[HSWEP_CHANNELS], unsigned int channel_mask,
-	const struct ddr4_cycle_minima *timings, unsigned int mts);
+	const struct ddr4_cycle_minima *timings, unsigned int mts, bool rdimm);
 
 /* Start DCLK before common/lane initialization; calibrate afterwards.
  * Neither stage releases DIMM reset or marks DRAM usable.
  */
-bool hswep_start_ddrio_clock(volatile void *imc);
+bool hswep_start_ddrio_clock(volatile void *imc, bool ecc);
 bool hswep_ddrio_channel_stage(volatile void *imc,
 	volatile void *const csr[HSWEP_CHANNELS], unsigned int mask, bool calibrated);
 bool hswep_prepare_ddrio(volatile void *imc);
@@ -116,7 +116,7 @@ bool hswep_prepare_ddrio(volatile void *imc);
  * CPU stepping and DIMM topology. This is not a trained PHY state.
  */
 bool hswep_ddrio_common_init(volatile void *imc,
-	volatile void *const pair[2], unsigned int mts);
+	volatile void *const pair[2], unsigned int mts, bool rdimm);
 
 /* Initial mode registers for DDR4 UDIMM and RDIMM. The
  * electrical policy is supplied by the board; this is not trained ODT/Vref.
@@ -156,12 +156,23 @@ struct hswep_ddrio_feedback_config {
 };
 /* Initial command/address, byte-lane and per-rank PHY controls for
  * Haswell-EP stepping 2, 1.2 V DDR4, 1Rx8 UDIMM or 2Rx4 RDIMM.
+ * Pass all four physical DDRIO windows. Only compensation uses all nine
+ * bytes of every channel. The mask selects channels with populated DIMMs.
  * Caller qualifies CPU and board topology. Receiver termination and rank
  * register seeds are initialization values, not trained delay settings.
  */
 bool hswep_ddrio_lane_init(volatile void *imc,
 	const struct hswep_ddrio_feedback_config ddrio[HSWEP_CHANNELS],
-	unsigned int channel_mask, unsigned int receiver_ohms);
+	unsigned int channel_mask, unsigned int mts, unsigned int receiver_ohms);
+
+/* Cold 1DPC profile on channels 1 and 3. Apply pin phases after
+ * resistance compensation and select clock outputs after JEDEC.
+ */
+bool hswep_ddrio_set_phases(volatile void *imc,
+	const struct hswep_ddrio_feedback_config ddrio[HSWEP_CHANNELS],
+	unsigned int mask, unsigned int mts, uint32_t capid4);
+bool hswep_ddrio_select_clocks(const struct hswep_ddrio_feedback_config ddrio[HSWEP_CHANNELS],
+			       unsigned int mask);
 
 bool hswep_ddrio_feedback(const struct hswep_ddrio_feedback_config *ddrio,
 	unsigned int channel, uint16_t feedback[HSWEP_MAX_LANES][2]);
@@ -175,15 +186,39 @@ bool hswep_probe_mpr(const struct hswep_imc_config *config, volatile void *ras,
 	unsigned int channel, uint32_t normal_mr3);
 
 /* Select a nonconstant passing interval in a circular 128-phase sweep.
- * Width is the distance between its inclusive endpoints.
+ * Width counts passing samples, excluding the first failing phase.
  */
 bool hswep_rcven_window(const uint32_t pass[4], uint16_t *center, uint16_t *width);
 
-/* A missed window permits the next rank only after verified rollback.
- * Controller errors, timeouts and incomplete cleanup stop the sequence.
+struct hswep_rcven_config {
+	volatile void *global;
+	volatile void *ras;
+	unsigned int channel_mask;
+	unsigned int mts;
+	uint32_t ubox_b0;
+	struct {
+		volatile void *csr;
+		volatile void *aux;
+		struct hswep_ddrio_feedback_config ddrio;
+	} channel[HSWEP_CHANNELS];
+};
+
+bool hswep_configure_x4_slots(const struct hswep_rcven_config *cfg,
+			      const struct hswep_imc_geometry *plan);
+
+/* Complete cold B6 and enable refresh. On success, channels contains
+ * the subset with usable receiver offsets (possibly empty). On failure
+ * the output is untouched and the IMC must be reinitialized.
+ */
+bool hswep_ddrio_calibrate_rx(const struct hswep_rcven_config *config, uint32_t mr5,
+			       unsigned int *channels);
+
+/* Per-channel rank masks are published only after verified cleanup.
+ * An unsafe exit requires a fresh controller initialization.
  */
 enum hswep_rcven_result {
 	HSWEP_RCVEN_ERROR,
+	HSWEP_RCVEN_UNSAFE,
 	HSWEP_RCVEN_MISSED,
 	HSWEP_RCVEN_ALIGNED,
 };
@@ -192,11 +227,103 @@ struct hswep_trace_plan;
 struct hswep_trace_plan *mainboard_trace_prepare(void);
 
 enum hswep_rcven_result hswep_train_receive_enable(
-	const struct hswep_imc_config *config, volatile void *ras,
-	volatile void *csr, volatile void *aux, const struct hswep_ddrio_feedback_config *ddrio,
-	unsigned int ch, unsigned int mts, const uint32_t mr[7], struct hswep_trace_plan *trace);
+	const struct hswep_rcven_config *config, const uint32_t mr[7],
+	struct hswep_trace_plan *trace, uint8_t aligned[HSWEP_CHANNELS]);
+
+#define HSWEP_MPR_STEPS 72
+struct mpr_measurement {
+	uint32_t errors[HSWEP_MPR_STEPS];
+	unsigned int samples;
+};
+enum mpr_status { MPR_INCOMPLETE, MPR_COMPLETE, MPR_UNSAFE, MPR_MISSED };
+enum mpr_status hswep_mpr_measure(const struct hswep_rcven_config *cfg, unsigned int ch,
+	unsigned int rank, uint32_t mr3, uint8_t expected, struct mpr_measurement *out);
+
+struct hswep_mpr_result {
+	uint32_t valid, errors;
+	uint8_t center[2 * HSWEP_MAX_LANES];
+	uint8_t min_width;
+};
+
+/* B7:03 requires a rank with working RCVEN. Commit only after a new
+ * compare with the individual DQS centers. A miss restores the rank.
+ */
+enum mpr_status hswep_train_read_mpr(const struct hswep_rcven_config *cfg, unsigned int ch,
+	unsigned int rank, uint32_t mr3, struct hswep_mpr_result *result);
+
+struct hswep_wl_scan {
+	/* Readback differences by route, CTL1, CTL0 and delay. */
+	uint32_t changed[4];
+	uint32_t pass[2 * HSWEP_MAX_LANES][4];
+	uint16_t peak[2 * HSWEP_MAX_LANES];
+	unsigned int samples;
+};
+
+struct hswep_wl_result {
+	uint32_t valid;
+	uint16_t delay[2 * HSWEP_MAX_LANES];
+	uint16_t min_width;
+};
+
+enum hswep_wl_status { WL_ERROR, WL_COMPLETE, WL_UNSAFE, WL_MISSED };
+enum hswep_wl_status hswep_train_write_level(const struct hswep_rcven_config *cfg,
+	unsigned int ch, unsigned int rank, const uint32_t mr[7], struct hswep_wl_result *result);
+enum hswep_wl_status hswep_measure_write_level(const struct hswep_rcven_config *cfg,
+	unsigned int ch, unsigned int rank, const uint32_t mr[7], bool enable,
+	struct hswep_wl_scan *scan);
+
+/* B7:02 selects one coarse write clock for the two ranks of an x4 RDIMM.
+ * Masks are interleaved by physical byte, including both ECC nibbles. */
+#define HSWEP_TX_RANKS 2
+struct hswep_tx_result {
+	uint32_t valid[HSWEP_TX_RANKS], errors[HSWEP_TX_RANKS];
+	unsigned int samples[HSWEP_TX_RANKS];
+	int cycle;
+};
+
+enum hswep_wl_status hswep_train_write_read(const struct hswep_rcven_config *cfg,
+	unsigned int ch, struct hswep_tx_result *result);
+
+#define HSWEP_TX_PHASES 128
+struct hswep_tx_eye {
+	uint32_t pass[2 * HSWEP_MAX_LANES][4];
+	uint32_t valid, errors, disagreement;
+	uint8_t center[2 * HSWEP_MAX_LANES], width[2 * HSWEP_MAX_LANES];
+	unsigned int samples;
+};
+
+enum hswep_wl_status hswep_train_tx_eye(const struct hswep_rcven_config *cfg,
+	unsigned int ch, unsigned int rank, struct hswep_tx_eye *eye);
+
+struct hswep_rank_probe {
+	uint32_t initial[HSWEP_TX_RANKS], read[HSWEP_TX_RANKS], inverse[HSWEP_TX_RANKS];
+};
+
+enum hswep_wl_status hswep_probe_ranks(const struct hswep_rcven_config *cfg,
+	unsigned int ch, bool invert, struct hswep_rank_probe *probe);
+
+enum hswep_wl_status hswep_measure_tx_eye(const struct hswep_rcven_config *cfg,
+	unsigned int ch, unsigned int rank, bool short_pattern, struct hswep_tx_eye *eye);
+
+/* UART write/read probes keep TxDQ relative to the trial TxDQS.
+ * Bits 7:4 encode a signed high-nibble phase shift in 8 PI steps. */
+#define HSWEP_TX_EXTENDED (1u << 0)
+#define HSWEP_TX_EARLY (1u << 1)
+#define HSWEP_TX_LATCH (1u << 2)
+#define HSWEP_TX_INVERT (1u << 3)
+#define HSWEP_TX_OFFSETS 11
+#define HSWEP_TX_CYCLES 6
+struct hswep_tx_scan {
+	uint32_t errors[HSWEP_TX_CYCLES][HSWEP_TX_OFFSETS];
+	uint32_t dq0[HSWEP_TX_CYCLES][HSWEP_TX_OFFSETS];
+	unsigned int samples, active;
+};
+
+enum hswep_wl_status hswep_measure_write_read(const struct hswep_rcven_config *cfg,
+	unsigned int ch, unsigned int rank, unsigned int flags, struct hswep_tx_scan *scan);
 
 /* Cold JEDEC RESET/CKE, MRS and ZQCL for 1DPC DDR4.
+ * Leaves refresh disabled for hswep_ddrio_calibrate_rx().
  * Completion means the controller executed the command sequence, not that
  * memory reads, leveling or Vref training have passed.
  */

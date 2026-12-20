@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 bootblock-$(CONFIG_NORTHBRIDGE_INTEL_HASWELL_EP) += early_fabric.S
-romstage-$(CONFIG_NORTHBRIDGE_INTEL_HASWELL_EP) += imc_snapshot.c imc_smbus.c raminit.c romstage.c
+romstage-$(CONFIG_NORTHBRIDGE_INTEL_HASWELL_EP) += imc_snapshot.c imc_smbus.c raminit.c memory_map.c dram_probe.c ddrio_calibration.c training_debug.c romstage.c
 romstage-$(CONFIG_NORTHBRIDGE_INTEL_HASWELL_EP) += ../haswell/native_raminit/ranges.c
+ramstage-$(CONFIG_NORTHBRIDGE_INTEL_HASWELL_EP) += northbridge.c

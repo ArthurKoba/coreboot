@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <acpi/acpi.h>
+#include <arch/cpu.h>
 #include <arch/io.h>
+#include <cpu/x86/msr.h>
 #include <arch/mmio.h>
 #include <arch/pci_io_cfg.h>
 #include <arch/romstage.h>
@@ -18,6 +20,8 @@
 #include <superio/nuvoton/nct6779d/nct6779d.h>
 #include <northbridge/intel/haswell_ep/early_fabric.h>
 #include <northbridge/intel/haswell_ep/imc_smbus.h>
+#include <northbridge/intel/haswell_ep/training_debug.h>
+#include <northbridge/intel/haswell_ep/memory_map.h>
 #include <southbridge/intel/common/pmbase.h>
 #include <southbridge/intel/common/pmutil.h>
 #include <southbridge/intel/wellsburg/pm.h>
@@ -64,65 +68,6 @@ bool mainboard_pre_spd(void)
 	uint32_t actual = read32(reg);
 	printk(BIOS_INFO, "Pre-SPD DDRIO D20:F7 13c %08x -> %08x\n", pair[0].raw[3], actual);
 	return actual == target;
-}
-
-/* DDR4 connectors on this board are CH1/DIMM0 and CH3/DIMM0, as
- * observed with both populated. The other physical connectors use DDR3.
- * The current bring-up population requires both DDR4 connectors present;
- * an unsuccessful transaction must not silently remove a known DIMM.
- */
-bool mainboard_get_dimm_slots(const struct hswep_spd_inventory *inv,
-	struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL])
-{
-	if (!inv->scan_complete || !inv->timing_constraints_valid || inv->count != 2 ||
-	    !inv->endpoint[0][4].valid || !inv->endpoint[1][4].valid)
-		return false;
-	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
-		for (unsigned int slot = 0; slot < HSWEP_SLOTS_PER_CHANNEL; slot++) {
-			slots[ch][slot].state = slot ? HSWEP_SLOT_UNROUTED : HSWEP_SLOT_EMPTY;
-			slots[ch][slot].dimm = NULL;
-		}
-	}
-	slots[1][0] = (struct hswep_dimm_slot) { HSWEP_SLOT_POPULATED, &inv->endpoint[0][4].dimm };
-	slots[3][0] = (struct hswep_dimm_slot) { HSWEP_SLOT_POPULATED, &inv->endpoint[1][4].dimm };
-	return true;
-}
-
-/* Initial 1DPC settings. Final ODT and Vref require training. */
-bool mainboard_ddr4_policy(
-	const struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL],
-	struct hswep_ddr4_policy *policy)
-{
-	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
-		for (unsigned int slot = 0; slot < HSWEP_SLOTS_PER_CHANNEL; slot++) {
-			const struct hswep_dimm_slot *s = &slots[ch][slot];
-			if (s->state != HSWEP_SLOT_POPULATED)
-				continue;
-			const struct dimm_attr_ddr4_st *d = s->dimm;
-			if (slot || !d)
-				return false;
-			if (d->dimm_type == SPD_DDR4_DIMM_TYPE_RDIMM) {
-				if (!d->rcd.valid || d->ranks != 2 || d->sdram_width != 0 ||
-				    !d->ecc_extension || d->row_bits > 17)
-					return false;
-			} else if (d->dimm_type != SPD_DDR4_DIMM_TYPE_UDIMM ||
-				   d->ranks != 1 || d->sdram_width != 1 || d->ecc_extension) {
-				return false;
-			}
-		}
-	}
-	if (!slots[1][0].dimm || !slots[3][0].dimm ||
-	    slots[1][0].dimm->dimm_type != slots[3][0].dimm->dimm_type)
-		return false;
-	*policy = (struct hswep_ddr4_policy) {
-		.x4 = slots[1][0].dimm->sdram_width == 0,
-		.rtt_nom = DDR4_MR1_RTT_NOM_RZQ_4,
-		.drive = DDR4_MR1_ODIMP_RZQ_7,
-		.rtt_wr = DDR4_MR2_RTT_WR_OFF,
-		.rtt_park = DDR4_MR5_RTT_PARK_OFF,
-		.vref = 23, /* initial range 1: 74.95% */
-	};
-	return true;
 }
 
 /* LOCAL LAB ONLY: do not commit or publish this diagnostic monitor. */
@@ -219,8 +164,21 @@ static void lab_channel_geometry_report(void)
 	outl(saved, PCI_IO_CONFIG_INDEX);
 }
 
+static void lab_thermal_report(void)
+{
+	if (!(cpuid_eax(6) & 1))
+		return;
+
+	const uint32_t status = rdmsr(0x19c).lo; /* IA32_THERM_STATUS */
+	const unsigned int target = (rdmsr(0x1a2).lo >> 16) & 0xff;
+	const unsigned int delta = (status >> 16) & 0x7f;
+	printk(BIOS_INFO, "LAB DTS status=%08x target=%u delta=%u valid=%u hot=%u\n",
+	       status, target, delta, status >> 31, status & 1);
+}
+
 static void lab_report(void)
 {
+	lab_thermal_report();
 	struct hswep_smbus_state state;
 	void *config = hswep_imc0_config();
 
@@ -724,7 +682,8 @@ static struct hswep_trace_plan boot_trace;
 
 struct hswep_trace_plan *mainboard_trace_prepare(void)
 {
-	static const char prefix[] = "!DRS:a";
+	static const char prefix[] = "!DRS:";
+	bool debug = false;
 	const uintptr_t base = uart_platform_base(CONFIG_UART_FOR_CONSOLE);
 	char args[HSWEP_TRACE_PLAN_MAX_LEN];
 	unsigned int pos = 0, len = 0;
@@ -759,8 +718,17 @@ struct hswep_trace_plan *mainboard_trace_prepare(void)
 			pos = c == prefix[pos] ? pos + 1 : 0;
 			continue;
 		}
+		if (pos == sizeof(prefix) - 1) {
+			debug = c == 'x';
+			pos = debug || c == 'a' ? pos + 1 : 0;
+			continue;
+		}
 		if (c == '\n') {
-			if (hswep_trace_plan_parse(args, len, &boot_trace)) {
+			if (debug && training_debug_parse(args, len)) {
+				printk(BIOS_INFO, "DBG ARMED\n");
+				break;
+			}
+			if (!debug && hswep_trace_plan_parse(args, len, &boot_trace)) {
 				printk(BIOS_INFO, "TRACE ARMED %u\n", boot_trace.count);
 				break;
 			}
@@ -813,7 +781,7 @@ void mainboard_romstage_entry(void)
 		return;
 	printk(BIOS_INFO, "LAB ONLY: native full SPD diagnostic monitor ready\n");
 	lab_post_route();
-	printk(BIOS_INFO, "Send !DRS:p/i/s/r/m/b/o/w/n/R/F/8/9/c/?/q or !DRS:tTAGCGOOONN followed by LF\n");
+	printk(BIOS_INFO, "Send !DRS:p/i/s/r/m/b/o/w/n/R/F/8/9/c/j/e/k/l/v/g/u/a/N/T/V/Z/H/A/G/K/?/q or !DRS:tTAGCGOOONN followed by LF\n");
 	lab_post_test(0x80, 0xa5);
 	printk(BIOS_INFO, "TRACE AVAILABLE %u\n", boot_trace.count);
 	for (;;) {
@@ -856,7 +824,11 @@ void mainboard_romstage_entry(void)
 			if (ch != '?' && ch != 'p' && ch != 'i' && ch != 's' && ch != 'q' &&
 			    ch != 'r' && ch != 'm' && ch != 'b' &&
 			    ch != 'o' && ch != 'w' && ch != 'n' && ch != 'R' && ch != 'F' &&
-			    ch != '8' && ch != '9' && ch != 't' && ch != 'c' && ch != 'd') {
+			    ch != '8' && ch != '9' && ch != 't' && ch != 'c' && ch != 'd' &&
+			    ch != 'j' && ch != 'e' && ch != 'k' && ch != 'l' && ch != 'v' &&
+			    ch != 'g' && ch != 'u' && ch != 'a' &&
+			    ch != 'A' && ch != 'H' && ch != 'G' && ch != 'K' &&
+			    ch != 'N' && ch != 'T' && ch != 'V' && ch != 'Z') {
 				pos = 0;
 				rejected++;
 				continue;
@@ -866,7 +838,8 @@ void mainboard_romstage_entry(void)
 			pos++;
 			continue;
 		}
-		if ((command == 't' || command == 'd') && ch != '\n') {
+		if ((command == 't' || command == 'd' || command == 'e' ||
+		     command == 'l' || command == 'g') && ch != '\n') {
 			if (arg_len == (command == 't' ? HSWEP_TRACE_ARG_LEN : sizeof(args))) {
 				pos = 0;
 				rejected++;
@@ -894,6 +867,41 @@ void mainboard_romstage_entry(void)
 				printk(BIOS_INFO, "SPD1 %s\n", reply);
 			break;
 		}
+		case 'a':
+		case 'N':
+		case 'A':
+		case 'G':
+		case 'K':
+		case 'H':
+		case 'T':
+		case 'V':
+		case 'Z':
+			hswep_debug_map(command);
+			break;
+		case 'g':
+			if (!training_debug_tx(args, arg_len))
+				die("IOSAV write/read cleanup failed; reset required\n");
+			break;
+		case 'u':
+			training_debug_tx_report();
+			break;
+		case 'l':
+			if (!training_debug_level(args, arg_len))
+				die("Write leveling cleanup failed; reset required\n");
+			break;
+		case 'v':
+			training_debug_level_report();
+			break;
+		case 'e':
+			if (!training_debug_eye(args, arg_len))
+				die("MPR cleanup failed; reset required\n");
+			break;
+		case 'k':
+			training_debug_eye_report();
+			break;
+		case 'j':
+			training_debug_report();
+			break;
 		case 'c':
 			lab_trace_capture_report();
 			break;
@@ -904,7 +912,7 @@ void mainboard_romstage_entry(void)
 				printk(BIOS_INFO, "TRACE ERR length\n");
 			break;
 		case '?':
-			printk(BIOS_INFO, "LAB commands: !DRS:p ping; i IMC; s SPD; d SPD service; r route; m PM; b arm button test; o direct S5; w direct S5 without PCIe wake; n S5 with SIO preparation; R board reset; F full reset; 8 POST80; 9 POST90; q halt (LF)\n");
+			printk(BIOS_INFO, "LAB commands: !DRS:p ping; i IMC; a decoder status; N finish training; T CPU DRAM test; V three windows; Z row aliases; H sparse physical test; A full physical test; G initialize ECC and boot; K full test and boot; s SPD; d SPD service; r route; m PM; b arm button test; o direct S5; w direct S5 without PCIe wake; n S5 with SIO preparation; R board reset; F full reset; 8 POST80; 9 POST90; q halt (LF)\n");
 			break;
 		case 'p':
 			printk(BIOS_INFO, "LAB PONG RX=%u ERR=%u REJECT=%u\n",

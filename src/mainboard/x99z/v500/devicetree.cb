@@ -1,3 +1,5 @@
 chip northbridge/intel/haswell_ep
-	device domain 0 on end
+	device domain 0 on
+		device pci 05.0 on end # IIO memory limits and ECAM
+	end
 end

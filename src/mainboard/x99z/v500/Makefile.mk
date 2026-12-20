@@ -2,4 +2,4 @@
 
 bootblock-y += bootblock.c early_serial.S
 
-romstage-y += spd_service.c
+romstage-y += memory.c spd_service.c

@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <northbridge/intel/haswell_ep/imc_smbus.h>
+#include <northbridge/intel/haswell_ep/training_debug.h>
+#include <northbridge/intel/haswell_ep/memory_map.h>
 #include <mainboard/x99z/v500/spd_service.h>
 #include <string.h>
 #include <tests/test.h>
@@ -71,8 +73,8 @@ static void jedec_delay(unsigned int usecs)
 {
 	if (usecs == 200) {
 		assert_int_equal(config[0xb4 / 4], 0x1e04);
-		assert_int_equal(seq_csr[1][0x544 / 4] & 0x007f80ff, 0);
-		assert_int_equal(seq_csr[3][0x544 / 4] & 0x007f80ff, 0);
+		assert_int_equal(seq_csr[1][0x544 / 4] & 0x007f80ff, 1);
+		assert_int_equal(seq_csr[3][0x544 / 4] & 0x007f80ff, 1);
 		assert_int_equal(seq_reset_stage++, 0);
 		return;
 	}
@@ -96,8 +98,8 @@ static void jedec_delay(unsigned int usecs)
 		assert_int_equal(seq_csr[ch][0x530 / 4], seq_expected[seq_commands % 8][0]);
 		assert_int_equal(seq_csr[ch][0x534 / 4], seq_expected[seq_commands % 8][1]);
 		switch (seq_commands % 8) {
-		case 2: assert_int_equal(seq_csr[ch][0x230 / 4], 0x400); break;
-		case 4: assert_int_equal(seq_csr[ch][0x21c / 4], 0x80000010); break;
+		case 2: assert_int_equal(seq_csr[ch][0x230 / 4], 0x440); break;
+		case 4: assert_int_equal(seq_csr[ch][0x21c / 4], 0x10); break;
 		case 6: assert_int_equal(seq_csr[ch][0x22c / 4], 0x824); break;
 		default: break;
 		}
@@ -189,23 +191,43 @@ static void rcven_delay(unsigned int usecs)
 	rcven_runs++;
 }
 
-static bool rdimm_testing, rdimm_missing_ecc, rdimm_exit_fault;
-static unsigned int rdimm_ch, rdimm_rank, rdimm_commands[4];
+static bool rdimm_testing, rdimm_exit_fault, rdimm_split, rdimm_one_done;
+static unsigned int rdimm_commands[4], rdimm_missing[4], rdimm_runs[2];
+static unsigned int rdimm_mask = 0xa;
+static bool wl_testing, wl_flat;
+static unsigned int wl_samples, wl_fail, wl_rank;
+static bool tx_testing, tx_extended, tx_training, tx_eye_testing;
+static unsigned int tx_phase, tx_eye_case, probe_step;
+static bool probe_testing, probe_alias;
+enum tx_case { TX_MISSING, TX_SPREAD, TX_ECC, TX_PASS };
+static enum tx_case tx_case;
+static unsigned int tx_options;
+static bool eye_testing;
+static unsigned int eye_phase, eye_fault;
+static bool eye_asymmetric;
+static uint32_t eye_flat, eye_verify_error;
 static uint32_t rdimm_fifo[4][64][2];
+static uint32_t other_aux[1024] __aligned(4096);
+static uint32_t other_regs[2][1024] __aligned(4096);
 
 static void rdimm_delay(void)
 {
+	if (rdimm_exit_fault && rdimm_commands[1] == 24)
+		return;
 	for (unsigned int ch = 1; ch < 4; ch += 2) {
 		if (seq_ras[(0x208 + ch * 4) / 4] != 0x205)
 			continue;
-		if (rdimm_exit_fault && rdimm_commands[ch] == 12)
-			return;
 		unsigned int i = rdimm_commands[ch]++;
 		assert_true(i < 64);
 		rdimm_fifo[ch][i][0] = seq_csr[ch][0x530 / 4];
 		rdimm_fifo[ch][i][1] = seq_csr[ch][0x534 / 4];
-		if (rdimm_exit_fault && i == 11) {
-			/* The final MR3 did not complete. Do not start another rank. */
+		if ((rdimm_fifo[ch][i][0] >> 24) == 7) {
+			assert_int_equal(seq_csr[ch][0x544 / 4] & 0x007f80ff,
+					 i < 14 ? 3 : 0x18003);
+			assert_int_equal(config[0x7c / 4], 0x4404);
+		}
+		if (rdimm_exit_fault && ch == 1 && i == 23) {
+			/* The final MR3 did not complete and ignores cancellation. */
 			seq_ras[0x200 / 4] = 1;
 			return;
 		}
@@ -215,27 +237,393 @@ static void rdimm_delay(void)
 	if (!(seq_ras[0x200 / 4] & 5))
 		return;
 
-	assert_int_equal(seq_ras[(0x2ac + 4 * rdimm_ch) / 4], rdimm_rank);
-	assert_int_equal(seq_csr[rdimm_ch][0x554 / 4], 0);
-	unsigned int rt = (seq_aux[0x80 / 4] >> (8 * rdimm_rank)) & 0xff;
-	for (unsigned int lane = 0; lane < HSWEP_MAX_LANES; lane++) {
-		uint32_t *base = feedback_regs[lane >= 7] + (lane % 7) * 0x200 / 4;
-		uint32_t count = 0;
-		for (unsigned int n = 0; n < 2; n++) {
-			unsigned int pi = base[(0x200 + 0x100 * n) / 4 + rdimm_rank] & 511;
-			if (rt == 0x49 && pi >= 20 && pi <= 60 &&
-			    !(rdimm_missing_ecc && lane == 8))
-				count |= 64u << (9 * n);
+	unsigned int r = seq_ras[0x2b8 / 4];
+	assert_true(r < 2);
+	if (probe_testing) {
+		unsigned int pass = probe_step / 2;
+		assert_int_equal(r, probe_step % 2);
+		assert_int_equal(seq_ras[0x400 / 4], pass ? 0x04000084 : 0x04100084);
+		assert_int_equal(seq_ras[0x408 / 4], 0x04000084);
+		assert_int_equal(seq_aux[0x550 / 4], r ^ (pass == 2) ? UINT32_MAX : 0);
+		bool fail = (pass == 2) ^ (probe_alias && pass && !r);
+		seq_csr[3][0x558 / 4] = seq_csr[3][0x55c / 4] = fail ? UINT32_MAX : 0;
+		seq_csr[3][0x610 / 4] = fail ? 0xff : 0;
+		seq_ras[0x200 / 4] = 0;
+		seq_ras[0x204 / 4] = 1u << 19;
+		probe_step++;
+		return;
+	}
+	if (tx_eye_testing) {
+		assert_int_equal(r, 1);
+		assert_int_equal(seq_ras[0x400 / 4], 0x041000e4);
+		assert_int_equal(seq_ras[0x408 / 4], 0x040000e4);
+		assert_int_equal(seq_ras[0x258 / 4], 0x0f0000f8);
+		assert_int_equal(seq_aux[0x550 / 4], 0xaaaaaaaa);
+		uint32_t errors = 0;
+		for (unsigned int b = 0; b < 18; b++) {
+			unsigned int l = b / 2;
+			unsigned int off = (0x244 + (l % 7) * 0x200 + 0x100 * (b % 2)) / 4;
+			uint32_t word = feedback_regs[l >= 7][off];
+			unsigned int p = tx_phase == 128 ? 54 + b : tx_phase;
+			unsigned int strobe = b == 0 ? 192 : 64;
+			assert_int_equal((word >> 9) & 511, strobe);
+			assert_int_equal(word & 0x1c0, MAX(0, (int)strobe - 96 + (int)p) & 0x1c0);
+			if (p < 34 + b || p > 75 + b)
+				errors |= 1u << b;
 		}
-		base[0x2a8 / 4] = count;
+		if (tx_eye_case == 0 || (tx_eye_case == 1 && tx_phase == 128))
+			errors |= 1u << 17;
+		seq_csr[3][0x56c / 4] = errors;
+		seq_csr[3][0x558 / 4] = seq_csr[3][0x55c / 4] = 0;
+		seq_csr[3][0x610 / 4] = 0;
+		seq_ras[0x200 / 4] = 0;
+		seq_ras[0x204 / 4] = 1u << 19;
+		tx_phase++;
+		return;
+	}
+	if (tx_training) {
+		/* Byte 0 lower needs one more cycle. The other 17 devices
+		 * share a clock unless the test simulates impossible skew. */
+		bool final = seq_aux[0x550 / 4] == UINT32_MAX;
+		unsigned int code = (seq_csr[3][0x20c / 4] >> 8) & 7;
+		unsigned int group = tx_case == TX_SPREAD ? 4 : 2; /* 4 encodes -1 */
+		uint32_t lo = (feedback_regs[0][0x240 / 4 + r] >> 9) & 511;
+		if (final) {
+			assert_int_equal(code, 2);
+			assert_int_equal(lo, 192);
+			assert_int_equal(feedback_regs[0][0x2a0 / 4] & 0xff, 0);
+		}
+		uint32_t common = final || code == group ? 0 : UINT32_MAX;
+		seq_csr[3][0x558 / 4] = (common & ~15u) | (final || code == 3 ? 0 : 15);
+		seq_csr[3][0x55c / 4] = common;
+		seq_csr[3][0x560 / 4] = seq_csr[3][0x564 / 4] = 0;
+		uint32_t ecc = common & 0xff;
+		if (r && tx_case == TX_MISSING)
+			ecc |= 0x10;
+		if (r && final && tx_case == TX_ECC)
+			ecc |= 0x8000;
+		seq_csr[3][0x610 / 4] = ecc;
+		seq_ras[0x200 / 4] = 0;
+		seq_ras[0x204 / 4] = 1u << 19;
+		return;
+	}
+	if (tx_testing) {
+		assert_int_equal(r, 1);
+		assert_int_equal(seq_ras[0x20c / 4], 0);
+		assert_int_equal(seq_ras[0x214 / 4], tx_extended ? 0x01100584 : 0x01080584);
+		assert_int_equal(seq_ras[0x400 / 4], tx_extended ? 0x84 : 0x04100084);
+		assert_int_equal(seq_ras[0x408 / 4], tx_extended ? 0x02100084 : 0x04000084);
+		if (tx_extended)
+			assert_int_equal(seq_ras[0x410 / 4], 0x04000084);
+		assert_int_equal(seq_aux[0x534 / 4], 0x8049);
+		assert_int_equal(seq_csr[3][0x540 / 4], 0);
+		assert_int_equal(seq_csr[3][0x554 / 4], 0);
+		assert_int_equal(config[0xb4 / 4], 0x1e06);
+		assert_int_equal(feedback_regs[0][0x240 / 4], 0);
+		assert_int_equal(seq_aux[0x550 / 4], tx_options & HSWEP_TX_INVERT ? UINT32_MAX : 0);
+		uint32_t lo = (feedback_regs[0][0x244 / 4] >> 9) & 511;
+		uint32_t hi = (feedback_regs[1][0x544 / 4] >> 9) & 511;
+		assert_int_equal(hi - lo, 64 + (int8_t)(tx_options & 0xf0) / 2);
+		assert_int_equal(feedback_regs[0][0x2e8 / 4],
+				 tx_options & HSWEP_TX_LATCH ? 0x600000 : 0);
+		seq_csr[3][0x558 / 4] = 2;
+		seq_csr[3][0x55c / 4] = 1;
+		seq_csr[3][0x560 / 4] = 0x10;
+		seq_csr[3][0x564 / 4] = 0x80000000;
+		seq_csr[3][0x610 / 4] = 0x1002;
+		seq_ras[0x200 / 4] = 0;
+		seq_ras[0x204 / 4] = 1u << 19;
+		return;
+	}
+	if (eye_testing) {
+		assert_int_equal(seq_ras[0x20c / 4], 0);
+		assert_int_equal(seq_ras[0x214 / 4], 0x01088584);
+		assert_int_equal(seq_ras[0x400 / 4], 0x04100082);
+		assert_int_equal(seq_ras[0x408 / 4], 0x04000082);
+		assert_int_equal(seq_aux[0x534 / 4], 0x8049);
+		assert_int_equal(seq_aux[0x518 / 4], 0xaaaaaa);
+		assert_int_equal(seq_aux[0x51c / 4], 0xcccccc);
+		assert_int_equal(seq_aux[0x520 / 4], 0xf0f0f0);
+		assert_int_equal(seq_aux[0x550 / 4], UINT32_MAX);
+		assert_int_equal(seq_aux[0x554 / 4], UINT32_MAX);
+		assert_int_equal(config[0xb4 / 4], 0x1e06);
+		uint32_t errors = 0;
+		for (unsigned int l = 0; l < HSWEP_MAX_LANES; l++)
+			for (unsigned int n = 0; n < 2; n++) {
+				unsigned int off = (0x200 + (l % 7) * 0x200 + 0x100 * n) / 4 + r;
+				unsigned int bit = 2 * l + n;
+				unsigned int phase = eye_phase < 72 ? eye_phase : (68 + bit) % 72;
+				assert_int_equal(feedback_regs[l >= 7][off],
+					72 | (phase << 10) | (phase << 17));
+				/* 16 samples crossing phase zero. Even widths round down. */
+				if (eye_asymmetric ? (phase + 144 - 61 - bit) % 72 >= 16 :
+				    phase < 16 || phase > 48)
+					errors |= 1u << bit;
+			}
+		if (eye_phase == 72)
+			errors |= eye_verify_error;
+		seq_csr[3][0x56c / 4] = eye_phase == eye_fault ? UINT32_MAX : errors | eye_flat;
+		eye_phase++;
+		seq_ras[0x200 / 4] = 0;
+		seq_ras[0x204 / 4] = 1u << 19;
+		return;
+	}
+	if (rdimm_mask & 2)
+		assert_int_equal(seq_ras[0x2b0 / 4], r);
+	unsigned int run = rdimm_runs[r]++;
+	uint32_t ready = 0;
+	for (unsigned int ch = 1; ch < 4; ch += 2) {
+		unsigned int ctl = seq_ras[(0x208 + ch * 4) / 4];
+		if (!(rdimm_mask & (1u << ch))) {
+			assert_int_equal(ctl, 0);
+			continue;
+		}
+		if (run < 128) {
+			assert_int_equal(ctl, 0x01089d84);
+			assert_int_equal(rdimm_commands[ch], 14 + r * 4);
+		}
+		if (!ctl)
+			continue;
+		assert_int_equal(seq_csr[ch][0x554 / 4], 0);
+		uint32_t *aux = ch == 1 ? other_aux : seq_aux;
+		uint32_t (*regs)[1024] = ch == 1 ? other_regs : feedback_regs;
+		unsigned int rt = (aux[0x80 / 4] >> (8 * r)) & 0xff;
+		assert_int_equal(aux[0x90 / 4], ch == 1 ? 0x10 : 0x11);
+		for (unsigned int lane = 0; lane < HSWEP_MAX_LANES; lane++) {
+			uint32_t *base = regs[lane >= 7] + (lane % 7) * 0x200 / 4;
+			uint32_t count = 0;
+			for (unsigned int n = 0; n < 2; n++) {
+				unsigned int pi = base[(0x200 + 0x100 * n) / 4 + r] & 511;
+				if (run < 128)
+					assert_int_equal(pi, run);
+				if (rt == 0x49 && pi >= 20 && pi <= 60 &&
+				    !((rdimm_missing[ch] & (1u << r)) && lane == 8))
+					count |= 64u << (9 * n);
+				/* One additional iteration with only byte 0 low. */
+				if (rdimm_split && ch == 3 && run == 129 && lane)
+					count |= 64u << (9 * n);
+			}
+			base[0x2a8 / 4] = count;
+		}
+		ready |= 1u << (16 + ch);
 	}
 	seq_ras[0x200 / 4] = 0;
-	seq_ras[0x204 / 4] = 1u << (16 + rdimm_ch);
+	seq_ras[0x204 / 4] = rdimm_one_done ? 1u << 17 : ready;
+}
+
+static bool phase_testing;
+static unsigned int sampling_pulses, clock_latches;
+
+static uint32_t phy[HSWEP_CHANNELS][2][1024] __aligned(4096);
+static unsigned int phases[4], rx_pulses, rx_runs, mr5_commands[4];
+static bool phase_retry, phase_missing, rx_testing;
+enum rx_fault {
+	RX_OK, RX_FLAT, RX_NEGATIVE, RX_DEAD, RX_BAD_READ, RX_STUCK, RX_NO_EDGES,
+	RX_STALE, RX_STALL, RX_STALL_EXIT,
+};
+static enum rx_fault rx_fault;
+static unsigned int rx_mask = 10;
+
+static uint32_t *phy_lane(unsigned int ch, unsigned int lane)
+{
+	return phy[ch][lane >= 7] + (lane % 7) * 0x200 / 4;
+}
+
+static void phase_feedback(void)
+{
+	for (unsigned int ch = 1; ch < 4; ch += 2) {
+		uint32_t *a = phy[ch][1];
+		if (!(a[0xa10 / 4] & 0x80000000))
+			continue;
+		unsigned int sample = phases[ch]++;
+		unsigned int step = sample / 50 % 64;
+		bool retry = sample >= 3200;
+		assert_int_equal(a[0x62c / 4] & 63, step);
+		assert_int_equal((a[0x62c / 4] >> 22) & 63, (step + 32) & 63);
+		/* Exactly 25 highs before the edge and 24 afterwards. */
+		bool high = sample % 50 < (step < 5 ? 25 : 24);
+		a[0x62c / 4] = (a[0x62c / 4] & ~0x2100u) |
+			(high ? 0x100 : 0) | (step < 7 ? 0x2000 : 0);
+		a[0xc2c / 4] = (a[0xc2c / 4] & ~0x2100u) |
+			(step < 9 ? 0x100 : 0) | (step < 11 ? 0x2000 : 0);
+		a[0xe2c / 4] = (a[0xe2c / 4] & ~0xfff00u) | (step < 6 ? 0x200 : 0);
+		a[0x82c / 4] = (a[0x82c / 4] & ~0xfff00u) | (step < 17 ? 0x400 : 0);
+		a[0xa1c / 4] = (a[0xa1c / 4] & ~0xf00u) | (step < 12 ? 0x100 : 0);
+		for (unsigned int l = 0; l < 9; l++) {
+			uint32_t *b = phy_lane(ch, l);
+			assert_int_equal(b[0x2dc / 4] & 63, (step + (l & 1) * 32) & 63);
+			assert_int_equal(b[0x2e8 / 4], 0x40200000);
+			b[0x2a8 / 4] = step < 3 ? 0x33c : 0;
+			b[0x3a8 / 4] = step < 8 + ch + l ? 0x33c : 0;
+			if (l == 8 && ch == 1) {
+				if (phase_missing)
+					b[0x3a8 / 4] &= ~0xcu;
+				if (phase_retry && !retry)
+					b[0x2a8 / 4] &= ~0x300u;
+			}
+		}
+	}
+}
+
+static void rx_delay(unsigned int usecs)
+{
+	assert_int_equal(config[0xb4 / 4], usecs == 20 && (config[0xb4 / 4] & 0x20) ?
+			 0x1e26 : 0x1e06);
+	if (usecs == 10) {
+		assert_int_equal(config[0xc0 / 4] & 0x4001ffff, 0x40010ed0);
+		if (rx_fault == RX_STALE)
+			return;
+		if (rx_fault == RX_STALL || (rx_fault == RX_STALL_EXIT && rx_runs == 1)) {
+			config[0xc0 / 4] |= 0x80000000;
+			return;
+		}
+		for (unsigned int ch = 1; ch < 4; ch += 2) {
+			if (!(rx_mask & (1u << ch))) {
+				assert_int_equal(mr5_commands[ch], 0);
+				assert_int_equal(phy[ch][1][0x128 / 4], 0x11830);
+				continue;
+			}
+			assert_int_equal(phy[ch][1][0x128 / 4], rx_runs ? 0x11830 : 0x11834);
+			assert_int_equal(phy[ch][1][0x108 / 4], rx_runs ? 0x800 + ch : 0x800);
+			assert_int_equal(mr5_commands[ch], rx_runs ? 8 : 0);
+		}
+		if (++rcomp_polls & 1)
+			config[0xc0 / 4] |= 0x80000000;
+		else {
+			config[0xc0 / 4] &= ~0x80000000u;
+			rx_runs++;
+		}
+		return;
+	}
+	if (usecs == 1) {
+		for (unsigned int ch = 1; ch < 4; ch += 2)
+			if (seq_ras[(0x208 + ch * 4) / 4] == 0x205) {
+				unsigned int i = mr5_commands[ch]++;
+				uint32_t word = seq_csr[ch][0x530 / 4];
+				assert_int_equal(seq_csr[ch][0x230 / 4], i < 4 ? 0 : 0x40);
+				assert_int_equal(word, (i < 4 ? 0x05000000 : 0x05000040) ^
+						 (i & 1 ? 0x0f002bf8 : 0));
+				assert_int_equal(seq_csr[ch][0x534 / 4] & 0x3ff,
+						 i & 2 ? 0x3fd : 0x3fe);
+				seq_ras[0x204 / 4] = 1u << (16 + ch);
+			}
+		return;
+	}
+	assert_int_equal(usecs, 20);
+	if (config[0xb4 / 4] == 0x1e26)
+		return;
+	if (rx_runs == 2)
+		return;
+	unsigned int pulse = rx_pulses++;
+	/* Represent a single bank on the same timeline as the paired scan. */
+	if (rx_mask != 10) {
+		unsigned int first = rx_mask == 8;
+		if (pulse < 130)
+			pulse = pulse / 2 * 3 + (pulse & 1 ? 2 : first);
+		else
+			pulse = 195 + (pulse - 130) * 2 + first;
+	}
+	unsigned int armed = 0;
+	for (unsigned int ch = 1; ch < 4; ch += 2) {
+		if (!(phy_lane(ch, 0)[0x2e8 / 4] & 8))
+			continue;
+		armed |= 1u << ch;
+		assert_int_equal(mr5_commands[ch], 4);
+		assert_int_equal(seq_csr[ch][0x230 / 4], 0);
+		for (unsigned int l = 0; l < 9; l++) {
+			uint32_t *b = phy_lane(ch, l);
+			unsigned int v = b[0x2a4 / 4] & 127;
+			unsigned int code = b[0x280 / 4] & 31;
+			assert_int_equal(b[0x2e8 / 4], 0x02101008);
+			assert_int_equal(b[0x2f0 / 4], 0x08000460);
+			assert_int_equal(b[0x2f4 / 4] & 0x1c0, 0x1c0);
+			assert_int_equal(b[0x3a4 / 4], 0x80808080u | v * 0x01010101);
+			assert_int_equal(b[0x380 / 4] & 0xfffff, code * 0x8421);
+			assert_int_equal(b[0x284 / 4], 0x2007bdef);
+			if (pulse < 195) {
+				assert_int_equal(v, 31 + pulse / 3);
+				assert_int_equal(code, pulse % 3 == 2 ? 11 : 19);
+				b[0x2a8 / 4] = code == 11 && v >= 40 + l && v <= 50 + l ?
+						 0x3ffff : 0;
+				/* A flat or negative score still has a center. Keep
+				 * the subsequent input-offset response independent.
+				 */
+				if (rx_fault == RX_FLAT || rx_fault == RX_NO_EDGES ||
+				    (rx_fault == RX_DEAD && ch == 3 && l == 8))
+					b[0x2a8 / 4] = 0;
+				if (rx_fault == RX_NEGATIVE)
+					b[0x2a8 / 4] = code == 11 ? 0 :
+						(v >= 56 && v <= 61 ? 1 : 7);
+				continue;
+			}
+			if (rx_fault == RX_FLAT || rx_fault == RX_NO_EDGES ||
+			    (rx_fault == RX_DEAD && ch == 3 && l == 8))
+				assert_int_equal(v, 64);
+			else if (rx_fault == RX_NEGATIVE)
+				assert_int_equal(v, 59);
+			else
+				assert_int_equal(v, 46 + l);
+			assert_int_equal(code, (pulse - 195) / 2);
+			unsigned int bits = 0;
+			for (unsigned int bit = 0; bit < 8; bit++)
+				if (code <= bit + ch + l)
+					bits |= 1u << bit;
+			if (!l)
+				bits = (bits & ~1u) | 0x80;
+			if ((rx_fault == RX_STUCK && ch == 1 && l == 6) ||
+			    (rx_fault == RX_DEAD && ch == 3 && l == 8) ||
+			    rx_fault == RX_NO_EDGES)
+				bits = 0;
+			b[0x2a8 / 4] = (bits & 15) | 0xf0;
+			b[0x3a8 / 4] = (bits & 0xf0) | 15;
+			if (rx_fault == RX_BAD_READ && ch == 3 && l == 7)
+				b[0x3a8 / 4] = UINT32_MAX;
+		}
+	}
+	unsigned int expected = pulse < 195 ? (pulse % 3 == 2 ? 10 : pulse % 3 ? 8 : 2) :
+				((pulse - 195) % 2 ? 8 : 2);
+	assert_int_equal(armed, expected & rx_mask);
 }
 
 void udelay(unsigned int usecs)
 {
+	if (rx_testing) {
+		rx_delay(usecs);
+		return;
+	}
+	if (phase_testing) {
+		if (usecs == 1) {
+			phase_feedback();
+			return;
+		}
+		uint32_t init = config[0xb4 / 4];
+		if (usecs == 2000) {
+			assert_int_equal(init, 0x1e04);
+			clock_latches++;
+		} else {
+			assert_int_equal(usecs, 20);
+			assert_int_equal(init, sampling_pulses & 1 ? 0x1e04 : 0x1e24);
+			sampling_pulses++;
+		}
+		return;
+	}
 	if (rdimm_testing) {
+		if (wl_testing && usecs == 20 && config[0xb4 / 4] == 0x1e06 &&
+		    (feedback_regs[0][0x2e8 / 4] & 0x200000)) {
+			assert_int_equal(seq_csr[3][0x540 / 4], 0x8001 << wl_rank);
+			for (unsigned int l = 0; l < 9; l++) {
+				uint32_t *reg = &feedback_regs[l >= 7][(l % 7) * 0x200 / 4];
+				uint32_t phase = 128 + wl_samples;
+				assert_int_equal(reg[0x2e8 / 4], 0x200082 | (wl_rank << 22));
+				assert_int_equal(reg[0x2f0 / 4], 0x20);
+				for (unsigned int n = 0; n < 2; n++)
+					assert_int_equal(reg[(0x240 + n * 0x100) / 4 + wl_rank],
+						(phase << 9) | ((phase & 32) << 17));
+				reg[0x2a8 / 4] = l == 8 && wl_samples == wl_fail ? UINT32_MAX :
+					(wl_samples < 64 ? 6 : 5) | ((wl_samples < 64 && !(wl_flat && l == 8) ? 5 : 7) << 9);
+			}
+			wl_samples++;
+		}
 		rdimm_delay();
 		return;
 	}
@@ -259,8 +647,8 @@ void udelay(unsigned int usecs)
 		jedec_delay(usecs);
 		return;
 	}
-	if (usecs == 20) {
-		assert_int_equal(config[0xb4 / 4], 0x4);
+	if (usecs == 20 || usecs == 1) {
+		assert_int_equal(config[0xb4 / 4], 0x1e04);
 		return;
 	}
 	assert_int_equal(usecs, 10);
@@ -391,6 +779,36 @@ static void test_trace_read(void **unused)
 	req.count = 2;
 	req.offset = 0xffc;
 	assert_false(hswep_trace_read(&w, &req, values));
+}
+
+static void test_training_debug(void **unused)
+{
+	uint32_t regs[1024] = { [0x204 / 4] = 0xd09c3684 };
+	const char valid[] = "1234280bc000000040000000f4e7";
+	assert_false(training_debug_armed());
+	assert_true(training_debug_parse(valid, sizeof(valid) - 1));
+	assert_true(training_debug_armed());
+	assert_false(training_debug_parse(valid, sizeof(valid) - 2));
+	assert_false(training_debug_parse("0234280bc000000040000000f4e7", 28));
+	/* Valid checksums, invalid field, mask, target and checkpoint. */
+	assert_false(training_debug_parse("123428ffc000000040000000beeb", 28));
+	assert_false(training_debug_parse("1234280bffffff00400000004aeb", 28));
+	assert_false(training_debug_parse("1234240bc0000000400000002cc6", 28));
+	assert_false(training_debug_parse("1234680bc000000040000000222b", 28));
+	assert_true(training_debug_requested(DBG_JEDEC, 3));
+	training_debug_apply(DBG_JEDEC, 1, NULL, regs, NULL);
+	training_debug_apply(DBG_RX, 3, NULL, regs, NULL);
+	assert_int_equal(regs[0x204 / 4], 0xd09c3684);
+	training_debug_apply(DBG_JEDEC, 3, NULL, regs, NULL);
+	assert_int_equal(regs[0x204 / 4], 0x509c3684);
+	uint32_t aux[256] = { [0x268 / 4] = 0x80 };
+	assert_true(training_debug_parse("12342817000000010000000182b9", 28));
+	assert_false(training_debug_parse("123438170000000100000001b70a", 28));
+	training_debug_apply(DBG_JEDEC, 3, NULL, regs, aux);
+	assert_int_equal(aux[0x268 / 4], 0x81);
+	assert_int_equal(regs[0x268 / 4], 0);
+	assert_true(training_debug_parse("0100697a", 8));
+	assert_false(training_debug_requested(DBG_JEDEC, 3));
 }
 
 static void test_trace_plan(void **unused)
@@ -1176,6 +1594,175 @@ static void test_dimm_geometry(void **unused)
 	assert_int_equal(g.size_mib, 4096);
 }
 
+static void test_x99z_population(void **unused)
+{
+	struct paged_spd_mock m;
+	struct hswep_spd_inventory inv = { .scan_complete = true, .timing_constraints_valid = true };
+	struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL];
+	struct hswep_imc_geometry plan;
+	struct hswep_ddr4_policy policy;
+	init_paged_spd(&m);
+	assert_false(mainboard_get_dimm_slots(&inv, slots));
+	for (unsigned int mask = 1; mask <= 3; mask++) {
+		inv.count = 0;
+		for (unsigned int seg = 0; seg < 2; seg++) {
+			struct hswep_spd_endpoint *ep = &inv.endpoint[seg][4];
+			ep->valid = ep->geometry_valid = mask & (1u << seg);
+			ep->result = ep->valid ? HSWEP_SMBUS_OK : HSWEP_SMBUS_NO_RESPONSE;
+			if (!ep->valid)
+				continue;
+			assert_int_equal(spd_decode_ddr4(&ep->dimm, m.bytes), SPD_STATUS_OK);
+			inv.count++;
+		}
+		assert_true(mainboard_get_dimm_slots(&inv, slots));
+		assert_true(mainboard_ddr4_policy(slots, &policy));
+		assert_true(hswep_plan_imc_geometry(slots, &plan));
+		assert_int_equal(plan.channel_mask, (mask & 1 ? 2 : 0) | (mask & 2 ? 8 : 0));
+		assert_int_equal(plan.total_mib, 8192 * inv.count);
+		inv.count++;
+		assert_false(mainboard_get_dimm_slots(&inv, slots));
+	}
+	inv.count = 1;
+	inv.endpoint[0][4].result = HSWEP_SMBUS_ERROR;
+	assert_false(mainboard_get_dimm_slots(&inv, slots));
+	inv.endpoint[0][4].result = HSWEP_SMBUS_NO_RESPONSE;
+	struct dimm_attr_ddr4_st *d = &inv.endpoint[1][4].dimm;
+	d->dimm_type = SPD_DDR4_DIMM_TYPE_RDIMM;
+	d->rcd.valid = d->ecc_extension = true;
+	d->sdram_width = 0;
+	d->ranks = 2;
+	assert_true(mainboard_get_dimm_slots(&inv, slots));
+	assert_true(mainboard_ddr4_policy(slots, &policy));
+	assert_true(policy.x4);
+}
+
+static void test_dram_ranges(void **unused)
+{
+	struct hswep_dram_range ranges[HSWEP_DRAM_RANGES];
+	struct hswep_memory_map map = { .spans = 2, .low_mib = 2048, .top_mib = 18432 };
+
+	assert_int_equal(hswep_dram_ranges(&map, ranges), 3);
+	assert_int_equal(ranges[0].start, 0);
+	assert_int_equal(ranges[0].end, 0xa0000);
+	assert_int_equal(ranges[1].start, 0x100000);
+	assert_int_equal(ranges[1].end, 0x80000000);
+	assert_int_equal(ranges[2].start, 0x100000000ull);
+	assert_int_equal(ranges[2].end, 0x480000000ull);
+	map.low_mib = 1024;
+	assert_int_equal(hswep_dram_ranges(&map, ranges), 0);
+	map.top_mib = 4096;
+	assert_int_equal(hswep_dram_ranges(&map, ranges), 2);
+	map.low_mib = 3072;
+	assert_int_equal(hswep_dram_ranges(&map, ranges), 0);
+}
+
+static void test_memory_map(void **unused)
+{
+	struct hswep_memory_map map;
+	struct hswep_imc_geometry g = { .channel_mask = 8, .total_mib = 16384 };
+	g.slot[3][0].size_mib = g.total_mib;
+	g.slot[3][0].rank_mask = 3;
+	assert_true(hswep_plan_memory_map(&g, 2048, &map));
+	assert_int_equal(map.spans, 2);
+	assert_int_equal(map.sad[0], 0x7c1);
+	assert_int_equal(map.sad[1], 0xfc0);
+	assert_int_equal(map.sad[2], 0x47c1);
+	assert_int_equal(map.tad[0], 0x1f0ff);
+	assert_int_equal(map.tad[1], 0x11f0ff);
+	assert_int_equal(map.offset[1], 2048);
+	assert_int_equal(map.rir[3], 0x9000003e);
+	for (unsigned int i = 0; i < 8; i++)
+		assert_int_equal(map.target[3][i], (i % 2) << 16);
+	uint32_t sad[64] = { 0x2ffc8086 }, ha[64] = { 0x2fa08086 };
+	uint32_t iio[64] = { 0x2f288086 }, imc[256] = { 0x2fa88086 };
+	uint32_t ubox[64] = { 0x2f1f8086 };
+	uint32_t ch3[128] = { 0x2fad8086 };
+	struct hswep_decoders dev = {
+		.sad = (void *)sad, .ha = (void *)ha,
+		.iio = (void *)iio, .imc = (void *)imc, .channel[3] = (void *)ch3,
+	};
+	assert_false(hswep_program_memory_map(&dev, &map));
+	imc[0xb4 / 4] = 0x1e0e;
+	sad[0xf8 / 4] = 1;
+	assert_false(hswep_program_memory_map(&dev, &map));
+	assert_int_equal(ch3[0x108 / 4], 0);
+	sad[0xf8 / 4] = 0;
+	assert_true(hswep_program_memory_map(&dev, &map));
+	assert_int_equal(imc[0xb4 / 4], 0x1e0e);
+	assert_int_equal(iio[0xd0 / 4], 0x7c000000);
+	assert_int_equal(iio[0xd4 / 4], 0x7c000000);
+	assert_int_equal(iio[0xd8 / 4], 4);
+	assert_int_equal(sad[0x70 / 4], map.sad[2]);
+	assert_int_equal(ch3[0x124 / 4], 0x10000);
+	for (unsigned int i = 1; i < 5; i++)
+		assert_int_equal(ch3[0x108 / 4 + i], 0x3e);
+	assert_int_equal(ch3[0x94 / 4], 0x800);
+	for (unsigned int i = 0; i < 12; i++)
+		assert_int_equal(ha[0x40 / 4 + i], imc[0x80 / 4 + i]);
+	assert_false(hswep_program_memory_map(&dev, &map));
+
+	/* NORMAL follows map activation and releases temporary CKE overrides. */
+	assert_false(hswep_complete_handoff(&dev));
+	assert_false(hswep_enter_normal(&dev, &map));
+	uint32_t phy[2][1024] = { 0 }, csr[512] = { 0 };
+	dev.csr[3] = (void *)csr;
+	dev.phy[3][0] = (void *)phy[0];
+	dev.phy[3][1] = (void *)phy[1];
+	imc[0x7c / 4] = 0x4404;
+	csr[0x544 / 4] = 0x18003;
+	csr[0x704 / 4] = 0x8821;
+	phy[1][0xe1c / 4] = 0xa1e2018e;
+	ch3[0x80 / 4] = 0x105050;
+	assert_true(hswep_enter_normal(&dev, &map));
+	assert_int_equal(ch3[0x80 / 4], 0x1c5050);
+	assert_int_equal(csr[0x544 / 4], 0);
+	assert_int_equal(csr[0x704 / 4], 0x8020);
+	assert_int_equal(phy[1][0xe1c / 4], 0x21e2018e);
+	assert_int_equal(phy[1][0x4f4 / 4], 0x10);
+	assert_int_equal(phy[1][0x4f0 / 4], 0x20);
+	assert_int_equal(imc[0x7c / 4], 0x4d04);
+	assert_int_equal(imc[0xb4 / 4], 0xe);
+	assert_false(hswep_complete_handoff(&dev));
+	dev.ubox = (void *)ubox;
+	ubox[0x44 / 4] = 0x1234abcd;
+	imc[0x300 / 4] = 0x200;
+	ha[0x84 / 4] = 0x7780;
+	imc[0x7c / 4] &= ~4u;
+	assert_false(hswep_complete_handoff(&dev));
+	assert_int_equal(ha[0x70 / 4], 0);
+	assert_int_equal(imc[0xb4 / 4], 0xe);
+	imc[0x7c / 4] |= 4;
+	assert_true(hswep_complete_handoff(&dev));
+	assert_int_equal(ha[0x84 / 4], 0x7480);
+	assert_int_equal(ha[0x70 / 4], 0x20000);
+	assert_int_equal(ubox[0x44 / 4], 0x1234ab8d);
+	assert_int_equal(imc[0x300 / 4], 0x80000200);
+	assert_int_equal(imc[0xb4 / 4], 0x8e);
+	assert_false(hswep_complete_handoff(&dev));
+	g.channel_mask |= 2;
+	g.slot[1][0] = g.slot[3][0];
+	g.total_mib *= 2;
+	assert_true(hswep_plan_memory_map(&g, 3072, &map));
+	assert_int_equal(map.tad[0] & 0xfff, 0x1dd);
+	assert_int_equal(map.offset[1], 1024);
+	assert_int_equal(map.top_mib, 33792);
+	g.slot[1][0].size_mib = 8192;
+	g.total_mib = 24576;
+	assert_true(hswep_plan_memory_map(&g, 2048, &map));
+	assert_int_equal(map.spans, 3);
+	assert_int_equal(map.offset[2], 10240);
+	assert_int_equal(map.tad[2] & 0xfff, 0xff);
+	g.slot[1][0].size_mib = 1024;
+	g.total_mib = 17408;
+	assert_true(hswep_plan_memory_map(&g, 3072, &map));
+	assert_int_equal(map.spans, 3);
+	assert_int_equal(map.offset[1], 1024);
+	assert_int_equal(map.offset[2], 2048);
+	g.total_mib++;
+	assert_false(hswep_plan_memory_map(&g, 2048, &map));
+	assert_false(hswep_plan_memory_map(&g, 0, &map));
+}
+
 static void test_imc_geometry(void **unused)
 {
 	struct paged_spd_mock m;
@@ -1222,6 +1809,24 @@ static void test_imc_geometry(void **unused)
 }
 
 static uint32_t tad[HSWEP_CHANNELS][1024] __aligned(4096);
+
+static void test_x4_slots(void **unused)
+{
+	struct hswep_imc_geometry plan = { .channel_mask = 0xa };
+	struct hswep_rcven_config cfg = { .channel_mask = 0xa };
+	uint32_t aux[2][256] = { 0 };
+	cfg.channel[1].aux = aux[0];
+	cfg.channel[3].aux = aux[1];
+	plan.slot[1][0].rank_mask = 3;
+	plan.slot[1][0].mtr = 1u << 7;
+	plan.slot[3][0].rank_mask = 3;
+	plan.slot[3][2].rank_mask = 1;
+	assert_true(hswep_configure_x4_slots(&cfg, &plan));
+	assert_int_equal(aux[0][0x268 / 4], 0);
+	assert_int_equal(aux[1][0x268 / 4], 5);
+	cfg.channel[3].aux = NULL;
+	assert_false(hswep_configure_x4_slots(&cfg, &plan));
+}
 
 static void test_program_imc_geometry(void **unused)
 {
@@ -1319,7 +1924,7 @@ static void test_uncore_ratio(void **unused)
 	};
 
 	init_config();
-	config[0xb4 / 4] = 0x20;
+	config[0xb4 / 4] = 0x1e20;
 	config[0x7c / 4] = 0x4000;
 	memset(clock_pcu, 0, sizeof(clock_pcu));
 	clock_pcu[0] = 0x2f998086;
@@ -1451,20 +2056,47 @@ static void test_primary_timings(void **unused)
 	csr_regs[3][0] = UINT32_MAX;
 	csr_regs[1][0x200 / 4] = preserved;
 	csr_regs[3][0x200 / 4] = preserved;
-	assert_false(hswep_program_timings(&cfg, csr, 0xa, &timings, 2133));
+	csr_regs[1][0x23c / 4] = 0x12c00008;
+	csr_regs[3][0x23c / 4] = 0xa0000005;
+	csr_regs[3][0x240 / 4] = 0x8000052a;
+	csr_regs[3][0x244 / 4] = 0x1234;
+	assert_false(hswep_program_timings(&cfg, csr, 0xa, &timings, 2133, true));
 	assert_int_equal(csr_regs[1][0x200 / 4], preserved);
 	csr_regs[3][0] = 0x2fb58086;
-	assert_true(hswep_program_timings(&cfg, csr, 0xa, &timings, 2133));
+	assert_true(hswep_program_timings(&cfg, csr, 0xa, &timings, 2133, true));
 	assert_int_equal(csr_regs[1][0x200 / 4], preserved | expected);
 	assert_int_equal(csr_regs[3][0x200 / 4], preserved | expected);
 	for (unsigned int ch = 1; ch < HSWEP_CHANNELS; ch += 2) {
-		assert_int_equal(csr_regs[ch][0x204 / 4], secondary);
+		assert_int_equal(csr_regs[ch][0x204 / 4], secondary | 0xc0800600);
+		assert_int_equal(csr_regs[ch][0x208 / 4], 0x100b63);
+		assert_int_equal(csr_regs[ch][0x290 / 4], 0x21ab);
+		assert_int_equal(csr_regs[ch][0x294 / 4], 0x2b);
+		assert_int_equal(csr_regs[ch][0x298 / 4], 0x218c6);
+		assert_int_equal(csr_regs[ch][0x218 / 4], 0xc200b300);
+		assert_int_equal(csr_regs[ch][0x220 / 4], 0x8080);
+		assert_int_equal(csr_regs[ch][0x20c / 4], 0xfa);
+		assert_int_equal(csr_regs[ch][0x700 / 4], 0x80000);
 		assert_int_equal(csr_regs[ch][0x2a0 / 4], bg);
 		assert_int_equal(csr_regs[ch][0x214 / 4], refresh);
 	}
+	assert_int_equal(csr_regs[1][0x23c / 4], 0x000b0008);
+	assert_int_equal(csr_regs[1][0x240 / 4], 0x1f60);
+	assert_int_equal(csr_regs[1][0x244 / 4], 8);
+	assert_int_equal(csr_regs[3][0x23c / 4], 0xa00b0005);
+	assert_int_equal(csr_regs[3][0x240 / 4], 0x80001f6a);
+	assert_int_equal(csr_regs[3][0x244 / 4], 0x1235);
+	assert_int_equal(config[0xb4 / 4], 0x1e20);
+	assert_int_equal(csr_regs[1][0x1d4 / 4], 0x02000003);
+	assert_int_equal(csr_regs[3][0x1d4 / 4], 0x02000003);
+	config[0xb4 / 4] = 0x20;
+	assert_true(hswep_program_timings(&cfg, csr, 0x8, &timings, 2133, false));
+	assert_int_equal(csr_regs[1][0x1d4 / 4], 0x02000003);
+	assert_int_equal(csr_regs[3][0x1d4 / 4], 0x02000001);
+	assert_int_equal(csr_regs[1][0x240 / 4], 0x1f60);
+	assert_int_equal(csr_regs[3][0x240 / 4], 0x80000b6a);
 	assert_int_equal(csr_regs[0][0x200 / 4], 0);
 	assert_int_equal(csr_regs[2][0x200 / 4], 0);
-	assert_int_equal(config[0xb4 / 4], 0x20);
+	assert_int_equal(config[0xb4 / 4], 0x1e20);
 }
 
 static void test_ddrio_common_init(void **unused)
@@ -1478,8 +2110,8 @@ static void test_ddrio_common_init(void **unused)
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
 		init_config();
-		config[0x7c / 4] = 0x4400;
-		config[0xb4 / 4] = 0x4;
+		config[0x7c / 4] = i & 1 ? 0x4404 : 0x4400;
+		config[0xb4 / 4] = 0x1e04;
 		memset(pair_regs, 0, sizeof(pair_regs));
 		pair_regs[0][0] = HSWEP_DDRIO_PAIR0_ID;
 		pair_regs[1][0] = HSWEP_DDRIO_PAIR1_ID;
@@ -1490,29 +2122,29 @@ static void test_ddrio_common_init(void **unused)
 		}
 		pair_regs[0][0x13c / 4] = 0x4000;
 		pair_regs[1][0x138 / 4] = UINT32_MAX;
-		assert_false(hswep_ddrio_common_init(config, pair, cases[i].mts));
+		assert_false(hswep_ddrio_common_init(config, pair, cases[i].mts, i & 1));
 		assert_int_equal(pair_regs[0][0x118 / 4], 0);
 		assert_int_equal(pair_regs[0][0x124 / 4], 0);
 		assert_int_equal(pair_regs[0][0x130 / 4], 0xe0000000);
 		pair_regs[1][0x138 / 4] = 0;
-		assert_false(hswep_ddrio_common_init(config, pair, 2400));
+		assert_false(hswep_ddrio_common_init(config, pair, 2400, false));
 		assert_int_equal(pair_regs[0][0x118 / 4], 0);
-		assert_true(hswep_ddrio_common_init(config, pair, cases[i].mts));
+		assert_true(hswep_ddrio_common_init(config, pair, cases[i].mts, i & 1));
 		for (unsigned int p = 0; p < 2; p++) {
 			assert_int_equal(pair_regs[p][0x114 / 4], 0x02000000);
 			assert_int_equal(pair_regs[p][0x118 / 4], 0x4c816007);
 			assert_int_equal(pair_regs[p][0x11c / 4], cases[i].ctl);
 			assert_int_equal(pair_regs[p][0x120 / 4], 0x0205883f);
 			assert_int_equal(pair_regs[p][0x124 / 4], 0x04000820);
-			assert_int_equal(pair_regs[p][0x128 / 4], 0x11b00);
+			assert_int_equal(pair_regs[p][0x128 / 4], i & 1 ? 0x11800 : 0x11b00);
 			assert_int_equal(pair_regs[p][0x12c / 4], 0x0057001e);
 			assert_int_equal(pair_regs[p][0x138 / 4], 0x064083f8);
 			assert_int_equal(pair_regs[p][0x130 / 4], 0x02302040);
 			assert_int_equal(pair_regs[p][0x134 / 4], 0x400e4700);
 			assert_int_equal(pair_regs[p][0x13c / 4], p ? 0x3fff84f0 : 0x3fffc4f0);
-			assert_int_equal(pair_regs[p][0x140 / 4], 0x240b0000);
+			assert_int_equal(pair_regs[p][0x140 / 4], i & 1 ? 0x240b101f : 0x240b1031);
 		}
-		assert_int_equal(config[0xb4 / 4], 0x4);
+		assert_int_equal(config[0xb4 / 4], 0x1e04);
 	}
 }
 
@@ -1525,33 +2157,35 @@ static void test_ddrio_calibration(void **unused)
 	rcomp_polls = 0;
 	rcomp_stalled = false;
 	assert_false(hswep_prepare_ddrio(config));
-	assert_true(hswep_start_ddrio_clock(config));
+	assert_false(hswep_start_ddrio_clock(config, false));
+	config[0xb4 / 4] = 0x1e20;
+	assert_true(hswep_start_ddrio_clock(config, false));
 	assert_int_equal(config[0x7c / 4], 0x4400);
-	assert_int_equal(config[0xb4 / 4], 0x4);
+	assert_int_equal(config[0xb4 / 4], 0x1e04);
 	assert_int_equal(config[0xc0 / 4], 0xc00);
-	assert_false(hswep_start_ddrio_clock(config));
+	assert_false(hswep_start_ddrio_clock(config, false));
 	assert_true(hswep_prepare_ddrio(config));
-	assert_int_equal(config[0xb4 / 4], 0x4);
+	assert_int_equal(config[0xb4 / 4], 0x1e04);
 	assert_int_equal(config[0xc0 / 4], 0x10ed0);
 	assert_int_equal(rcomp_polls, 2);
 	assert_false(hswep_prepare_ddrio(config));
 
 	config[0x7c / 4] = 0x4000;
-	config[0xb4 / 4] = 0x20;
+	config[0xb4 / 4] = 0x1e20;
 	config[0xc0 / 4] = 0x200c00;
-	assert_false(hswep_start_ddrio_clock(config));
-	assert_int_equal(config[0xb4 / 4], 0x20);
+	assert_false(hswep_start_ddrio_clock(config, false));
+	assert_int_equal(config[0xb4 / 4], 0x1e20);
 	assert_int_equal(config[0xc0 / 4], 0x200c00);
 	assert_int_equal(config[0x7c / 4], 0x4000);
 
 	config[0xc0 / 4] = 0xc00;
-	assert_true(hswep_start_ddrio_clock(config));
+	assert_true(hswep_start_ddrio_clock(config, false));
 	rcomp_polls = 0;
 	rcomp_stalled = true;
 	assert_false(hswep_prepare_ddrio(config));
 	assert_int_equal(rcomp_polls, 200000);
-	assert_int_equal(config[0xb4 / 4], 0x4);
-	assert_int_equal(config[0xc0 / 4], 0xc0000ed0);
+	assert_int_equal(config[0xb4 / 4], 0x1e04);
+	assert_int_equal(config[0xc0 / 4], 0x80000ed0);
 	rcomp_stalled = false;
 }
 
@@ -1559,7 +2193,7 @@ static void test_ddrio_channel_stage(void **unused)
 {
 	init_config();
 	config[0x7c / 4] = 0x4000;
-	config[0xb4 / 4] = 0x20;
+	config[0xb4 / 4] = 0x1e20;
 	config[0xc0 / 4] = 0xc00;
 	memset(seq_csr, 0, sizeof(seq_csr));
 	seq_csr[1][0] = 0x2fb18086;
@@ -1568,7 +2202,8 @@ static void test_ddrio_channel_stage(void **unused)
 	seq_csr[1][0x704 / 4] = 0x100;
 	seq_csr[3][0x704 / 4] = UINT32_MAX;
 	assert_false(hswep_ddrio_channel_stage(config, csr, 0xa, false));
-	assert_true(hswep_start_ddrio_clock(config));
+	assert_true(hswep_start_ddrio_clock(config, true));
+	assert_int_equal(config[0x7c / 4], 0x4404);
 	assert_false(hswep_ddrio_channel_stage(config, csr, 0xa, false));
 	assert_int_equal(seq_csr[1][0x704 / 4], 0x100);
 	seq_csr[3][0x704 / 4] = 0x200;
@@ -1578,6 +2213,11 @@ static void test_ddrio_channel_stage(void **unused)
 	assert_false(hswep_ddrio_channel_stage(config, csr, 0xa, true));
 	config[0xc0 / 4] = 0x10ed0;
 	seq_csr[3][0x4a4 / 4] = 0x1234;
+	assert_false(hswep_ddrio_channel_stage(config, csr, 0xa, true));
+	config[0xb4 / 4] = 0x1e06;
+	assert_false(hswep_ddrio_channel_stage(config, csr, 0xa, true));
+	assert_int_equal(seq_csr[3][0x4a4 / 4], 0x1234);
+	config[0xb4 / 4] = 0x1e0e;
 	assert_true(hswep_ddrio_channel_stage(config, csr, 0xa, true));
 	assert_int_equal(seq_csr[1][0x4a4 / 4], 0x80000000);
 	assert_int_equal(seq_csr[3][0x4a4 / 4], 0x80001234);
@@ -1589,7 +2229,7 @@ static void init_jedec_fixture(void)
 {
 	init_config();
 	config[0x7c / 4] = 0x4400;
-	config[0xb4 / 4] = 4;
+	config[0xb4 / 4] = 0x1e04;
 	config[0xc0 / 4] = 0x10ed0;
 	memset(seq_ras, 0, sizeof(seq_ras));
 	memset(seq_csr, 0, sizeof(seq_csr));
@@ -1600,25 +2240,26 @@ static void init_jedec_fixture(void)
 	seq_stalled = false;
 }
 
+static const struct ddr4_cycle_minima jedec_timings = {
+	.tck_ps = 938, .cas = 14,
+	.minimum = { [DDR4_TAA] = 14, [DDR4_TRCD] = 14, [DDR4_TRP] = 14,
+		     [DDR4_TRAS] = 32, [DDR4_TRC] = 49,
+		     [DDR4_TWR] = 18, [DDR4_TFAW] = 26,
+		     [DDR4_TRRD_S] = 4, [DDR4_TRRD_L] = 6,
+		     [DDR4_TWTR_S] = 3, [DDR4_TWTR_L] = 9,
+		     [DDR4_TCCD_L] = 6, [DDR4_TRFC1] = 374 },
+};
+
 static void test_jedec_sequence(void **unused)
 {
-	const struct ddr4_cycle_minima timings = {
-		.tck_ps = 938, .cas = 14,
-		.minimum = { [DDR4_TAA] = 14, [DDR4_TRCD] = 14, [DDR4_TRP] = 14,
-			     [DDR4_TRAS] = 32, [DDR4_TRC] = 49,
-			     [DDR4_TWR] = 18, [DDR4_TFAW] = 26,
-			     [DDR4_TRRD_S] = 4, [DDR4_TRRD_L] = 6,
-			     [DDR4_TWTR_S] = 3, [DDR4_TWTR_L] = 9,
-			     [DDR4_TCCD_L] = 6, [DDR4_TRFC1] = 374 },
-	};
 	struct hswep_ddr4_policy policy = {
 		.rtt_nom = DDR4_MR1_RTT_NOM_RZQ_4, .drive = DDR4_MR1_ODIMP_RZQ_7,
-		.rtt_wr = DDR4_MR2_RTT_WR_OFF, .rtt_park = DDR4_MR5_RTT_PARK_OFF,
+		.rtt_wr = DDR4_MR2_RTT_WR_OFF, .rtt_park = DDR4_MR5_RTT_PARK_RZQ_4,
 		.vref = 23,
 	};
 	/* Exercise the 18-cycle WR encoding independently of the 16-cycle floor. */
 	const uint32_t expected_mr[] = {
-		0x924, 0x100101, 0x2000d0, 0x300000, 0x400000, 0x500400, 0x600817,
+		0x924, 0x100101, 0x2000d0, 0x300000, 0x400000, 0x500440, 0x600817,
 	};
 	const uint8_t order[] = { 3, 6, 5, 4, 2, 1, 0 };
 	struct hswep_imc_geometry plan = { .channel_mask = 0xa };
@@ -1626,10 +2267,10 @@ static void test_jedec_sequence(void **unused)
 	volatile void *csr[HSWEP_CHANNELS] = { NULL, seq_csr[1], NULL, seq_csr[3] };
 	uint32_t mr[7], words[2];
 
-	assert_true(hswep_plan_mrs(&timings, 2133, &policy, mr));
+	assert_true(hswep_plan_mrs(&jedec_timings, 2133, &policy, mr));
 	assert_memory_equal(mr, expected_mr, sizeof(mr));
 	policy.vref = 51;
-	assert_false(hswep_plan_mrs(&timings, 2133, &policy, mr));
+	assert_false(hswep_plan_mrs(&jedec_timings, 2133, &policy, mr));
 	assert_memory_equal(mr, expected_mr, sizeof(mr));
 	assert_false(hswep_encode_ddr4_command(8, mr[0], words));
 	assert_false(hswep_encode_ddr4_command(0, 0x700000, words));
@@ -1644,8 +2285,8 @@ static void test_jedec_sequence(void **unused)
 	assert_int_equal(seq_expected[0][1], 0xbf0083fe);
 	assert_int_equal(seq_expected[1][0], 0x06000817);
 	assert_int_equal(seq_expected[1][1], 0x3f0083fe);
-	assert_int_equal(seq_expected[2][0], 0x05000400);
-	assert_int_equal(seq_expected[2][1], 0x3f0083fe);
+	assert_int_equal(seq_expected[2][0], 0x05000440);
+	assert_int_equal(seq_expected[2][1], 0xbf0083fe);
 	assert_int_equal(seq_expected[3][0], 0x04000000);
 	assert_int_equal(seq_expected[3][1], 0x3f0083fe);
 	assert_int_equal(seq_expected[4][0], 0x020000d0);
@@ -1662,25 +2303,37 @@ static void test_jedec_sequence(void **unused)
 	plan.slot[3][0].rank_mask = 3;
 	seq_csr[1][0x21c / 4] = seq_csr[3][0x21c / 4] = 0x8030003f;
 	assert_false(hswep_jedec_init(&cfg, seq_ras, csr, &plan, 2133, mr));
-	assert_int_equal(config[0xb4 / 4], 4);
+	assert_int_equal(config[0xb4 / 4], 0x1e04);
 	assert_int_equal(seq_csr[1][0x21c / 4], 0x8030003f);
 	assert_int_equal(seq_csr[1][0x22c / 4], 0);
 	plan.slot[3][0].rank_mask = 1;
 	seq_csr[3][0x230 / 4] = UINT32_MAX;
 	assert_false(hswep_jedec_init(&cfg, seq_ras, csr, &plan, 2133, mr));
-	assert_int_equal(config[0xb4 / 4], 4);
+	assert_int_equal(config[0xb4 / 4], 0x1e04);
 	assert_int_equal(seq_csr[1][0x21c / 4], 0x8030003f);
 	seq_csr[3][0x230 / 4] = 0;
+	seq_csr[1][0x260 / 4] = 0x0102;
+	seq_csr[1][0x270 / 4] = 0x0201;
+	for (unsigned int reg = 0x260; reg <= 0x270; reg += 0x10) {
+		seq_csr[3][reg / 4] = UINT32_MAX;
+		assert_false(hswep_jedec_init(&cfg, seq_ras, csr, &plan, 2133, mr));
+		assert_int_equal(config[0xb4 / 4], 0x1e04);
+		assert_int_equal(seq_csr[1][0x260 / 4], 0x0102);
+		assert_int_equal(seq_csr[1][0x270 / 4], 0x0201);
+		seq_csr[3][reg / 4] = 0;
+	}
 	jedec_testing = true;
 	assert_true(hswep_jedec_init(&cfg, seq_ras, csr, &plan, 2133, mr));
 	jedec_testing = false;
 	assert_int_equal(seq_commands, 16);
 	for (unsigned int ch = 1; ch < HSWEP_CHANNELS; ch += 2) {
+		assert_int_equal(seq_csr[ch][0x260 / 4], 0);
+		assert_int_equal(seq_csr[ch][0x270 / 4], 1);
 		assert_int_equal(seq_csr[ch][0x22c / 4], 0x824);
-		assert_int_equal(seq_csr[ch][0x21c / 4], 0x80000010);
-		assert_int_equal(seq_csr[ch][0x230 / 4], 0x400);
+		assert_int_equal(seq_csr[ch][0x21c / 4], 0x10);
+		assert_int_equal(seq_csr[ch][0x230 / 4], 0x440);
 	}
-	assert_int_equal(config[0xb4 / 4], 0x1e0e);
+	assert_int_equal(config[0xb4 / 4], 0x1e06);
 	assert_int_equal(seq_ras[(0x208 + 4) / 4], 0);
 	assert_int_equal(seq_ras[(0x208 + 12) / 4], 0);
 
@@ -1783,9 +2436,17 @@ static void test_rcven_window(void **unused)
 		pass[phase / 32] |= 1u << (phase % 32);
 	}
 	assert_true(hswep_rcven_window(pass, &center, &width));
-	assert_int_equal(center, 1);
-	assert_int_equal(width, 11);
+	assert_int_equal(center, 2);
+	assert_int_equal(width, 12);
 	memset(pass, 0, sizeof(pass));
+	pass[0] = 0xf << 10;
+	assert_true(hswep_rcven_window(pass, &center, &width));
+	assert_int_equal(center, 12);
+	assert_int_equal(width, 4);
+	pass[0] = 0x3ff << 10;
+	assert_true(hswep_rcven_window(pass, &center, &width));
+	assert_int_equal(center, 15);
+	assert_int_equal(width, 10);
 	pass[0] = 7;
 	assert_false(hswep_rcven_window(pass, &center, &width));
 }
@@ -1798,9 +2459,13 @@ static void test_dual_rank_rdimm(void **unused)
 	const struct ddr4_rcd rcd = {
 		.valid = true, .mirrored = true, .ca_drive = 0x65, .clock_drive = 5,
 	};
-	const uint32_t mr[] = {
-		0x924, 0x100101, 0x2000d0, 0x300000, 0x400000, 0x500000, 0x600817,
+	const struct hswep_ddr4_policy policy = {
+		.x4 = true, .rtt_nom = DDR4_MR1_RTT_NOM_RZQ_1, .drive = DDR4_MR1_ODIMP_RZQ_7,
+		.rtt_wr = DDR4_MR2_RTT_WR_RZQ_1, .rtt_park = DDR4_MR5_RTT_PARK_RZQ_4,
+		.vref = 21,
 	};
+	uint32_t mr[7];
+	assert_true(hswep_plan_mrs(&jedec_timings, 2133, &policy, mr));
 	static const uint16_t rcw[] = {
 		0, 0x10, 0x20, 0x36, 0x45, 0x55, 0x40f, 0x8b,
 		0xa2, 0xb0, 0xc0, 0xe0, 0xf0, 0x32c, 0x9c, 0xdc,
@@ -1811,20 +2476,33 @@ static void test_dual_rank_rdimm(void **unused)
 		plan.slot[ch][0].mtr = 0x105050;
 		plan.slot[ch][0].rcd = rcd;
 	}
+	assert_false(hswep_jedec_init(&cfg, seq_ras, csr, &plan, 2133, mr));
+	config[0x7c / 4] = 0x4404;
 	rdimm_testing = true;
 	assert_true(hswep_jedec_init(&cfg, seq_ras, csr, &plan, 2133, mr));
 	for (unsigned int ch = 1; ch < 4; ch += 2) {
+		assert_int_equal(seq_csr[ch][0x260 / 4], 0x0102);
+		assert_int_equal(seq_csr[ch][0x270 / 4], 0x0201);
+		assert_int_equal(seq_csr[ch][0x21c / 4], 0x81040010);
+		assert_int_equal(seq_csr[ch][0x230 / 4], 0x40);
+		assert_int_equal(rdimm_fifo[ch][26][0], 0x05000040);
+		assert_int_equal(rdimm_fifo[ch][30][0], 0x020004d0);
+		assert_int_equal(rdimm_fifo[ch][32][0], 0x01000401);
 		assert_int_equal(seq_csr[ch][0x544 / 4], 0x18003);
 		assert_int_equal(rdimm_commands[ch], 58);
 		for (unsigned int i = 0; i < ARRAY_SIZE(rcw); i++) {
 			assert_int_equal(rdimm_fifo[ch][i][0], 0x07000000 | rcw[i]);
-			assert_int_equal(rdimm_fifo[ch][i][1] & 0x7fffffff, 0x3f0083fe);
+			assert_int_equal(rdimm_fifo[ch][i][1] & 0x7fffffff,
+					 i < 14 ? 0x000083fe : 0x3f0083fe);
 		}
+		assert_int_equal(rdimm_fifo[ch][0][1], 0x000083fe);
+		assert_int_equal(rdimm_fifo[ch][1][1], 0x800083fe);
+		assert_int_equal(rdimm_fifo[ch][14][1], 0x3f0083fe);
 		/* MR3 A/B, Vref latch sequence, mirrored MR6 on rank one. */
 		assert_int_equal(rdimm_fifo[ch][16][0], 0x03000000);
 		assert_int_equal(rdimm_fifo[ch][17][0], 0x0c002bf8);
-		assert_int_equal(rdimm_fifo[ch][20][0], 0x06000897);
-		assert_int_equal(rdimm_fifo[ch][38][0], 0x0900200f);
+		assert_int_equal(rdimm_fifo[ch][20][0], 0x06000895);
+		assert_int_equal(rdimm_fifo[ch][38][0], 0x0900200d);
 		assert_int_equal(rdimm_fifo[ch][38][1] & 0x3ff, 0x3fd);
 		/* ZQCL must be the last two commands, one per chip select. */
 		assert_int_equal(rdimm_fifo[ch][56][0], 0x400);
@@ -1833,48 +2511,267 @@ static void test_dual_rank_rdimm(void **unused)
 		assert_int_equal(rdimm_fifo[ch][57][1] & 0x3ff, 0x3fd);
 	}
 
-	struct hswep_ddrio_feedback_config ddrio = {
-		.group = { feedback_regs[0], feedback_regs[1] }, .rcd = &rcd,
+	struct hswep_rcven_config training = {
+		.global = config, .ras = seq_ras, .channel_mask = 0xa, .mts = 2133,
+		.channel = {
+			[1] = { .csr = seq_csr[1], .aux = other_aux,
+				.ddrio = { .group = { other_regs[0], other_regs[1] }, .rcd = &rcd } },
+			[3] = { .csr = seq_csr[3], .aux = seq_aux,
+				.ddrio = { .group = { feedback_regs[0], feedback_regs[1] }, .rcd = &rcd } },
+		},
 	};
-	/* Repeat with the broken ECC lane on either channel. Check rollback
-	 * and ensure the previous rank's trained delay is never overwritten.
-	 */
-	for (unsigned int run = 0; run < 4; run++) {
-		rdimm_ch = (run & 1) ? 3 : 1;
-		unsigned int expected_rt = 0, expected_io = 0;
-		memset(seq_aux, 0, sizeof(seq_aux));
-		memset(feedback_regs, 0, sizeof(feedback_regs));
-		seq_aux[0] = rdimm_ch == 1 ? 0x2fb38086 : 0x2fb78086;
-		feedback_regs[0][0] = rdimm_ch == 1 ? 0x2fbe8086 : 0x2fba8086;
-		feedback_regs[1][0] = feedback_regs[0][0] + 0x10000;
-		for (rdimm_rank = 0; rdimm_rank < 2; rdimm_rank++) {
-			ddrio.rank = rdimm_rank;
-			rdimm_missing_ecc = (run == 0 && !rdimm_rank) || (run == 3 && rdimm_rank);
-			rdimm_commands[rdimm_ch] = 0;
-			seq_csr[rdimm_ch][0x554 / 4] = 0xff;
-			enum hswep_rcven_result result = hswep_train_receive_enable(
-				&cfg, seq_ras, csr[rdimm_ch], seq_aux, &ddrio, rdimm_ch, 2133, mr, NULL);
-			assert_int_equal(result, rdimm_missing_ecc ?
-					 HSWEP_RCVEN_MISSED : HSWEP_RCVEN_ALIGNED);
-			if (!rdimm_missing_ecc) {
-				expected_rt |= 0x47 << (8 * rdimm_rank);
-				expected_io |= 4 << (4 * rdimm_rank);
-			}
-			assert_int_equal(rdimm_commands[rdimm_ch], 12);
-			assert_int_equal(seq_csr[rdimm_ch][0x554 / 4], 0xff);
-			assert_int_equal(config[0xb4 / 4], 0x1e0e);
+	uint8_t aligned[HSWEP_CHANNELS];
+	/* The RX fixture separately verifies the refresh handoff. */
+	assert_int_equal(config[0xb4 / 4], 0x1e06);
+	config[0xb4 / 4] = 0x1e0e;
+	/* Independent masks, including a missing check byte on either rank. */
+	for (unsigned int run = 0; run < 5; run++) {
+		/* If RX rejects CH1, both ranks of CH3 can still train. */
+		rdimm_mask = training.channel_mask = run == 4 ? 8 : 10;
+		rdimm_missing[1] = run == 0 ? 1 : 0;
+		rdimm_missing[3] = run == 1 ? 2 : 0;
+		rdimm_split = run == 3;
+		memset(rdimm_runs, 0, sizeof(rdimm_runs));
+		for (unsigned int ch = 1; ch < 4; ch += 2) {
+			uint32_t *aux = ch == 1 ? other_aux : seq_aux;
+			uint32_t (*regs)[1024] = ch == 1 ? other_regs : feedback_regs;
+			memset(aux, 0, sizeof(seq_aux));
+			memset(regs, 0, sizeof(feedback_regs));
+			aux[0] = ch == 1 ? 0x2fb38086 : 0x2fb78086;
+			regs[0][0] = ch == 1 ? 0x2fbe8086 : 0x2fba8086;
+			regs[1][0] = regs[0][0] + 0x10000;
+			rdimm_commands[ch] = 0;
+			seq_csr[ch][0x554 / 4] = 0xff;
 		}
-		assert_int_equal(seq_aux[0x80 / 4], expected_rt);
-		assert_int_equal(seq_aux[0x8c / 4], expected_io);
-		for (unsigned int rank = 0; rank < 2; rank++) {
-			bool trained = expected_io & (4u << (4 * rank));
-			for (unsigned int n = 0; n < 2; n++) {
-				unsigned int offset = 0x400 + 0x100 * n + 4 * rank;
-				assert_int_equal(feedback_regs[1][offset / 4], trained ? 72 : 0);
+		assert_int_equal(hswep_train_receive_enable(&training, mr, NULL, aligned),
+				 run < 2 ? HSWEP_RCVEN_MISSED : HSWEP_RCVEN_ALIGNED);
+		assert_int_equal(config[0xb4 / 4], 0x1e0e);
+		for (unsigned int ch = 1; ch < 4; ch += 2) {
+			if (!(rdimm_mask & (1u << ch))) {
+				assert_int_equal(aligned[ch], 0);
+				assert_int_equal(rdimm_commands[ch], 0);
+				assert_int_equal(seq_csr[ch][0x554 / 4], 0xff);
+				continue;
+			}
+			assert_int_equal(aligned[ch], 3 ^ rdimm_missing[ch]);
+			assert_int_equal(rdimm_commands[ch], 24);
+			assert_int_equal(seq_csr[ch][0x554 / 4], 0xff);
+			uint32_t *aux = ch == 1 ? other_aux : seq_aux;
+			uint32_t (*regs)[1024] = ch == 1 ? other_regs : feedback_regs;
+			for (unsigned int r = 0; r < 2; r++) {
+				bool good = aligned[ch] & (1u << r);
+				assert_int_equal(rdimm_runs[r], rdimm_split ? 131 : 130);
+				assert_int_equal((aux[0x80 / 4] >> (8 * r)) & 255,
+						 good ? 0x47 : 0);
+				assert_int_equal((aux[0x8c / 4] >> (4 * r)) & 15,
+						 good ? (rdimm_split && ch == 3 ? 6 : 4) : 0);
+				for (unsigned int n = 0; n < 2; n++) {
+					unsigned int off = (0x400 + 0x100 * n) / 4 + r;
+					assert_int_equal(regs[1][off], good ? 72 : 0);
+					if (rdimm_split && ch == 3)
+						assert_int_equal(regs[0][off - 0x80], 200);
+				}
 			}
 		}
 	}
-
+	/* Exercise both ranks and an interrupted read. No trained RCVEN
+	 * value or transient MPR setting may leak out of a debug replay. */
+	eye_testing = true;
+	training_debug_bind(&training, mr, aligned);
+	rdimm_commands[3] = 0;
+	assert_true(training_debug_eye("123430a50000", 12));
+	assert_true(training_debug_eye("123410a5acce", 12));
+	assert_int_equal(rdimm_commands[3], 0);
+	for (unsigned int run = 0; run < 3; run++) {
+		struct mpr_measurement scan = { 0 };
+		unsigned int rank = run & 1;
+		eye_phase = 0;
+		eye_fault = run == 2 ? 17 : UINT32_MAX;
+		rdimm_commands[3] = 0;
+		assert_int_equal(hswep_mpr_measure(&training, 3, rank, mr[3], 0xa5, &scan),
+				 run == 2 ? MPR_INCOMPLETE : MPR_COMPLETE);
+		assert_int_equal(scan.samples, run == 2 ? 17 : HSWEP_MPR_STEPS);
+		assert_int_equal(scan.errors[15], 0x3ffff);
+		assert_int_equal(scan.errors[16], 0);
+		assert_int_equal(rdimm_commands[3], 8);
+		assert_int_equal(config[0xb4 / 4], 0x1e0e);
+		assert_int_equal(seq_ras[0x214 / 4], 0);
+		assert_int_equal(seq_csr[3][0x554 / 4], 0xff);
+		assert_int_equal(feedback_regs[0][0x200 / 4 + rank], 72);
+		assert_int_equal(feedback_regs[1][0x500 / 4 + rank], 72);
+	}
+	/* A flat ECC nibble and a failed final read must each roll back
+	 * the whole rank. The successful run keeps both per-nibble edges. */
+	eye_asymmetric = true;
+	for (unsigned int run = 0; run < 4; run++) {
+		struct hswep_mpr_result read;
+		rdimm_commands[3] = eye_phase = 0;
+		eye_flat = run == 0 ? 1u << 17 : 0;
+		eye_verify_error = run == 1 ? 1u << 8 : 0;
+		eye_fault = run == 2 ? 72 : UINT32_MAX;
+		assert_int_equal(hswep_train_read_mpr(&training, 3, 1, mr[3], &read),
+				 run < 2 ? MPR_MISSED : run == 2 ? MPR_INCOMPLETE : MPR_COMPLETE);
+		assert_int_equal(eye_phase, run == 0 ? 72 : 73);
+		assert_int_equal(read.valid, 0x3ffff ^ eye_flat);
+		assert_int_equal(read.errors, eye_verify_error);
+		assert_int_equal(read.min_width, 16);
+		assert_int_equal(config[0xb4 / 4], 0x1e0e);
+		assert_int_equal(rdimm_commands[3], 8);
+		for (unsigned int bit = 0; bit < 18; bit++) {
+			unsigned int l = bit / 2, n = bit % 2;
+			unsigned int off = (0x200 + (l % 7) * 0x200 + 0x100 * n) / 4;
+			unsigned int center = run == 3 ? (68 + bit) % 72 : 0;
+			assert_int_equal(feedback_regs[l >= 7][off], 72);
+			assert_int_equal(feedback_regs[l >= 7][off + 1],
+					 72 | (center << 10) | (center << 17));
+		}
+	}
+	eye_asymmetric = false;
+	eye_testing = false;
+	wl_testing = true;
+	for (unsigned int run = 0; run < 3; run++) {
+		struct hswep_wl_scan scan;
+		wl_rank = run & 1;
+		wl_fail = run == 2 ? 19 : UINT32_MAX;
+		rdimm_commands[3] = wl_samples = 0;
+		assert_int_equal(hswep_measure_write_level(&training, 3, wl_rank, mr, true, &scan),
+				 run == 2 ? WL_ERROR : WL_COMPLETE);
+		assert_int_equal(scan.samples, run == 2 ? 19 : 128);
+		assert_int_equal(rdimm_commands[3], 10);
+		if (!wl_rank) {
+			assert_int_equal(rdimm_fifo[3][0][0], 0x05000100);
+			assert_int_equal(rdimm_fifo[3][2][0], 0x01000481);
+			assert_int_equal(rdimm_fifo[3][6][0], 0x01000401);
+			assert_int_equal(rdimm_fifo[3][8][0], 0x05000040);
+		}
+		if (run != 2) {
+			assert_int_equal(scan.pass[0][0], UINT32_MAX);
+			assert_int_equal(scan.pass[0][2], 0);
+			assert_int_equal(scan.pass[17][0], 0);
+			assert_int_equal(scan.pass[17][3], UINT32_MAX);
+		}
+		assert_int_equal(feedback_regs[0][0x2e8 / 4], 0);
+		assert_int_equal(feedback_regs[1][0x4f0 / 4], 0);
+		assert_int_equal(feedback_regs[1][0x540 / 4 + wl_rank], 0);
+		assert_int_equal(seq_csr[3][0x540 / 4], 0);
+		assert_int_equal(config[0xb4 / 4], 0x1e0e);
+	}
+	wl_rank = 1;
+	wl_fail = UINT32_MAX;
+	for (unsigned int run = 0; run < 2; run++) {
+		struct hswep_wl_result wl;
+		wl_flat = run == 0;
+		rdimm_commands[3] = wl_samples = 0;
+		assert_int_equal(hswep_train_write_level(&training, 3, 1, mr, &wl),
+				 wl_flat ? WL_MISSED : WL_COMPLETE);
+		assert_int_equal(wl.valid, wl_flat ? 0x1ffff : 0x3ffff);
+		assert_int_equal(wl.min_width, 64);
+		assert_int_equal(feedback_regs[0][0x240 / 4], 0);
+		assert_int_equal(feedback_regs[0][0x244 / 4], wl_flat ? 0 : 64 << 9);
+		assert_int_equal(feedback_regs[1][0x544 / 4], wl_flat ? 0 : 128 << 9);
+		assert_int_equal(config[0xb4 / 4], 0x1e0e);
+		assert_int_equal(seq_csr[3][0x540 / 4], 0);
+	}
+	wl_testing = false;
+	tx_testing = true;
+	const unsigned int probes[] = { 0, 1, 2, 3, 0x86, 0x7e };
+	for (unsigned int i = 0; i < ARRAY_SIZE(probes); i++) {
+		unsigned int flags = probes[i];
+		tx_options = flags;
+		struct hswep_tx_scan scan;
+		tx_extended = flags & 1;
+		uint32_t timing = seq_csr[3][0x20c / 4];
+		assert_int_equal(hswep_measure_write_read(&training, 3, 1, flags, &scan),
+				 WL_COMPLETE);
+		assert_int_equal(scan.samples, 66);
+		assert_int_equal(scan.active, scan.samples);
+		assert_int_equal(scan.errors[0][0], 0x38103);
+		assert_int_equal(scan.dq0[5][10], 0x20102);
+		assert_int_equal(feedback_regs[0][0x2e8 / 4], 0);
+		assert_int_equal(seq_csr[3][0x20c / 4], timing);
+		assert_int_equal(seq_ras[0x214 / 4], 0);
+		assert_int_equal(feedback_regs[0][0x244 / 4], 64 << 9);
+		assert_int_equal(feedback_regs[1][0x544 / 4], 128 << 9);
+		assert_int_equal(feedback_regs[1][0x564 / 4], 0);
+		assert_int_equal(config[0xb4 / 4], 0x1e0e);
+	}
+	tx_testing = false;
+	tx_training = true;
+	for (unsigned int bit = 0; bit < 18; bit++) {
+		unsigned int l = bit / 2;
+		unsigned int off = (0x240 + (l % 7) * 0x200 + 0x100 * (bit % 2)) / 4;
+		for (unsigned int r = 0; r < 2; r++)
+			feedback_regs[l >= 7][off + r] = 64 << 9;
+	}
+	feedback_regs[0][0x2a0 / 4] = 0x4321;
+	uint32_t original = seq_csr[3][0x20c / 4];
+	for (tx_case = TX_MISSING; tx_case <= TX_PASS; tx_case++) {
+		struct hswep_tx_result result;
+		bool pass = tx_case == TX_PASS;
+		assert_int_equal(hswep_train_write_read(&training, 3, &result),
+				 pass ? WL_COMPLETE : WL_MISSED);
+		assert_int_equal(result.valid[0], 0x3ffff);
+		assert_int_equal(result.valid[1], tx_case == TX_MISSING ? 0x1ffff : 0x3ffff);
+		assert_int_equal(result.samples[0], 45);
+		assert_int_equal(result.samples[1], tx_case == TX_MISSING ? 66 : 45);
+		assert_int_equal(result.errors[1], tx_case == TX_ECC ? 0x20000 : 0);
+		assert_int_equal(seq_csr[3][0x20c / 4],
+				 pass ? (original & ~0x700u) | 0x200 : original);
+		assert_int_equal(feedback_regs[0][0x2a0 / 4], pass ? 0x4300 : 0x4321);
+		for (unsigned int r = 0; r < 2; r++) {
+			uint32_t dqs = (feedback_regs[0][0x240 / 4 + r] >> 9) & 511;
+			assert_int_equal(dqs, pass ? 192 : 64);
+			assert_int_equal(feedback_regs[0][0x340 / 4 + r] & 0x3fe00, 64 << 9);
+		}
+		assert_int_equal(config[0xb4 / 4], 0x1e0e);
+		assert_int_equal(seq_ras[0x214 / 4], 0);
+	}
+	tx_training = false;
+	tx_eye_testing = true;
+	for (tx_eye_case = 0; tx_eye_case < 3; tx_eye_case++) {
+		struct hswep_tx_eye eye;
+		tx_phase = 0;
+		uint32_t old = feedback_regs[1][0x564 / 4];
+		assert_int_equal(hswep_measure_tx_eye(&training, 3, 1, false, &eye),
+				 tx_eye_case == 2 ? WL_COMPLETE : WL_MISSED);
+		assert_int_equal(eye.samples, 128);
+		assert_int_equal(tx_phase, tx_eye_case ? 129 : 128);
+		assert_int_equal(eye.valid, tx_eye_case ? 0x3ffff : 0x1ffff);
+		assert_int_equal(eye.center[0], 54);
+		assert_int_equal(eye.width[0], 42);
+		assert_int_equal(eye.errors, tx_eye_case == 1 ? 0x20000 : 0);
+		assert_int_equal(feedback_regs[1][0x564 / 4], old);
+		assert_int_equal(config[0xb4 / 4], 0x1e0e);
+	}
+	for (tx_eye_case = 1; tx_eye_case < 3; tx_eye_case++) {
+		struct hswep_tx_eye eye;
+		tx_phase = 0;
+		uint32_t old = feedback_regs[1][0x564 / 4];
+		assert_int_equal(hswep_train_tx_eye(&training, 3, 1, &eye),
+				 tx_eye_case == 2 ? WL_COMPLETE : WL_MISSED);
+		assert_int_equal(old == feedback_regs[1][0x564 / 4], tx_eye_case == 1);
+		assert_int_equal(eye.center[17], 71);
+	}
+	tx_eye_testing = false;
+	probe_testing = true;
+	for (unsigned int i = 0; i < 2; i++) {
+		struct hswep_rank_probe probe;
+		probe_alias = i;
+		probe_step = 0;
+		assert_int_equal(hswep_probe_ranks(&training, 3, false, &probe),
+				 i ? WL_MISSED : WL_COMPLETE);
+		assert_int_equal(probe_step, 6);
+		assert_int_equal(probe.read[0], i ? 0x3ffff : 0);
+		assert_int_equal(probe.inverse[1], 0x3ffff);
+		assert_int_equal(seq_ras[0x214 / 4], 0);
+		assert_int_equal(config[0xb4 / 4], 0x1e0e);
+	}
+	probe_testing = false;
+	rdimm_split = false;
+	rdimm_mask = training.channel_mask = 0xa;
+	struct hswep_ddrio_feedback_config ddrio = training.channel[3].ddrio;
+	ddrio.rank = 1;
+	const unsigned int rdimm_ch = 3;
 	/* Both halves of the check byte participate in the raw MPR sample. */
 	uint16_t feedback[HSWEP_MAX_LANES][2];
 	feedback_regs[1][0x4a8 / 4] = 0x101;
@@ -1891,11 +2788,20 @@ static void test_dual_rank_rdimm(void **unused)
 	for (unsigned int i = 0; i < 6; i++)
 		assert_int_equal(rdimm_fifo[rdimm_ch][i][1] & 0x3ff, 0x3fd);
 
-	rdimm_rank = ddrio.rank;
-	rdimm_commands[rdimm_ch] = 0;
-	rdimm_exit_fault = true;
-	assert_int_equal(hswep_train_receive_enable(&cfg, seq_ras, csr[rdimm_ch],
-			seq_aux, &ddrio, rdimm_ch, 2133, mr, NULL), HSWEP_RCVEN_ERROR);
+	for (unsigned int fault = 0; fault < 2; fault++) {
+		memset(rdimm_commands, 0, sizeof(rdimm_commands));
+		memset(rdimm_runs, 0, sizeof(rdimm_runs));
+		rdimm_one_done = fault == 0;
+		rdimm_exit_fault = fault == 1;
+		memset(aligned, 0xaa, sizeof(aligned));
+		assert_int_equal(hswep_train_receive_enable(&training, mr, NULL, aligned),
+				 fault ? HSWEP_RCVEN_UNSAFE : HSWEP_RCVEN_ERROR);
+		assert_int_equal(aligned[1], 0xaa);
+		assert_int_equal(aligned[3], 0xaa);
+		assert_int_equal(config[0xb4 / 4], fault ? 0x1e06 : 0x1e0e);
+		if (!fault)
+			assert_int_equal(rdimm_runs[1], 0);
+	}
 	rdimm_exit_fault = false;
 	rdimm_testing = false;
 	init_jedec_fixture();
@@ -1943,7 +2849,7 @@ static void test_rcven_train(void **unused)
 		feedback_regs[1][0] = 0x2fbf8086;
 		for (unsigned int lane = 0; lane < HSWEP_DATA_BYTES; lane++) {
 			uint32_t *base = feedback_regs[lane >= 7] + (lane % 7) * 0x200 / 4;
-			base[0x2e8 / 4] = 0x1000;
+			base[0x2e8 / 4] = 0x101000;
 			base[0x2f0 / 4] = 0x08000400;
 			base[0x200 / 4] = 0x00140003;
 			base[0x300 / 4] = 0x00140007;
@@ -1963,8 +2869,14 @@ static void test_rcven_train(void **unused)
 		const char requests[] = "3a001142e801" "4a002142a801" "5a0031420001";
 		assert_true(hswep_trace_plan_parse(requests, sizeof(requests) - 1, &trace));
 		rcven_testing = true;
+		struct hswep_rcven_config training = {
+			.global = cfg.global, .ras = seq_ras, .channel_mask = 2,
+			.mts = 2133, .ubox_b0 = 1,
+			.channel[1] = { .csr = seq_csr[1], .aux = seq_aux, .ddrio = ddrio },
+		};
+		uint8_t aligned[HSWEP_CHANNELS];
 		enum hswep_rcven_result result = hswep_train_receive_enable(
-			&cfg, seq_ras, seq_csr[1], seq_aux, &ddrio, 1, 2133, mr, &trace);
+			&training, mr, &trace, aligned);
 		rcven_testing = false;
 		assert_int_equal(result, cases[scenario].result);
 		assert_int_equal(trace.items[0].status, HSWEP_TRACE_OK);
@@ -1997,21 +2909,215 @@ static void test_rcven_train(void **unused)
 	}
 }
 
+static void test_ddrio_phases(void **unused)
+{
+	const struct ddr4_rcd rcd = { .valid = true };
+	struct hswep_ddrio_feedback_config ddrio[HSWEP_CHANNELS] = {
+		[1] = { .group = { phy[1][0], phy[1][1] }, .rcd = &rcd },
+		[3] = { .group = { phy[3][0], phy[3][1] }, .rcd = &rcd },
+	};
+	init_config();
+	config[0x7c / 4] = 0x4404;
+	config[0xb4 / 4] = 0x1e04;
+	config[0xc0 / 4] = 0x10ed0;
+	uint32_t *a = phy[1][1], *b = phy[3][1];
+	for (unsigned int sku = 0; sku < 4; sku++) {
+		memset(phy, 0, sizeof(phy));
+		phy[1][0][0] = 0x2fbe8086;
+		a[0] = 0x2fbf8086;
+		phy[3][0][0] = 0x2fba8086;
+		b[0] = 0x2fbb8086;
+		a[0x128 / 4] = 0x11800;
+		assert_false(hswep_ddrio_set_phases(config, ddrio, 10, 2133, 0));
+		assert_int_equal(a[0x128 / 4], 0x11800);
+		b[0x128 / 4] = 0x11800;
+		b[0xa00 / 4] = 0x70f;
+		b[0xa10 / 4] = 0x1e70808;
+		b[0x82c / 4] = 63;
+		assert_false(hswep_ddrio_set_phases(config, ddrio, 10, 2133, UINT32_MAX));
+		memset(phases, 0, sizeof(phases));
+		phase_retry = sku == 1;
+		phase_missing = false;
+		sampling_pulses = clock_latches = 0;
+		phase_testing = true;
+		assert_true(hswep_ddrio_set_phases(config, ddrio, 10, 2133, (sku << 6) | 0x100));
+		phase_testing = false;
+		assert_int_equal(phases[1], (phase_retry ? 68 : 18) * 50);
+		assert_int_equal(phases[3], 20 * 50);
+		assert_int_equal(sampling_pulses, 148 + 4 + 2 * (phases[1] + phases[3]));
+		assert_int_equal(a[0x62c / 4] & 0xfc0003f, 53 | (23u << 22));
+		assert_int_equal(b[0xc2c / 4] & 0xfc0003f, 25 | (27u << 22));
+		assert_int_equal(phy_lane(1, 8)[0x2ac / 4], phase_retry ? 0x63 : 3);
+		assert_int_equal(phy_lane(3, 1)[0x2dc / 4], 14 | (44 << 13) | (20 << 19));
+		assert_int_equal(clock_latches, 8);
+		assert_int_equal(a[0x128 / 4], 0x11830);
+		assert_int_equal(b[0x128 / 4], 0x11830);
+		assert_int_equal(a[0x818 / 4], sku == 0 ? 0x898a8a8a :
+				 sku == 1 ? 0x89898a8a : 0x85848582);
+		assert_int_equal(b[0x818 / 4], sku < 2 ? 0x84808383 : 0x84828282);
+		assert_int_equal(b[0x608 / 4], sku < 2 ? 0x02291087 : 0x02211288);
+		assert_int_equal(b[0xc18 / 4], sku == 0 ? 0x02210c88 :
+				 sku == 1 ? 0x02210c87 : 0x02210a87);
+		assert_int_equal(b[0xa0c / 4], sku < 2 ? 0x02010105 : 0x01020205);
+		assert_int_equal(b[0x82c / 4] & 63, 1);
+		assert_int_equal(b[0xa10 / 4], 0x1e7080e);
+		assert_true(hswep_ddrio_select_clocks(ddrio, 10));
+		/* CK0 advances from 60 to 65, toggling only bit 4. */
+		assert_int_equal(b[0xa00 / 4], 0x7e1);
+	}
+	a[0x128 / 4] = b[0x128 / 4] = 0x11800;
+	for (unsigned int ch = 1; ch < 4; ch += 2) {
+		phases[ch] = 0;
+		for (unsigned int l = 0; l < 9; l++)
+			phy_lane(ch, l)[0x2e8 / 4] = 0;
+	}
+	phase_missing = phase_testing = true;
+	assert_false(hswep_ddrio_set_phases(config, ddrio, 10, 2133, 0));
+	phase_missing = phase_testing = false;
+	assert_int_equal(phases[1], 6400);
+	assert_int_equal(phases[3], 1000);
+	assert_int_equal(phy_lane(1, 8)[0x2e8 / 4], 0);
+	assert_int_equal(a[0xa10 / 4] & 0x80000000, 0);
+}
+
+static void test_ddrio_rx_offsets(void **unused)
+{
+	const struct ddr4_rcd rcd = { .valid = true };
+	struct hswep_rcven_config cfg = {
+		.global = config, .ras = seq_ras, .mts = 2133, .channel_mask = 10,
+	};
+	for (unsigned int run = 0; run <= RX_STALL_EXIT + 2; run++) {
+		rx_fault = run > RX_STALL_EXIT ? RX_OK : run;
+		rx_mask = cfg.channel_mask = run <= RX_STALL_EXIT ? 10 :
+					     run == RX_STALL_EXIT + 1 ? 2 : 8;
+		init_jedec_fixture();
+		config[0xb4 / 4] = 0x1e0e;
+		config[0x7c / 4] = 0x4404;
+		memset(phy, 0, sizeof(phy));
+		phy[1][0][0] = 0x2fbe8086;
+		phy[1][1][0] = 0x2fbf8086;
+		phy[3][0][0] = 0x2fba8086;
+		phy[3][1][0] = 0x2fbb8086;
+		for (unsigned int ch = 1; ch < 4; ch += 2) {
+			cfg.channel[ch].csr = rx_mask & (1u << ch) ? seq_csr[ch] : NULL;
+			cfg.channel[ch].ddrio = (struct hswep_ddrio_feedback_config) {
+				.group = { phy[ch][0], phy[ch][1] }, .rcd = &rcd,
+			};
+			seq_csr[ch][0x544 / 4] = 0x18003;
+			seq_csr[ch][0x500 / 4] = 0x10b;
+			seq_csr[ch][0x230 / 4] = 0x40;
+			phy[ch][1][0x108 / 4] = 0x800 + ch;
+			phy[ch][1][0x128 / 4] = 0x11830;
+			mr5_commands[ch] = 0;
+			for (unsigned int l = 0; l < 9; l++) {
+				uint32_t *b = phy_lane(ch, l);
+				b[0x2e8 / 4] = 0x40201000;
+				b[0x2f0 / 4] = 0x08000400;
+				b[0x2f4 / 4] = 0x42009ecf;
+				b[0x2a4 / 4] = 0x44444444;
+				b[0x3a4 / 4] = 0xc3c2c1c0;
+				b[0x280 / 4] = b[0x380 / 4] = 0x7bdef;
+				b[0x284 / 4] = b[0x384 / 4] = 0x2007bdef;
+			}
+		}
+		rx_pulses = rx_runs = rcomp_polls = 0;
+		const bool entry_failed = rx_fault == RX_STALL || rx_fault == RX_STALE;
+		const bool failed = entry_failed || rx_fault == RX_BAD_READ ||
+				    rx_fault == RX_STALL_EXIT;
+		unsigned int channels = 0xff;
+		rx_testing = true;
+		assert_false(hswep_ddrio_calibrate_rx(&cfg, 0x500040, &channels));
+		config[0xb4 / 4] = 0x1e06;
+		assert_false(hswep_ddrio_calibrate_rx(&cfg, 0x500000, &channels));
+		assert_false(hswep_ddrio_calibrate_rx(&cfg, 0x500040, NULL));
+		assert_int_equal(rx_runs, 0);
+		assert_int_equal(hswep_ddrio_calibrate_rx(&cfg, 0x500040, &channels), !failed);
+		rx_testing = false;
+		const unsigned int expected_mask = rx_fault == RX_NO_EDGES ? 0 :
+			rx_fault == RX_STUCK ? 8 : rx_fault == RX_DEAD ? 2 : 10;
+		assert_int_equal(channels, failed ? 0xff : (expected_mask & rx_mask));
+		assert_int_equal(config[0xb4 / 4],
+				 entry_failed || rx_fault == RX_STALL_EXIT ? 0x1e06 : 0x1e0e);
+		assert_int_equal(config[0xc0 / 4] & 0x40000000, 0);
+		assert_int_equal(rx_runs, entry_failed ? 0 :
+				 rx_fault == RX_STALL_EXIT ? 1 : 2);
+		assert_int_equal(rx_pulses, entry_failed ? 0 : rx_fault == RX_BAD_READ ? 197 :
+				 rx_mask == 10 ? 259 : 162);
+		for (unsigned int ch = 1; ch < 4; ch += 2) {
+			assert_int_equal(phy[ch][1][0x108 / 4], 0x800 + ch);
+			assert_int_equal(phy[ch][1][0x128 / 4], 0x11830);
+			assert_int_equal(seq_csr[ch][0x500 / 4], 0x10b);
+			if (!(rx_mask & (1u << ch))) {
+				assert_int_equal(mr5_commands[ch], 0);
+				assert_int_equal(phy_lane(ch, 0)[0x2e8 / 4], 0x40201000);
+				continue;
+			}
+			assert_int_equal(mr5_commands[ch], entry_failed ? 0 : 8);
+			assert_int_equal(seq_csr[ch][0x230 / 4], 0x40);
+			for (unsigned int l = 0; l < 9; l++) {
+				uint32_t *b = phy_lane(ch, l);
+				assert_int_equal(b[0x2a4 / 4], 0x44444444);
+				assert_int_equal(b[0x3a4 / 4], 0xc3c2c1c0);
+				assert_int_equal(b[0x2f0 / 4], 0x08000400);
+				assert_int_equal(b[0x2f4 / 4], 0x42009ecf);
+				assert_int_equal(b[0x2e8 / 4], entry_failed ?
+						 0x40201000 : 0x101000);
+				for (unsigned int bit = 0; bit < 8; bit++) {
+					unsigned int expected = bit + ch + l;
+					if (!l && (bit == 0 || bit == 7))
+						expected = bit ? 31 : 0;
+					if (rx_fault == RX_NO_EDGES ||
+					    (rx_fault == RX_STUCK && ch == 1 && l == 6) ||
+					    (rx_fault == RX_DEAD && ch == 3 && l == 8))
+						expected = 0;
+					if (entry_failed || rx_fault == RX_BAD_READ)
+						expected = 15;
+					uint32_t *trim = b + (bit < 4 ? 0x280 : 0x380) / 4;
+					assert_int_equal((trim[0] >> (5 * (bit % 4))) & 31, expected);
+					assert_int_equal(trim[1], trim[0] | 0x20000000);
+				}
+			}
+		}
+	}
+}
+
 static void test_ddrio_lane_init(void **unused)
 {
 	static uint32_t regs[HSWEP_CHANNELS][2][1024] __aligned(4096);
 	struct hswep_ddrio_feedback_config ddrio[HSWEP_CHANNELS] = {
+		[0] = { .group = { regs[0][0], regs[0][1] } },
+		[2] = { .group = { regs[2][0], regs[2][1] } },
 		[1] = { .group = { regs[1][0], regs[1][1] } },
 		[3] = { .group = { regs[3][0], regs[3][1] } },
 	};
 	init_config();
 	config[0x7c / 4] = 0x4400;
-	config[0xb4 / 4] = 0x4;
+	config[0xb4 / 4] = 0x1e04;
 	memset(regs, 0, sizeof(regs));
 	regs[1][0][0] = 0x2fbe8086;
 	regs[1][1][0] = 0x2fbf8086;
 	regs[3][0][0] = 0x2fba8086;
 	regs[3][1][0] = 0x2fbb8086;
+	regs[0][0][0] = 0x2fbc8086;
+	regs[0][1][0] = 0x2fbd8086;
+	regs[2][0][0] = 0x2fb88086;
+	regs[2][1][0] = 0x2fb98086;
+	regs[0][0][0x4f8 / 4] = 0x4c4d8238;
+	regs[1][1][0x12c / 4] = 0x3257001e;
+	regs[3][1][0x12c / 4] = 0x2f57001e;
+	/* Neither a missing partner nor an invalid last physical byte can
+	 * leave an earlier channel partially programmed. */
+	regs[2][1][0] = 0;
+	assert_false(hswep_ddrio_lane_init(config, ddrio, 0xa, 2133, 50));
+	regs[2][1][0] = 0x2fb98086;
+	regs[2][1][0x4f8 / 4] = UINT32_MAX;
+	assert_false(hswep_ddrio_lane_init(config, ddrio, 0xa, 2133, 50));
+	regs[2][1][0x4f8 / 4] = 0;
+	regs[3][1][0x12c / 4] ^= 1;
+	assert_false(hswep_ddrio_lane_init(config, ddrio, 0xa, 2133, 50));
+	regs[3][1][0x12c / 4] ^= 1;
+	assert_int_equal(regs[0][0][0x2f8 / 4], 0);
+	assert_int_equal(regs[1][0][0x2e8 / 4], 0);
 	for (unsigned int ch = 1; ch < HSWEP_CHANNELS; ch += 2)
 		for (unsigned int lane = 0; lane < HSWEP_DATA_BYTES; lane++) {
 			uint32_t *base = regs[ch][lane >= 7] + (lane % 7) * 0x200 / 4;
@@ -2024,27 +3130,38 @@ static void test_ddrio_lane_init(void **unused)
 		regs[ch][1][0x820 / 4] = 0x41234567;
 		regs[ch][1][0x830 / 4] = 0x000007ff;
 	}
-	assert_false(hswep_ddrio_lane_init(config, ddrio, 0xa, 60));
+	assert_false(hswep_ddrio_lane_init(config, ddrio, 0xa, 2133, 60));
 	assert_int_equal(regs[1][0][0x2e8 / 4], 0);
 	regs[3][1][0x2f8 / 4] = UINT32_MAX;
-	assert_false(hswep_ddrio_lane_init(config, ddrio, 0xa, 50));
+	assert_false(hswep_ddrio_lane_init(config, ddrio, 0xa, 2133, 50));
 	assert_int_equal(regs[1][0][0x2e8 / 4], 0);
 	regs[3][1][0x2f8 / 4] = 0;
 	regs[3][1][0xe30 / 4] = UINT32_MAX;
-	assert_false(hswep_ddrio_lane_init(config, ddrio, 0xa, 50));
+	assert_false(hswep_ddrio_lane_init(config, ddrio, 0xa, 2133, 50));
 	assert_int_equal(regs[1][1][0x600 / 4], 0);
 	assert_int_equal(regs[1][0][0x200 / 4], 0x12345678);
 	regs[3][1][0xe30 / 4] = 0;
-	/* An inactive rank and the check byte must be untouched on UDIMM. */
+	/* An inactive rank and ECC training state stay untouched on UDIMM. */
 	regs[1][0][0x204 / 4] = 0x55;
 	regs[1][1][0x4a8 / 4] = 0x1234;
 	regs[1][1][0x584 / 4] = UINT32_MAX;
 	for (unsigned int ohms = 50; ohms <= 100; ohms += 50) {
-		assert_true(hswep_ddrio_lane_init(config, ddrio, 0xa, ohms));
+		assert_true(hswep_ddrio_lane_init(config, ddrio, 0xa, 2133, ohms));
+		assert_int_equal(regs[0][0][0x4f8 / 4], 0x4c57001e);
+		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+			for (unsigned int lane = 0; lane < HSWEP_MAX_LANES; lane++) {
+				uint32_t *base = regs[ch][lane >= 7] + (lane % 7) * 0x200 / 4;
+				assert_int_equal(base[0x2f8 / 4] & 0x00ffffff, 0x0057001e);
+				if (!(ch & 1) || lane == HSWEP_DATA_BYTES) {
+					assert_int_equal(base[0x2e8 / 4], 0);
+					assert_int_equal(base[0x200 / 4], 0);
+					assert_int_equal(base[0x280 / 4], 0);
+				}
+			}
+		}
 		for (unsigned int ch = 1; ch < HSWEP_CHANNELS; ch += 2)
 			for (unsigned int lane = 0; lane < HSWEP_DATA_BYTES; lane++) {
 				uint32_t *base = regs[ch][lane >= 7] + (lane % 7) * 0x200 / 4;
-				assert_int_equal(base[0x2f8 / 4], 0x0057001e);
 				assert_int_equal(base[0x2e8 / 4], 0x1000);
 				assert_int_equal(base[0x2ec / 4], 0x07efd000);
 				assert_int_equal(base[0x2f0 / 4], 0x08000400);
@@ -2057,10 +3174,10 @@ static void test_ddrio_lane_init(void **unused)
 					assert_int_equal(rank[0x200 / 4], 0);
 					assert_int_equal(rank[0x220 / 4], 0);
 					assert_int_equal(rank[0x240 / 4], 0);
-					assert_int_equal(rank[0x260 / 4], 0x00208208);
+					assert_int_equal(rank[0x260 / 4], 0x00208224 + n);
 					assert_int_equal(rank[0x280 / 4], n ? 0x0017bdef : 0x0007bdef);
 					assert_int_equal(rank[0x2a0 / 4], 0);
-					assert_int_equal(rank[0x2a4 / 4], 0);
+					assert_int_equal(rank[0x2a4 / 4], 0x3f3f3f3f);
 				}
 			}
 	}
@@ -2068,15 +3185,24 @@ static void test_ddrio_lane_init(void **unused)
 	assert_int_equal(regs[1][1][0x584 / 4], UINT32_MAX);
 	const struct ddr4_rcd rcd = { .valid = true };
 	ddrio[1].rcd = ddrio[3].rcd = &rcd;
-	assert_false(hswep_ddrio_lane_init(config, ddrio, 0xa, 50));
+	config[0x7c / 4] = 0x4404;
+	assert_false(hswep_ddrio_lane_init(config, ddrio, 0xa, 2133, 50));
 	assert_int_equal(regs[1][0][0x204 / 4], 0x55);
 	regs[1][1][0x584 / 4] = 0;
-	assert_true(hswep_ddrio_lane_init(config, ddrio, 0xa, 50));
+	assert_true(hswep_ddrio_lane_init(config, ddrio, 0xa, 2133, 50));
 	assert_int_equal(regs[1][0][0x204 / 4], 0);
 	assert_int_equal(regs[1][1][0x4a8 / 4], 0x1234);
 	for (unsigned int ch = 1; ch < HSWEP_CHANNELS; ch += 2) {
 		uint32_t *ca = regs[ch][1];
-		assert_int_equal(ca[0x564 / 4], 0x00208208);
+		assert_int_equal(ca[0x4a4 / 4], 0x44444444);
+		assert_int_equal(ca[0x5a4 / 4], 0x44444444);
+		for (unsigned int l = 0; l < HSWEP_MAX_LANES; l++) {
+			uint32_t *lane = regs[ch][l >= 7] + (l % 7) * 0x200 / 4;
+			for (unsigned int r = 0; r < 2; r++) {
+				assert_int_equal(lane[0x260 / 4 + r], 0x00208224);
+				assert_int_equal(lane[0x360 / 4 + r], 0x00208224);
+			}
+		}
 		assert_int_equal(ca[0x580 / 4], 0x0007bdef);
 		assert_int_equal(ca[0x584 / 4], 0x0007bdef);
 		assert_int_equal(ca[0x600 / 4], 0x00618000);
@@ -2094,11 +3220,21 @@ static void test_ddrio_lane_init(void **unused)
 		assert_int_equal(ca[0x830 / 4], 0x03c0001f);
 		assert_int_equal(ca[0xe30 / 4], ca[0x830 / 4]);
 		assert_int_equal(ca[0xa04 / 4], 0x014d3009);
-		assert_int_equal(ca[0xa10 / 4], 0x01e60808);
+		assert_int_equal(ca[0xa10 / 4], 0x01e70808);
 	}
-	assert_int_equal(regs[0][0][0x2e8 / 4], 0);
-	assert_int_equal(regs[2][0][0x2e8 / 4], 0);
-	assert_int_equal(config[0xb4 / 4], 0x4);
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch += 2)
+		for (unsigned int lane = 0; lane < HSWEP_MAX_LANES; lane++) {
+			uint32_t *base = regs[ch][lane >= 7] + (lane % 7) * 0x200 / 4;
+			assert_int_equal(base[0x2f8 / 4] & 0x00ffffff, 0x0057001e);
+			assert_int_equal(base[0x2e8 / 4], 0);
+			assert_int_equal(base[0x284 / 4], 0);
+		}
+	assert_true(hswep_ddrio_lane_init(config, ddrio, 0xa, 1866, 50));
+	assert_int_equal(regs[3][0][0x2ac / 4], 4);
+	assert_int_equal(regs[3][0][0x260 / 4], 0x00208201);
+	assert_int_equal(regs[3][0][0x364 / 4], 0x00208201);
+	assert_int_equal(regs[3][1][0xa10 / 4], 0x1e70008);
+	assert_int_equal(config[0xb4 / 4], 0x1e04);
 }
 
 int main(void)
@@ -2110,6 +3246,7 @@ int main(void)
 		cmocka_unit_test(test_ddrio_snapshot),
 		cmocka_unit_test(test_trace_read),
 		cmocka_unit_test(test_trace_plan),
+		cmocka_unit_test(test_training_debug),
 		cmocka_unit_test(test_spd_byte),
 		cmocka_unit_test(test_spd_byte_rejects_bad_state),
 		cmocka_unit_test(test_set_period),
@@ -2122,13 +3259,19 @@ int main(void)
 		cmocka_unit_test(test_full_spd_stale_page),
 		cmocka_unit_test(test_full_spd_errors),
 		cmocka_unit_test(test_dimm_geometry),
+		cmocka_unit_test(test_x99z_population),
+		cmocka_unit_test(test_dram_ranges),
+		cmocka_unit_test(test_memory_map),
 		cmocka_unit_test(test_imc_geometry),
+		cmocka_unit_test(test_x4_slots),
 		cmocka_unit_test(test_program_imc_geometry),
 		cmocka_unit_test(test_mem_clock_request),
 		cmocka_unit_test(test_uncore_ratio),
 		cmocka_unit_test(test_timing_candidate),
 		cmocka_unit_test(test_primary_timings),
 		cmocka_unit_test(test_ddrio_common_init),
+		cmocka_unit_test(test_ddrio_phases),
+		cmocka_unit_test(test_ddrio_rx_offsets),
 		cmocka_unit_test(test_ddrio_lane_init),
 		cmocka_unit_test(test_ddrio_calibration),
 		cmocka_unit_test(test_ddrio_channel_stage),

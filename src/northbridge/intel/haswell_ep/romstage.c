@@ -4,14 +4,20 @@
 #include <arch/mmio.h>
 #include <arch/pci_io_cfg.h>
 #include <arch/romstage.h>
+#include <cbmem.h>
 #include <console/console.h>
+#include <commonlib/helpers.h>
 #include <cpu/x86/msr.h>
 #include <halt.h>
 #include <romstage_common.h>
+#include <romstage_handoff.h>
 
 #include <string.h>
 #include "early_fabric.h"
 #include "imc_smbus.h"
+#include "training_debug.h"
+#include "memory_map.h"
+#include "raminit_internal.h"
 
 #define IIO_DEV		PCI_DEV(HSWEP_IIO_BUS, 5, 0)
 #define IIO_CONFIG	HSWEP_ECAM_FN(HSWEP_IIO_BUS, 5, 0)
@@ -320,13 +326,11 @@ bool hswep_collect_spd(void)
 
 static void capture_phy(struct hswep_trace_plan *trace, enum hswep_trace_stage stage,
 	const struct hswep_imc_config *cfg, int bus, volatile void *const csr[HSWEP_CHANNELS],
-	const struct hswep_ddrio_feedback_config feedback[HSWEP_CHANNELS], unsigned int mask)
+	const struct hswep_ddrio_feedback_config feedback[HSWEP_CHANNELS])
 {
 	if (!trace || !trace->count)
 		return;
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
-		if (!(mask & (1u << ch)))
-			continue;
 		const struct hswep_training_windows w = {
 			.global = cfg->global,
 			.ras = (void *)HSWEP_ECAM_FN(bus, 19, 1),
@@ -336,6 +340,75 @@ static void capture_phy(struct hswep_trace_plan *trace, enum hswep_trace_stage s
 		};
 		hswep_trace_capture(trace, stage, &w, ch);
 	}
+}
+
+static struct hswep_memory_map memory_map;
+static struct hswep_decoders decoders;
+
+static enum { MAP_NONE, MAP_READY, MAP_DONE, MAP_FAILED } map_state;
+
+uintptr_t cbmem_top_chipset(void)
+{
+	return (uintptr_t)memory_map.low_mib << 20;
+}
+
+void fill_postcar_frame(struct postcar_frame *pcf)
+{
+	/* Cache the CBMEM allocation, stack, postcar and ramstage. */
+	postcar_frame_add_mtrr(pcf, cbmem_top() - 16 * MiB, 16 * MiB, MTRR_TYPE_WRBACK);
+}
+
+static void boot_from_dram(bool checked)
+{
+	printk(BIOS_INFO, "IMC initializing DRAM ECC\n");
+	if (!hswep_walk_dram(&memory_map, checked ? DRAM_TEST : DRAM_CLEAR)) {
+		printk(BIOS_ERR, "IMC ECC initialization failed\n");
+		return;
+	}
+	printk(BIOS_INFO, "IMC ECC initialized, CBMEM top=%08lx\n", (unsigned long)cbmem_top());
+	cbmem_initialize_empty();
+	if (romstage_handoff_init(false) < 0)
+		die("Unable to initialize romstage handoff\n");
+	printk(BIOS_INFO, "IMC leaving CAR for postcar\n");
+	prepare_and_run_postcar();
+}
+
+static bool finish_memory(void)
+{
+	training_debug_release();
+	map_state = MAP_FAILED;
+	if (!hswep_enter_normal(&decoders, &memory_map) ||
+	    !hswep_complete_handoff(&decoders)) {
+		printk(BIOS_ERR, "IMC NORMAL handoff failed\n");
+		return false;
+	}
+	printk(BIOS_INFO, "IMC NORMAL MRC_DONE MCMTR=%08x INIT=%08x\n",
+	       read32(decoders.imc + IMC_MCMTR), read32(decoders.imc + IMC_INIT_STATE));
+	bool ok = hswep_probe_dram('T', memory_map.low_mib);
+	if (ok)
+		map_state = MAP_DONE;
+	printk(BIOS_INFO, "MAP CPU test %s\n", ok ? "passed" : "failed");
+	return ok;
+}
+
+void hswep_debug_map(char command)
+{
+	if (command == 'a' && map_state != MAP_NONE)
+		hswep_report_decoders(&decoders, &memory_map);
+	else if (command == 'N' && map_state == MAP_READY)
+		finish_memory();
+	else if (map_state == MAP_DONE && (command == 'G' || command == 'K'))
+		boot_from_dram(command == 'K');
+	else if (map_state == MAP_DONE && (command == 'H' || command == 'A'))
+		printk(BIOS_INFO, "MAP CPU %c %s\n", command,
+		       hswep_walk_dram(&memory_map, command == 'A' ? DRAM_TEST : DRAM_SAMPLE) ?
+		       "passed" : "failed");
+	else if (map_state == MAP_DONE && command != 'N')
+		printk(BIOS_INFO, "MAP CPU %c %s\n", command,
+		       hswep_probe_dram(command, memory_map.low_mib) ? "passed" : "failed");
+	else
+		printk(BIOS_INFO, "MAP command unavailable\n");
+	printk(BIOS_INFO, "MAP END %c stage=%u\n", command, map_state);
 }
 
 static bool initialize_memory(struct hswep_trace_plan *trace)
@@ -358,17 +431,19 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 	}
 	/* Reject unsupported populations before changing any controller state. */
 	struct hswep_ddr4_policy policy;
-	if (cpuid_eax(1) != 0x306f2 || plan.channel_mask != 0xa ||
+	if (cpuid_eax(1) != 0x306f2 ||
 	    !mainboard_ddr4_policy(slots, &policy)) {
 		printk(BIOS_ERR, "Haswell-EP common DDRIO profile unavailable\n");
 		return false;
 	}
+	const bool rdimm = plan.slot[__builtin_ctz(plan.channel_mask)][0].rcd.valid;
 	uint32_t mr[7];
 	if (!hswep_plan_mrs(&inventory.candidate, inventory.candidate_mts, &policy, mr)) {
 		printk(BIOS_ERR, "Haswell-EP JEDEC MR plan invalid\n");
 		return false;
 	}
-	if (!hswep_configure_imc_geometry(&cfg, &plan))
+	const uint32_t capid4 = read_config(PCI_DEV(bus, 30, 3), 0x94);
+	if (capid4 == UINT32_MAX || !hswep_configure_imc_geometry(&cfg, &plan))
 		return false;
 	printk(BIOS_INFO, "Haswell-EP IMC geometry programmed: %u MiB channels=%02x ECC-capable=%u\n",
 	       plan.total_mib, plan.channel_mask, plan.ecc);
@@ -398,8 +473,8 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 			}
 			csr[ch] = (void *)HSWEP_ECAM_FN(bus, dev, fn);
 		}
-		if (!hswep_program_timings(&cfg, csr, plan.channel_mask,
-						  &inventory.candidate, inventory.candidate_mts))
+		if (!hswep_program_timings(&cfg, csr, plan.channel_mask, &inventory.candidate,
+					   inventory.candidate_mts, rdimm))
 			return false;
 		msr_t uncore = rdmsr(HSWEP_UNCORE_RATIO_LIMIT_MSR);
 		uint32_t limit;
@@ -425,12 +500,13 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 				return false;
 			pair[p] = (void *)HSWEP_ECAM_FN(bus, pair_dev[p], 7);
 		}
-		if (!hswep_start_ddrio_clock(cfg.global) ||
+		if (!hswep_start_ddrio_clock(cfg.global, plan.ecc) ||
 		    !hswep_ddrio_channel_stage(cfg.global, csr, plan.channel_mask, false)) {
 			printk(BIOS_ERR, "Haswell-EP pre-PHY channel stage failed\n");
 			return false;
 		}
-		if (!hswep_ddrio_common_init(cfg.global, pair, inventory.candidate_mts)) {
+		if (!hswep_ddrio_common_init(cfg.global, pair, inventory.candidate_mts,
+					     rdimm)) {
 			printk(BIOS_ERR, "Haswell-EP common DDRIO initialization failed\n");
 			return false;
 		}
@@ -441,8 +517,6 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 		};
 		struct hswep_ddrio_feedback_config feedback[HSWEP_CHANNELS] = { 0 };
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
-			if (!(plan.channel_mask & (1u << ch)))
-				continue;
 			if (plan.slot[ch][0].rcd.valid)
 				feedback[ch].rcd = &plan.slot[ch][0].rcd;
 			unsigned int dev = ch < 2 ? 20 : 23;
@@ -457,78 +531,229 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 				feedback[ch].group[i] = (void *)HSWEP_ECAM_FN(bus, dev, fn);
 			}
 		}
-		capture_phy(trace, HSWEP_TRACE_PHY_BEFORE, &cfg, bus, csr, feedback, plan.channel_mask);
+		capture_phy(trace, HSWEP_TRACE_PHY_BEFORE, &cfg, bus, csr, feedback);
 		/* Initial 50-ohm receiver policy is one supported reference
 		 * termination mode; the board has not yet been trained.
 		 */
-		if (!hswep_ddrio_lane_init(cfg.global, feedback, plan.channel_mask, 50)) {
+		if (!hswep_ddrio_lane_init(cfg.global, feedback, plan.channel_mask,
+					    inventory.candidate_mts, 50)) {
 			printk(BIOS_ERR, "Haswell-EP byte-local PHY configuration failed\n");
 			return false;
 		}
+		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
+			training_debug_apply(DBG_LANES, ch, &feedback[ch], csr[ch], NULL);
 		if (!hswep_prepare_ddrio(cfg.global)) {
 			printk(BIOS_ERR, "Haswell-EP initial DDRIO calibration failed\n");
 			return false;
 		}
-		if (!hswep_ddrio_channel_stage(cfg.global, csr, plan.channel_mask, true)) {
-			printk(BIOS_ERR, "Haswell-EP post-PHY channel stage failed\n");
+		if (!hswep_ddrio_set_phases(cfg.global, feedback, plan.channel_mask,
+					    inventory.candidate_mts, capid4)) {
+			printk(BIOS_ERR, "Haswell-EP command phases failed CAPID4=%08x\n", capid4);
 			return false;
 		}
-		capture_phy(trace, HSWEP_TRACE_PHY_AFTER, &cfg, bus, csr, feedback, plan.channel_mask);
 		uint32_t ras_id = read_config(PCI_DEV(bus, 19, 1), 0);
 		if (ras_id != 0x2f718086) {
 			printk(BIOS_ERR, "Haswell-EP RAS ID=%08x expected=2f718086\n", ras_id);
 			return false;
 		}
-		if (!hswep_jedec_init(&cfg, (void *)HSWEP_ECAM_FN(bus, 19, 1), csr, &plan,
-				       inventory.candidate_mts, mr)) {
-			printk(BIOS_ERR, "Haswell-EP JEDEC initialization incomplete\n");
-			return false;
-		}
-		printk(BIOS_INFO, "Haswell-EP JEDEC sequencer ready; starting receive-enable\n");
-		unsigned int aligned = 0, observed = 0;
 		volatile void *ras = (void *)HSWEP_ECAM_FN(bus, 19, 1);
+		struct hswep_rcven_config training = {
+			.global = cfg.global, .ras = ras, .channel_mask = plan.channel_mask,
+			.mts = inventory.candidate_mts,
+			.ubox_b0 = read_config(PCI_DEV(bus, 16, 5), 0xb0),
+		};
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 			if (!(plan.channel_mask & (1u << ch)))
 				continue;
 			unsigned int dev = 20 + ch / 2, fn = 2 + ch % 2;
 			if (read_config(PCI_DEV(bus, dev, fn), 0) != ids[ch] + 0x20000) {
 				printk(BIOS_ERR, "IMC CH%u rank/IOSAV unavailable\n", ch);
+				return false;
+			}
+			training.channel[ch].csr = csr[ch];
+			training.channel[ch].aux = (void *)HSWEP_ECAM_FN(bus, dev, fn);
+			training.channel[ch].ddrio = feedback[ch];
+		}
+		if (!hswep_configure_x4_slots(&training, &plan)) {
+			printk(BIOS_ERR, "IMC x4 slot configuration failed\n");
+			return false;
+		}
+		training_debug_mrs(mr);
+		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
+			if (plan.channel_mask & (1u << ch))
+				training_debug_apply(DBG_JEDEC, ch, &feedback[ch], csr[ch],
+						     training.channel[ch].aux);
+		if (!hswep_jedec_init(&cfg, ras, csr, &plan,
+				       inventory.candidate_mts, mr)) {
+			printk(BIOS_ERR, "Haswell-EP JEDEC initialization incomplete\n");
+			return false;
+		}
+		uint8_t trained[HSWEP_CHANNELS];
+		unsigned int aligned = 0, centered = 0, leveled = 0;
+		uint8_t read_ranks[HSWEP_CHANNELS] = { 0 };
+		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
+			if (plan.channel_mask & (1u << ch))
+				training_debug_apply(DBG_RX, ch, &feedback[ch], csr[ch], NULL);
+		unsigned int rx_channels;
+		if (!hswep_ddrio_calibrate_rx(&training, mr[5], &rx_channels))
+			die("Haswell-EP RX transaction failed; reinitialize IMC\n");
+		if (!hswep_ddrio_select_clocks(feedback, plan.channel_mask)) {
+			printk(BIOS_ERR, "Haswell-EP clock selection failed\n");
+			return false;
+		}
+		/* FFE10885 follows the entire B6 stage, including clock selection. */
+		if (!hswep_ddrio_channel_stage(cfg.global, csr, plan.channel_mask, true)) {
+			printk(BIOS_ERR, "Haswell-EP post-PHY channel stage failed\n");
+			return false;
+		}
+		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
+			if (plan.channel_mask & (1u << ch))
+				training_debug_apply(DBG_POST_RX, ch, &feedback[ch], csr[ch], NULL);
+		capture_phy(trace, HSWEP_TRACE_PHY_AFTER, &cfg, bus, csr, feedback);
+		printk(BIOS_INFO, "Haswell-EP RX channels present=%x calibrated=%x\n",
+		       plan.channel_mask, rx_channels);
+		/* Even a saturated offset has a defined endpoint. Exercise every
+		 * populated channel and report its measured DQS window separately.
+		 */
+		enum hswep_rcven_result result = hswep_train_receive_enable(
+			&training, mr, trace, trained);
+		if (result == HSWEP_RCVEN_UNSAFE)
+			die("IMC recovery incomplete; controller reset required\n");
+		if (result == HSWEP_RCVEN_ERROR)
+			return false;
+		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+			if (!(plan.channel_mask & (1u << ch)))
 				continue;
-			}
-			volatile void *aux = (void *)HSWEP_ECAM_FN(bus, dev, fn);
 			unsigned int ranks = plan.slot[ch][0].rank_mask;
-			unsigned int rcven = 0, mpr = 0;
+			unsigned int rcven = trained[ch];
+			unsigned int mpr = 0;
 			for (unsigned int rank = 0; (ranks >> rank) != 0; rank++) {
-				if (!(ranks & (1u << rank)))
+				if (!(rcven & (1u << rank)))
 					continue;
-				feedback[ch].rank = rank;
-				printk(BIOS_INFO, "IMC CH%u rank%u RCVEN start\n", ch, rank);
-				enum hswep_rcven_result result = hswep_train_receive_enable(
-					&cfg, ras, csr[ch], aux, &feedback[ch], ch,
-					inventory.candidate_mts, mr, trace);
-				if (result == HSWEP_RCVEN_ERROR)
+				struct hswep_mpr_result read;
+				enum mpr_status status = hswep_train_read_mpr(
+					&training, ch, rank, mr[3], &read);
+				if (status == MPR_UNSAFE)
+					die("IMC MPR cleanup failed; reinitialize IMC\n");
+				training_debug_center(ch, rank, &read);
+				printk(BIOS_INFO, "IMC CH%u rank%u MPR valid=%05x errors=%05x "
+				       "min=%u status=%u\n", ch, rank, read.valid,
+				       read.errors, read.min_width, status);
+				if (status == MPR_INCOMPLETE)
 					return false;
-				if (result == HSWEP_RCVEN_MISSED)
-					continue;
-				rcven |= 1u << rank;
-				if (!hswep_probe_mpr(&cfg, ras, csr[ch], &feedback[ch], ch, mr[3])) {
-					printk(BIOS_ERR, "IMC CH%u rank%u MPR probe failed\n", ch, rank);
-					return false;
-				}
-				mpr |= 1u << rank;
+				if (status == MPR_COMPLETE)
+					mpr |= 1u << rank;
 			}
+			read_ranks[ch] = mpr;
 			if (rcven == ranks)
 				aligned |= 1u << ch;
 			if (mpr == ranks)
-				observed |= 1u << ch;
-			printk(BIOS_INFO, "IMC CH%u rank masks present=%x aligned=%x MPR observed=%x\n",
+				centered |= 1u << ch;
+			printk(BIOS_INFO, "IMC CH%u rank masks present=%x aligned=%x MPR centered=%x\n",
 			       ch, ranks, rcven, mpr);
 		}
-		printk(BIOS_INFO, "IMC channels present=%x aligned=%x MPR observed=%x\n",
-		       plan.channel_mask, aligned, observed);
-		if (aligned != plan.channel_mask || observed != plan.channel_mask)
+		/* The supported dual-rank RDIMM uses separate x4 feedback.
+		 * Leave x8 on the read path until its shared strobe is trained. */
+		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+			if (!read_ranks[ch] || !training.channel[ch].ddrio.rcd)
+				continue;
+			unsigned int passed = 0;
+			for (unsigned int rank = 0; read_ranks[ch] >> rank; rank++) {
+				if (!(read_ranks[ch] & (1u << rank)))
+					continue;
+				struct hswep_wl_result wl;
+				enum hswep_wl_status status = hswep_train_write_level(
+					&training, ch, rank, mr, &wl);
+				if (status == WL_UNSAFE)
+					die("IMC write leveling cleanup failed; reinitialize IMC\n");
+				training_debug_wl(ch, rank, &wl);
+				printk(BIOS_INFO, "IMC CH%u rank%u WL valid=%05x min=%u "
+				       "TxDQS0=%u/%u status=%u\n", ch, rank, wl.valid,
+				       wl.min_width, wl.delay[0], wl.delay[1], status);
+				if (status == WL_ERROR)
+					return false;
+				if (status == WL_COMPLETE)
+					passed |= 1u << rank;
+			}
+			if (passed == plan.slot[ch][0].rank_mask)
+				leveled |= 1u << ch;
+		}
+		training_debug_bind(&training, mr, trained);
+		printk(BIOS_INFO, "IMC channels present=%x aligned=%x MPR centered=%x WL=%x\n",
+		       plan.channel_mask, aligned, centered, leveled);
+		if (rx_channels != plan.channel_mask || aligned != plan.channel_mask ||
+		    centered != plan.channel_mask || leveled != plan.channel_mask)
 			return false;
-		printk(BIOS_INFO, "Haswell-EP receive-enable complete; further DRAM training pending\n");
+		unsigned int written = 0;
+		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+			if (!(leveled & (1u << ch)))
+				continue;
+			struct hswep_tx_result tx;
+			enum hswep_wl_status status = hswep_train_write_read(&training, ch, &tx);
+			if (status == WL_UNSAFE)
+				die("IMC write/read cleanup failed; reinitialize IMC\n");
+			printk(BIOS_INFO, "IMC CH%u TX cycle=%d valid=%05x/%05x "
+			       "errors=%05x/%05x samples=%u/%u status=%u\n", ch, tx.cycle,
+			       tx.valid[0], tx.valid[1], tx.errors[0], tx.errors[1],
+			       tx.samples[0], tx.samples[1], status);
+			if (status == WL_ERROR)
+				return false;
+			if (status == WL_COMPLETE)
+				written |= 1u << ch;
+		}
+		if (written != plan.channel_mask)
+			return false;
+		unsigned int tx_centered = 0;
+		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+			if (!(written & (1u << ch)))
+				continue;
+			unsigned int passed = 0;
+			for (unsigned int rank = 0; rank < HSWEP_TX_RANKS; rank++) {
+				struct hswep_tx_eye eye;
+				enum hswep_wl_status status = hswep_train_tx_eye(
+					&training, ch, rank, &eye);
+				if (status == WL_UNSAFE)
+					die("IMC TxDQ cleanup failed; reinitialize IMC\n");
+				unsigned int min_width = HSWEP_TX_PHASES;
+				for (unsigned int b = 0; b < ARRAY_SIZE(eye.width); b++)
+					min_width = MIN(min_width, eye.width[b]);
+				printk(BIOS_INFO, "IMC CH%u rank%u TxDQ valid=%05x errors=%05x "
+				       "min=%u status=%u\n", ch, rank, eye.valid, eye.errors,
+				       min_width, status);
+				if (status == WL_ERROR)
+					return false;
+				if (status == WL_COMPLETE)
+					passed |= 1u << rank;
+			}
+			if (passed == plan.slot[ch][0].rank_mask)
+				tx_centered |= 1u << ch;
+		}
+		if (tx_centered != plan.channel_mask)
+			return false;
+		decoders = (struct hswep_decoders) {
+			.imc = cfg.global,
+			.ha = (void *)HSWEP_ECAM_FN(bus, 18, 0),
+			.ubox = (void *)HSWEP_ECAM_FN(bus, 16, 7),
+			.sad = (void *)HSWEP_ECAM_FN(bus, 15, 4),
+			.iio = (void *)IIO_CONFIG,
+		};
+		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+			decoders.channel[ch] = cfg.channel[ch];
+			decoders.csr[ch] = csr[ch];
+			for (unsigned int i = 0; i < 2; i++)
+				decoders.phy[ch][i] = feedback[ch].group[i];
+		}
+		if (!hswep_plan_memory_map(&plan, HSWEP_ECAM_BASE >> 20, &memory_map) ||
+		    !hswep_program_memory_map(&decoders, &memory_map)) {
+			printk(BIOS_ERR, "IMC address decode failed\n");
+			return false;
+		}
+		map_state = MAP_READY;
+		printk(BIOS_INFO, "IMC DRAM map ready low=%u top=%u MiB\n",
+		       memory_map.low_mib, memory_map.top_mib);
+		if (!training_debug_armed())
+			return finish_memory();
+		printk(BIOS_INFO, "IMC debug hold before NORMAL\n");
 	} else {
 		printk(BIOS_ERR, "PCU clock request unavailable\n");
 		return false;
@@ -557,6 +782,5 @@ void __noreturn romstage_main(void)
 	else if (!initialize_memory(trace))
 		printk(BIOS_ERR, "Haswell-EP RAM initialization incomplete\n");
 	mainboard_romstage_entry();
-	/* Do not enter postcar or access CBMEM before DRAM is initialized. */
-	die("DRAM initialization is not implemented\n");
+	die("End of CAR monitor\n");
 }

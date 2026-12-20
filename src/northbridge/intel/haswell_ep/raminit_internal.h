@@ -1,0 +1,67 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+#ifndef NORTHBRIDGE_INTEL_HASWELL_EP_RAMINIT_INTERNAL_H
+#define NORTHBRIDGE_INTEL_HASWELL_EP_RAMINIT_INTERNAL_H
+
+#include <arch/mmio.h>
+#include <delay.h>
+#include "raminit.h"
+
+/* Intel 330784-003, sections 2.1.2, 2.1.4 and 2.3.2. */
+#define IMC_MCMTR 0x7c
+#define IMC_INIT_STATE 0xb4
+#define IMC_DDR4_MODE (1u << 14)
+/* The pre-PHY controller configuration also sets bit 10. Its full
+ * semantics are not documented by the available register description.
+ */
+#define IMC_DDR4_TRAINING_MODE (IMC_DDR4_MODE | (1u << 10))
+#define IMC_ECC_ENABLE (1u << 2)
+#define IOSAV_CH_RANK 0x544
+#define IOSAV_CKE_MASK 0x007f80ffu
+#define IMC_NORMAL (1u << 8)
+#define IMC_MRC_DONE (1u << 7)
+#define IMC_RESET_IO (1u << 5)
+#define IMC_DCLK_ENABLE (1u << 2)
+#define IMC_CS_OE_ENABLE 0x1e00u
+#define IMC_CS_RESET (IMC_CS_OE_ENABLE | IMC_RESET_IO)
+#define IMC_PHY_ACTIVE (IMC_CS_OE_ENABLE | IMC_DCLK_ENABLE)
+#define IMC_DIMM_RESET_N (1u << 1)
+#define IMC_REFRESH_ENABLE (1u << 3)
+
+static inline uint32_t iosav_rank_bits(unsigned int ranks)
+{
+	return ranks | (ranks << 15);
+}
+
+static inline bool imc_write_checked(volatile uint8_t *reg, uint32_t value)
+{
+	write32(reg, value);
+	return read32(reg) == value;
+}
+
+static inline unsigned int ddrio_lanes(const struct hswep_ddrio_feedback_config *ddrio)
+{
+	return ddrio->rcd ? HSWEP_MAX_LANES : HSWEP_DATA_BYTES;
+}
+
+static inline volatile uint8_t *ddrio_byte(const struct hswep_ddrio_feedback_config *ddrio,
+	unsigned int lane)
+{
+	return (volatile uint8_t *)ddrio->group[lane >= 7] + (lane % 7) * 0x200;
+}
+
+static inline bool reset_sampling(volatile uint8_t *global, uint32_t init)
+{
+	write32(global + IMC_INIT_STATE, init | IMC_RESET_IO);
+	udelay(20);
+	write32(global + IMC_INIT_STATE, init);
+	udelay(20);
+	return read32(global + IMC_INIT_STATE) == init;
+}
+
+bool ddrio_calibrate_phase(volatile uint8_t *global,
+			   const struct hswep_ddrio_feedback_config *d, unsigned int ch,
+			   bool extended);
+bool ddrio_calibrate_offsets(const struct hswep_rcven_config *config, unsigned int *channels);
+
+#endif
