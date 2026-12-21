@@ -43,6 +43,12 @@ static inline bool hswep_sppr_iosav_pack_fifo(unsigned int cs, uint32_t address1
 	return true;
 }
 
+/* AAX99018 FFE2BC5F tests the DIMM-local rank index, not its mapped CS. */
+static inline bool hswep_sppr_mrs_mirror_required(unsigned int dimm_rank, bool dimm_mirrored)
+{
+	return dimm_mirrored && (dimm_rank & 1);
+}
+
 /* Map an externally qualified odd-rank mirror to pins. Source: AAX99018
  * FFE2AC6F and FFE2ACC0. Rank number is intentionally not an argument:
  * the caller must first resolve both the mirror condition and physical CS.

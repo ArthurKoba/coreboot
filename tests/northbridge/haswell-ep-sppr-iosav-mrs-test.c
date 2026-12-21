@@ -79,6 +79,22 @@ static void test_rdimm_guard_pin_record(void **state)
 	assert_false(hswep_sppr_iosav_pack_mrs(0, 0, 6, false, true, 63, &fifo));
 }
 
+static void test_mirror_uses_dimm_rank_parity(void **state)
+{
+	struct hswep_sppr_iosav_fifo fifo;
+	bool even = hswep_sppr_mrs_mirror_required(2, true);
+	bool odd = hswep_sppr_mrs_mirror_required(3, true);
+
+	assert_false(even);
+	assert_true(odd);
+	assert_false(hswep_sppr_mrs_mirror_required(3, false));
+	assert_true(hswep_sppr_iosav_pack_mrs(6, 0x420, 4, even, false, 63, &fifo));
+	assert_int_equal(fifo.word0, 0x04000420);
+	assert_true(hswep_sppr_iosav_pack_mrs(6, 0x420, 4, odd, false, 63, &fifo));
+	assert_int_equal(fifo.word0, 0x08000440);
+	assert_int_equal(fifo.word1 & 0x3ff, 0x3bf);
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -86,6 +102,7 @@ int main(void)
 		cmocka_unit_test(test_guard_payloads),
 		cmocka_unit_test(test_rdimm_mrs_pin_records),
 		cmocka_unit_test(test_rdimm_guard_pin_record),
+		cmocka_unit_test(test_mirror_uses_dimm_rank_parity),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);
