@@ -293,6 +293,31 @@ static void ddr4_spd_ppr_capability_test(void **state)
 	assert_int_equal(spd_ddr4_ppr_capability(spd, 128), SPD_DDR4_PPR_UNKNOWN);
 }
 
+static void ddr4_spd_ppr_revision_test(void **state)
+{
+	(void)state;
+	spd_ddr4_raw_data spd = { 0x23, 0x10, SPD_MEMORY_TYPE_DDR4_SDRAM, 0x01 };
+
+	set_base_crc(spd);
+	assert_int_equal(spd_ddr4_ppr_capability(spd, 128),
+			 SPD_DDR4_PPR_NOT_ADVERTISED);
+
+	spd[9] = 0x40;
+	set_base_crc(spd);
+	assert_int_equal(spd_ddr4_ppr_capability(spd, 128),
+			 SPD_DDR4_PPR_ADVERTISED_HARD_ONLY);
+
+	spd[9] = 0x60;
+	set_base_crc(spd);
+	assert_int_equal(spd_ddr4_ppr_capability(spd, 128), SPD_DDR4_PPR_UNKNOWN);
+
+	spd[1] = 0x11;
+	/* A different revision without matching base CRC is still invalid. */
+	assert_int_equal(spd_ddr4_ppr_capability(spd, 128), SPD_DDR4_PPR_UNKNOWN);
+	set_base_crc(spd);
+	assert_int_equal(spd_ddr4_ppr_capability(spd, 128), SPD_DDR4_PPR_ADVERTISED_SOFT);
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -303,6 +328,7 @@ int main(void)
 		cmocka_unit_test(ddr4_common_timings_test),
 		cmocka_unit_test(ddr4_high_cas_range_test),
 		cmocka_unit_test(ddr4_spd_ppr_capability_test),
+		cmocka_unit_test(ddr4_spd_ppr_revision_test),
 	};
 
 	return cb_run_group_tests(tests, NULL, NULL);

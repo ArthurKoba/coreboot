@@ -275,7 +275,12 @@ enum ddr4_spd_ppr_capability spd_ddr4_ppr_capability(const uint8_t *spd, size_t 
 	if (ddr_crc16(spd, 126) != ddr4_spd_word(spd + 126))
 		return SPD_DDR4_PPR_UNKNOWN;
 
-	/* JESD21-C Annex L, table 24: byte 9 announces optional PPR modes. */
+	/* Annex L release 2 (SPD 1.0) defines hard PPR only. Release 3
+	 * (SPD 1.1) defines the previously reserved soft-PPR bit in byte 9.
+	 */
+	if (spd[1] == 0x10 && (spd[9] & (1u << 5)))
+		return SPD_DDR4_PPR_UNKNOWN;
+
 	switch (spd[9]) {
 	case 0x00:
 		return SPD_DDR4_PPR_NOT_ADVERTISED;
