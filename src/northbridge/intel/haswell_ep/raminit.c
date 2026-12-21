@@ -2388,6 +2388,8 @@ struct rcven_report {
 		const char *reason;
 		uint32_t windows;
 		uint8_t attempts;
+		bool first_valid;
+		unsigned int first_zero, first_below;
 		uint8_t rt, io, rt_attempt, io_attempt;
 	} diag;
 #endif
@@ -2743,8 +2745,13 @@ static enum preamble_status rcven_step(struct rcven_channel *c, unsigned int r, 
 
 	p->low = low;
 	p->below_threshold = below_threshold;
-	if (first && below_threshold)
-		return rcven_step_done(p, STEP_MISSED, "first-sample-below");
+	if (first) {
+		RCVEN_REPORT(p, first_valid, true);
+		RCVEN_REPORT(p, first_zero, low);
+		RCVEN_REPORT(p, first_below, below_threshold);
+		if (below_threshold)
+			return rcven_step_done(p, STEP_MISSED, "first-sample-below");
+	}
 
 	if (low == (1u << (2 * lanes)) - 1) {
 		/* The rank limit applies to the earliest coarse delay after the
@@ -3919,10 +3926,13 @@ static void rcven_report_finished(const struct rcven_training *t, unsigned int m
 
 			printk(BIOS_INFO, "RCVEN-END CH%u rank%u rdimm=%u reason=%s "
 			       "windows=%05x/%05x attempts=%u low=%05x below=%05x "
+			       "first_valid=%u first_zero=%05x first_weak=%05x "
 			       "rt=%u@%u io=%u@%u accepted=%u\n", ch, r, !!c->ddrio.rcd,
 			       p->diag.reason ? p->diag.reason : "not-run",
 			       p->diag.windows, required, p->diag.attempts, p->low,
-			       p->below_threshold, p->diag.rt, p->diag.rt_attempt,
+			       p->below_threshold, p->diag.first_valid, p->diag.first_zero,
+			       p->diag.first_below & ~p->diag.first_zero,
+			       p->diag.rt, p->diag.rt_attempt,
 			       p->diag.io, p->diag.io_attempt,
 			       result != HSWEP_RCVEN_ERROR && (c->aligned & (1u << r)));
 		}
