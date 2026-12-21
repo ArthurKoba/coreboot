@@ -413,32 +413,69 @@ void hswep_debug_map(char command)
 }
 
 #if CONFIG(X99Z_V500_DDR4_2400_DRAFT)
-static void report_ddr4_2400_draft(const struct hswep_memory_caps *caps,
+static unsigned int ddr4_draft_ceiling(const struct hswep_memory_caps *caps)
+{
+	const uint32_t limit = rdmsr(HSWEP_UNCORE_RATIO_LIMIT_MSR).lo;
+	const unsigned int min = (limit >> 8) & 0x7f;
+	const unsigned int max = limit & 0x7f;
+
+	/* Board/IMC research policy, never a request to change the uncore. */
+	if (((caps->capid1 >> 26) & 0xf) != 8 || (caps->capid3 & (1u << 13)) ||
+	    limit == UINT32_MAX || min > max || min < 12)
+		return 0;
+	return min >= 14 ? 2666 : 2400;
+}
+
+static unsigned int collect_draft_modules(const struct hswep_imc_geometry *plan,
+					  struct hswep_ddr4_draft_module modules[2])
+{
+	unsigned int n = 0;
+	/* The board maps endpoint 0:54 and 1:54 to CH1 and CH3 slot 0.
+	 * Reuse the validated inventory; this draft performs no SPD access.
+	 */
+	if (plan->channel_mask & ~((1u << 1) | (1u << 3)))
+		return 0;
+	for (unsigned int seg = 0; seg < 2; seg++) {
+		const unsigned int ch = 2 * seg + 1;
+		const struct hswep_spd_endpoint *ep = &inventory.endpoint[seg][4];
+		if (!(plan->channel_mask & (1u << ch)))
+			continue;
+		if (plan->slot[ch][0].rank_mask != 3 || !ep->valid || !ep->geometry_valid)
+			return 0;
+		modules[n++] = (struct hswep_ddr4_draft_module) { &ep->dimm, ep->raw, &ep->timings };
+	}
+	return n == inventory.count ? n : 0;
+}
+
+static void report_ddr4_rate_draft(const struct hswep_memory_caps *caps,
 				  const struct hswep_imc_geometry *plan)
 {
-	/* The board maps endpoint 1:54 to CH3 slot 0. No new SPD access. */
-	const struct hswep_spd_endpoint *ep = &inventory.endpoint[1][4];
-	if (inventory.count != 1 || plan->channel_mask != (1u << 3) ||
-	    plan->slot[3][0].rank_mask != 3 || !ep->valid || !ep->geometry_valid) {
-		printk(BIOS_INFO, "DDR4-2400 draft rejected: topology; keeping %u MT/s\n",
-		       inventory.candidate_mts);
-		return;
-	}
+	/* Native board policy currently supports x4, 2R RDIMMs at 1DPC.
+	 * The common calculator does not impose that topology on other callers.
+	 */
+	const struct hswep_ddr4_draft_limits limits = {
+		.ceiling_mts = ddr4_draft_ceiling(caps),
+		.max_cl = (caps->capid3 & (1u << 19)) ? 14 : 24,
+		.rank_mask = 1u << 2,
+		.device_width_mask = 1u << 0,
+	};
+	struct hswep_ddr4_draft_module modules[2];
+	const unsigned int n = collect_draft_modules(plan, modules);
+	struct hswep_ddr4_draft draft;
+	const enum hswep_ddr4_draft_status status =
+		hswep_ddr4_calculate_draft(&limits, modules, n, &draft);
 
-	struct hswep_ddr4_2400_draft draft;
-	const enum hswep_ddr4_draft_status status = hswep_ddr4_2400_calculate(
-		&ep->dimm, ep->raw, &ep->timings, cpuid_eax(1), caps->capid1, caps->capid3,
-		rdmsr(HSWEP_UNCORE_RATIO_LIMIT_MSR).lo, &draft);
 	if (status != HSWEP_DDR4_DRAFT_ONLY) {
-		printk(BIOS_INFO, "DDR4-2400 draft rejected: reason=%u; keeping %u MT/s\n",
+		printk(BIOS_INFO, "DDR4 high-rate draft rejected: reason=%u; keeping %u MT/s\n",
 		       status, inventory.candidate_mts);
 		return;
 	}
 
 	printk(BIOS_INFO,
-	       "DDR4-2400 draft only (not applied): ratio=%u ref=%u CL=%u CWL=%u 20C=%02x 11C=%08x; keeping %u MT/s\n",
-	       draft.ratio, draft.reference, draft.timings.cas, draft.stock_cwl, draft.timing_20c,
-	       draft.ddrio_11c, inventory.candidate_mts);
+	       "DDR4-%u draft only (not applied): ratio=%u ref=%u CL=%u CWL=%u 20C=%02x "
+	       "11C=%08x RCD-pending=%x; keeping %u MT/s\n",
+	       draft.mts, draft.ratio, draft.reference, draft.timings.cas, draft.stock_cwl,
+	       draft.timing_20c, draft.ddrio_11c, draft.rcd_policy_required, inventory.candidate_mts);
 }
 #endif
 
@@ -468,7 +505,7 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 		return false;
 	}
 #if CONFIG(X99Z_V500_DDR4_2400_DRAFT)
-	report_ddr4_2400_draft(&caps, &plan);
+	report_ddr4_rate_draft(&caps, &plan);
 #endif
 	const bool rdimm = plan.slot[__builtin_ctz(plan.channel_mask)][0].rcd.valid;
 	uint32_t mr[7];

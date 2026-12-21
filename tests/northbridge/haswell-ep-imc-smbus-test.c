@@ -8,6 +8,8 @@
 #include <string.h>
 #include <tests/test.h>
 
+#include "haswell-ep-spd-manufacturer-data.h"
+
 static uint32_t config[1024] __aligned(4096);
 static unsigned int rcomp_polls;
 static bool rcomp_stalled;
@@ -1892,68 +1894,122 @@ static void test_profile_timing_pack(void **unused)
 				 prev & 0x100u);
 }
 
-static void test_2400_draft(void **unused)
+struct draft_fixture {
+	uint8_t raw[SPD_SIZE_MAX_DDR4];
+	struct dimm_attr_ddr4_st dimm;
+	struct ddr4_spd_timings timing;
+};
+
+static struct hswep_ddr4_draft_module decode_draft_fixture(struct draft_fixture *fixture,
+							  const uint8_t *raw)
 {
-	const struct dimm_attr_ddr4_st dimm = {
-		.rcd.valid = true, .dimm_type = SPD_DDR4_DIMM_TYPE_RDIMM,
-		.part_number = "MTA36ASF2G72PZ-2G3B1",
-		.ranks = 2, .size_mb = 16384, .ecc_extension = true,
-		.monolithic = true, .symmetric_ranks = true,
+	memcpy(fixture->raw, raw, sizeof(fixture->raw));
+	assert_int_equal(spd_decode_ddr4(&fixture->dimm, fixture->raw), SPD_STATUS_OK);
+	assert_int_equal(spd_decode_ddr4_timings(&fixture->timing, fixture->raw), SPD_STATUS_OK);
+	return (struct hswep_ddr4_draft_module) { &fixture->dimm, fixture->raw, &fixture->timing };
+}
+
+static void test_ddr4_common_draft(void **unused)
+{
+	struct draft_fixture f[3];
+	struct hswep_ddr4_draft_module modules[] = {
+		decode_draft_fixture(&f[0], mta36asf2g72pz_2g6f1),
+		decode_draft_fixture(&f[1], m393a4k40bb1_crc40),
+		decode_draft_fixture(&f[2], mta36asf2g72pz_2g3a3),
 	};
-	/* Synthetic evidence for the planner, not an SPD dump from a board. */
-	uint8_t raw[SPD_SIZE_MAX_DDR4] = { [131] = 0x19, [133] = 4, [134] = 0xb3, [135] = 0x10 };
-	struct ddr4_spd_timings spd = {
-		.tck_min_ps = 833, .tck_max_ps = 1500, .cas_supported = 1u << 17,
+	struct hswep_ddr4_draft_limits limits = {
+		.ceiling_mts = 2666, .max_cl = 24, .rank_mask = 1u << 2, .device_width_mask = 1,
 	};
-	for (unsigned int i = 0; i < DDR4_TIMING_COUNT; i++)
-		spd.minimum_ps[i] = 14000;
-	profile_test_set_crc(raw, 0);
-	profile_test_set_crc(raw, 128);
-	struct hswep_ddr4_2400_draft plan = { .ratio = 0x55 };
-	assert_int_equal(hswep_ddr4_2400_calculate(&dimm, raw, &spd, 0x306f2, 0x20000283,
-						0, 0x0b20, &plan), HSWEP_DDR4_DRAFT_PLATFORM);
-	assert_int_equal(plan.ratio, 0x55);
-	struct dimm_attr_ddr4_st different = dimm;
-	different.ranks = 1;
-	assert_int_equal(hswep_ddr4_2400_calculate(&different, raw, &spd, 0x306f2, 0x20000283,
-						0, 0x0c20, &plan), HSWEP_DDR4_DRAFT_DIMM);
-	assert_int_equal(plan.ratio, 0x55);
-	assert_int_equal(hswep_ddr4_2400_calculate(&dimm, raw, &spd, 0x406f1, 0x20000283,
-						0, 0x0c20, &plan), HSWEP_DDR4_DRAFT_PLATFORM);
-	assert_int_equal(hswep_ddr4_2400_calculate(&dimm, raw, &spd, 0x306f2, 0x20000283,
-						0, 0x0c20, &plan), HSWEP_DDR4_DRAFT_ONLY);
-	assert_int_equal(plan.ratio, 18);
+	struct hswep_ddr4_draft plan;
+	assert_int_equal(f[0].dimm.size_mb, 16384);
+	assert_int_equal(f[1].dimm.size_mb, 32768);
+	assert_int_equal(hswep_ddr4_calculate_draft(&limits, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_ONLY);
+	assert_int_equal(plan.mts, 2666);
+	assert_int_equal(plan.ratio, 20);
 	assert_int_equal(plan.reference, 0);
-	assert_int_equal(plan.timing_20c, 0xfd);
+	assert_int_equal(plan.timings.tck_ps, 750);
+	assert_int_equal(plan.timings.cas, 19);
+	assert_int_equal(plan.timing_20c, 0xff);
+	assert_int_equal(plan.rcd_adder, 1);
+	assert_int_equal(plan.rcd_policy_required, HSWEP_DDR4_RCD_B304_NEEDS_VENDOR_PRE);
+
+	assert_int_equal(hswep_ddr4_calculate_draft(&limits, modules, 3, &plan),
+			 HSWEP_DDR4_DRAFT_ONLY);
+	assert_int_equal(plan.mts, 2400);
+	assert_int_equal(plan.ratio, 18);
 	assert_int_equal(plan.timings.tck_ps, 833);
 	assert_int_equal(plan.timings.cas, 17);
+	assert_int_equal(plan.timing_20c, 0xfd);
 	assert_int_equal(plan.stock_cwl, 16);
 	assert_int_equal(plan.stock_mr2_cwl, 0x28);
 	assert_int_equal(plan.rcd_adder, 0);
+	assert_int_equal(plan.rcd_policy_required,
+			 HSWEP_DDR4_RCD_B304_NEEDS_VENDOR_PRE | HSWEP_DDR4_RCD_OTHER_NEEDS_POLICY);
 
-	spd.tck_min_ps = 938;
-	assert_int_equal(hswep_ddr4_2400_calculate(&dimm, raw, &spd, 0x306f2, 0x20000283,
-						0, 0x0c20, &plan), HSWEP_DDR4_DRAFT_TIMING);
-	raw[131] = 9;
-	assert_int_equal(hswep_ddr4_2400_calculate(&dimm, raw, &spd, 0x306f2, 0x20000283,
-						0, 0x0c20, &plan), HSWEP_DDR4_DRAFT_SPD_CRC);
-	profile_test_set_crc(raw, 128);
-	assert_int_equal(hswep_ddr4_2400_calculate(&dimm, raw, &spd, 0x306f2, 0x20000283,
-						0, 0x0c20, &plan), HSWEP_DDR4_DRAFT_RCD);
+	/* Lower controller ceiling applies even with the faster DIMM alone. */
+	limits.ceiling_mts = 2400;
+	assert_int_equal(hswep_ddr4_calculate_draft(&limits, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_ONLY);
+	assert_int_equal(plan.mts, 2400);
+	limits.ceiling_mts = 2133;
+	assert_int_equal(hswep_ddr4_calculate_draft(&limits, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_PLATFORM);
+	assert_int_equal(plan.mts, 2400);
+}
 
-	spd.tck_min_ps = 833;
-	raw[131] = 0x19;
-	raw[135] = 0;
-	profile_test_set_crc(raw, 128);
-	plan.ratio = 0x55;
-	assert_int_equal(hswep_ddr4_2400_calculate(&dimm, raw, &spd, 0x306f2, 0x20000283,
-						0, 0x0c20, &plan), HSWEP_DDR4_DRAFT_RCD_REV_ZERO);
-	assert_int_equal(plan.ratio, 0x55);
-	raw[135] = 0x11;
-	profile_test_set_crc(raw, 128);
-	assert_int_equal(hswep_ddr4_2400_calculate(&dimm, raw, &spd, 0x306f2, 0x20000283,
-						0, 0x0c20, &plan), HSWEP_DDR4_DRAFT_RCD);
-	assert_int_equal(plan.ratio, 0x55);
+static void test_ddr4_draft_rejections(void **unused)
+{
+	const struct hswep_ddr4_draft_limits two_rank = {
+		.ceiling_mts = 2666, .max_cl = 24, .rank_mask = 1u << 2, .device_width_mask = 1,
+	};
+	struct draft_fixture f[2];
+	struct hswep_ddr4_draft_module modules[] = {
+		decode_draft_fixture(&f[0], mta36asf2g72pz_2g3b1),
+		decode_draft_fixture(&f[1], m393a2k40bb1_crc40),
+	};
+	struct hswep_ddr4_draft plan = { .mts = 2133 };
+	assert_int_equal(hswep_ddr4_calculate_draft(&two_rank, modules, 2, &plan),
+			 HSWEP_DDR4_DRAFT_DIMM);
+	assert_int_equal(plan.mts, 2133);
+	struct hswep_ddr4_draft_limits generic = two_rank;
+	generic.rank_mask |= 1u << 1;
+	assert_int_equal(hswep_ddr4_calculate_draft(&generic, modules, 2, &plan),
+			 HSWEP_DDR4_DRAFT_ONLY);
+	assert_int_equal(plan.mts, 2400);
+	assert_int_equal(f[1].dimm.ranks, 1);
+	/* An artificial disjoint mask must not select either DIMM's CAS. */
+	const uint64_t cas0 = f[0].timing.cas_supported;
+	const uint64_t cas1 = f[1].timing.cas_supported;
+	f[0].timing.cas_supported = 1ull << 17;
+	f[1].timing.cas_supported = 1ull << 18;
+	assert_int_equal(hswep_ddr4_calculate_draft(&generic, modules, 2, &plan),
+			 HSWEP_DDR4_DRAFT_TIMING);
+	assert_int_equal(plan.mts, 2400);
+	f[0].timing.cas_supported = cas0;
+	f[1].timing.cas_supported = cas1;
+
+	f[0].raw[135] = 0;
+	assert_int_equal(hswep_ddr4_calculate_draft(&generic, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_SPD_CRC);
+	profile_test_set_crc(f[0].raw, 128);
+	assert_int_equal(hswep_ddr4_calculate_draft(&generic, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_RCD_REV_ZERO);
+	f[0].raw[135] = 0xff;
+	profile_test_set_crc(f[0].raw, 128);
+	assert_int_equal(hswep_ddr4_calculate_draft(&generic, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_RCD);
+	assert_int_equal(plan.mts, 2400);
+
+	modules[0] = decode_draft_fixture(&f[0], mta36asf2g72pz_2g3b1);
+	f[0].timing.tck_min_ps = 938;
+	assert_int_equal(hswep_ddr4_calculate_draft(&generic, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_TIMING);
+	modules[0] = decode_draft_fixture(&f[0], mta36asf2g72pz_2g3b1);
+	generic.max_cl = 14;
+	assert_int_equal(hswep_ddr4_calculate_draft(&generic, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_TIMING);
+	assert_int_equal(plan.mts, 2400);
 }
 
 static void test_mem_clock_request(void **unused)
@@ -1965,6 +2021,9 @@ static void test_mem_clock_request(void **unused)
 	pcu[0x98 / 4] = 0x80000000;
 	config[0xb4 / 4] = 0x20;
 	config[0x7c / 4] = 0x4000;
+	assert_int_equal(hswep_request_mem_clock(pcu, config, 2666, 2666),
+			 HSWEP_CLOCK_UNAVAILABLE);
+	assert_int_equal(pcu[0x98 / 4], 0x80000000);
 	assert_int_equal(hswep_request_mem_clock(pcu, config, 2400, 2400),
 			 HSWEP_CLOCK_UNAVAILABLE);
 	assert_int_equal(pcu[0x98 / 4], 0x80000000);
@@ -3354,7 +3413,8 @@ int main(void)
 		cmocka_unit_test(test_x4_slots),
 		cmocka_unit_test(test_program_imc_geometry),
 		cmocka_unit_test(test_profile_timing_pack),
-		cmocka_unit_test(test_2400_draft),
+		cmocka_unit_test(test_ddr4_common_draft),
+		cmocka_unit_test(test_ddr4_draft_rejections),
 		cmocka_unit_test(test_mem_clock_request),
 		cmocka_unit_test(test_uncore_ratio),
 		cmocka_unit_test(test_timing_candidate),
