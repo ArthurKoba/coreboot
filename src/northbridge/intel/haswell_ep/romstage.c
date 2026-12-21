@@ -1022,6 +1022,8 @@ bool hswep_early_diag_boot(void)
 		printk(BIOS_ERR, "EARLY DIAG PostCAR handoff blocked\n");
 		return false;
 	}
+	if (mainboard_early_diag_extended_window())
+		printk(BIOS_INFO, "EARLY DIAG NORMAL: source=operator next=PostCAR\n");
 	printk(BIOS_INFO, "IMC leaving CAR for postcar\n");
 	prepare_and_run_postcar();
 }
@@ -1050,6 +1052,10 @@ void __noreturn romstage_main(void)
 	}
 #endif
 	const bool diagnostic_hold = training_debug_armed() || (trace && trace->count);
+#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
+	if (mainboard_early_diag_extended_window() && !diagnostic_hold)
+		printk(BIOS_INFO, "EARLY DIAG NORMAL: source=no-accepted-request next=SPD\n");
+#endif
 	if (!hswep_collect_spd())
 		printk(BIOS_ERR, "Haswell-EP SPD inventory incomplete\n");
 	else if (!initialize_memory(trace))
