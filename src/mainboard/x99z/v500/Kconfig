@@ -25,4 +25,11 @@ config MAINBOARD_DIR
 config MAINBOARD_PART_NUMBER
 	default "X99Z-V500"
 
+config X99Z_V500_DDR4_2400_DRAFT
+	bool "Print the DDR4-2400 research plan without applying it"
+	default n
+	help
+	  Report calculated fields for a narrowly matching RDIMM. This does
+	  not change the standard DDR4 speed, PHY, RCD or training settings.
+
 endif

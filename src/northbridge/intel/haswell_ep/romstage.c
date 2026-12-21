@@ -13,6 +13,7 @@
 #include <romstage_handoff.h>
 
 #include <string.h>
+#include "ddr4_profile.h"
 #include "early_fabric.h"
 #include "imc_smbus.h"
 #include "training_debug.h"
@@ -411,6 +412,36 @@ void hswep_debug_map(char command)
 	printk(BIOS_INFO, "MAP END %c stage=%u\n", command, map_state);
 }
 
+#if CONFIG(X99Z_V500_DDR4_2400_DRAFT)
+static void report_ddr4_2400_draft(const struct hswep_memory_caps *caps,
+				  const struct hswep_imc_geometry *plan)
+{
+	/* The board maps endpoint 1:54 to CH3 slot 0. No new SPD access. */
+	const struct hswep_spd_endpoint *ep = &inventory.endpoint[1][4];
+	if (inventory.count != 1 || plan->channel_mask != (1u << 3) ||
+	    plan->slot[3][0].rank_mask != 3 || !ep->valid || !ep->geometry_valid) {
+		printk(BIOS_INFO, "DDR4-2400 draft rejected: topology; keeping %u MT/s\n",
+		       inventory.candidate_mts);
+		return;
+	}
+
+	struct hswep_ddr4_2400_draft draft;
+	const enum hswep_ddr4_draft_status status = hswep_ddr4_2400_calculate(
+		&ep->dimm, ep->raw, &ep->timings, cpuid_eax(1), caps->capid1, caps->capid3,
+		rdmsr(HSWEP_UNCORE_RATIO_LIMIT_MSR).lo, &draft);
+	if (status != HSWEP_DDR4_DRAFT_ONLY) {
+		printk(BIOS_INFO, "DDR4-2400 draft rejected: reason=%u; keeping %u MT/s\n",
+		       status, inventory.candidate_mts);
+		return;
+	}
+
+	printk(BIOS_INFO,
+	       "DDR4-2400 draft only (not applied): ratio=%u ref=%u CL=%u CWL=%u 20C=%02x 11C=%08x; keeping %u MT/s\n",
+	       draft.ratio, draft.reference, draft.timings.cas, draft.stock_cwl, draft.timing_20c,
+	       draft.ddrio_11c, inventory.candidate_mts);
+}
+#endif
+
 static bool initialize_memory(struct hswep_trace_plan *trace)
 {
 	struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL];
@@ -436,6 +467,9 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 		printk(BIOS_ERR, "Haswell-EP common DDRIO profile unavailable\n");
 		return false;
 	}
+#if CONFIG(X99Z_V500_DDR4_2400_DRAFT)
+	report_ddr4_2400_draft(&caps, &plan);
+#endif
 	const bool rdimm = plan.slot[__builtin_ctz(plan.channel_mask)][0].rcd.valid;
 	uint32_t mr[7];
 	if (!hswep_plan_mrs(&inventory.candidate, inventory.candidate_mts, &policy, mr)) {
