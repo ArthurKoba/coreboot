@@ -68,6 +68,8 @@ struct hswep_sppr_event {
 	uint64_t training_epoch;
 	bool mrs_valid;
 	struct hswep_sppr_mrs mrs;
+	/* On SNAPSHOT only: fresh caller-owned output, valid during this call. */
+	struct hswep_sppr_mr_snapshot *snapshot_out;
 	enum hswep_sppr_dq_drive dq_drive;
 	struct hswep_sppr_dq_beat selection_beat; /* Valid when dq_drive is not NOT_SPECIFIED. */
 };
@@ -103,8 +105,6 @@ struct hswep_sppr_transport {
 	/* Backend owns the real training epoch and direct on-wire coverage.
 	 * Reconfirm both under ownership before issuing any DRAM command. */
 	const struct hswep_sppr_dq_map *dq_map;
-	/* Populated by backend during a confirmed read-only SNAPSHOT under CLAIM. */
-	const struct hswep_sppr_mr_snapshot *mr_snapshot;
 	uint64_t training_epoch;
 	struct hswep_sppr_dq_beat covered;
 	enum hswep_sppr_step_result (*perform)(void *ctx,

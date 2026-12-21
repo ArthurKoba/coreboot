@@ -174,6 +174,7 @@ struct lab_mock {
 	struct hswep_sppr_event event[SPPR_STEP_COUNT];
 	enum hswep_sppr_step_result result[SPPR_STEP_COUNT];
 	unsigned int count;
+	struct hswep_sppr_mr_snapshot snapshot;
 };
 
 static const struct hswep_sppr_lab_timing lab_timing = {
@@ -200,7 +201,10 @@ static enum hswep_sppr_step_result lab_mock_step(void *ctx,
 	assert_int_equal(request->address.dimm_rank, 1);
 	assert_int_equal(request->device, 17);
 	assert_true(mock->count < ARRAY_SIZE(mock->event));
-	mock->event[mock->count++] = *event;
+	if (event->step == SPPR_SNAPSHOT && mock->result[event->step] == SPPR_STEP_CONFIRMED)
+		*event->snapshot_out = mock->snapshot;
+	mock->event[mock->count] = *event;
+	mock->event[mock->count++].snapshot_out = NULL;
 	return mock->result[event->step];
 }
 
@@ -226,11 +230,10 @@ static struct hswep_sppr_lab_report lab_run(struct lab_mock *mock,
 	const struct hswep_sppr_evidence *evidence, const struct hswep_sppr_lab_timing *timing)
 {
 	const struct hswep_sppr_dq_map map = lab_dq_map();
-	const struct hswep_sppr_mr_snapshot snapshot = lab_mr_snapshot();
+	mock->snapshot = lab_mr_snapshot();
 	const struct hswep_sppr_transport transport = {
 		.ctx = mock, .perform = lab_mock_step,
 		.dq_map = &map, .training_epoch = map.training_epoch,
-		.mr_snapshot = &snapshot,
 		.covered = { .data = UINT64_MAX, .ecc = UINT8_MAX },
 	};
 
@@ -332,14 +335,14 @@ static void test_lab_bad_mr_snapshot_does_not_prepare(void **state)
 	const struct hswep_sppr_evidence evidence = lab_fixture();
 	struct lab_mock mock = { 0 };
 	const struct hswep_sppr_dq_map map = lab_dq_map();
-	struct hswep_sppr_mr_snapshot snapshot = lab_mr_snapshot();
+	mock.snapshot = lab_mr_snapshot();
 	const struct hswep_sppr_transport transport = {
 		.ctx = &mock, .perform = lab_mock_step,
 		.dq_map = &map, .training_epoch = map.training_epoch,
-		.mr_snapshot = &snapshot, .covered = { .data = UINT64_MAX, .ecc = UINT8_MAX },
+		.covered = { .data = UINT64_MAX, .ecc = UINT8_MAX },
 	};
 
-	snapshot.training_epoch++;
+	mock.snapshot.training_epoch++;
 	const struct hswep_sppr_lab_report report =
 		hswep_sppr_lab_run(&inventory, &ch3_rank1, &evidence, &lab_timing, &transport);
 

@@ -186,28 +186,28 @@ static struct hswep_sppr_dq_beat step_beat(const struct lab_run *run, enum hswep
 	return (struct hswep_sppr_dq_beat){ 0 };
 }
 
-static bool qualify_mr_snapshot(struct lab_run *run)
+static bool qualify_mr_snapshot(const struct lab_run *run, const struct hswep_sppr_mr_snapshot *s)
 {
-	const struct hswep_sppr_mr_snapshot *s = run->transport->mr_snapshot;
 	const struct hswep_sppr_dimm_row *target = &run->request->address;
 	struct hswep_sppr_mrs enter;
 
-	if (!s || s->training_epoch != run->transport->training_epoch ||
+	if (s->training_epoch != run->transport->training_epoch ||
 	    s->rank.channel != target->channel || s->rank.slot != target->slot ||
 	    s->rank.dimm_rank != target->dimm_rank ||
 	    !hswep_sppr_lab_mrs(s->profile, s->normal_mr4, SPPR_ENTER, &enter))
 		return false;
-	run->snapshot = *s;
 	return true;
 }
 
-static enum hswep_sppr_step_result perform(const struct lab_run *run, enum hswep_sppr_step step)
+static enum hswep_sppr_step_result perform(struct lab_run *run, enum hswep_sppr_step step)
 {
+	struct hswep_sppr_mr_snapshot snapshot = { 0 };
 	struct hswep_sppr_event event = {
 		.step = step,
 		.wait_ck = wait_clocks(step, run->timing),
 		.deadline_us = run->timing->deadline_us,
 		.training_epoch = run->transport->training_epoch,
+		.snapshot_out = step == SPPR_SNAPSHOT ? &snapshot : NULL,
 		.dq_drive = step_dq_drive(step),
 		.selection_beat = step_beat(run, step),
 	};
@@ -218,6 +218,13 @@ static enum hswep_sppr_step_result perform(const struct lab_run *run, enum hswep
 	enum hswep_sppr_step_result rc =
 		run->transport->perform(run->transport->ctx, run->request, &event);
 
+	if (rc == SPPR_STEP_CONFIRMED && step == SPPR_SNAPSHOT) {
+		if (!qualify_mr_snapshot(run, &snapshot)) {
+			run->report->mr_snapshot_unqualified = true;
+			return SPPR_STEP_REFUSED_UNCHANGED;
+		}
+		run->snapshot = snapshot;
+	}
 	if (rc == SPPR_STEP_CONFIRMED)
 		run->report->confirmed |= 1u << step;
 	else if (rc != SPPR_STEP_REFUSED_UNCHANGED)
@@ -225,7 +232,7 @@ static enum hswep_sppr_step_result perform(const struct lab_run *run, enum hswep
 	return rc;
 }
 
-static bool cleanup(const struct lab_run *run, enum hswep_sppr_step step)
+static bool cleanup(struct lab_run *run, enum hswep_sppr_step step)
 {
 	const enum hswep_sppr_step_result rc = perform(run, step);
 
@@ -236,7 +243,7 @@ static bool cleanup(const struct lab_run *run, enum hswep_sppr_step step)
 	return false;
 }
 
-static enum hswep_sppr_lab_outcome failed(const struct lab_run *run)
+static enum hswep_sppr_lab_outcome failed(struct lab_run *run)
 {
 	const struct hswep_sppr_lab_report *r = run->report;
 
@@ -316,11 +323,6 @@ struct hswep_sppr_lab_report hswep_sppr_lab_run(const struct hswep_spd_inventory
 	for (enum hswep_sppr_step step = SPPR_CLAIM; step <= SPPR_RELEASE; step++) {
 		enum hswep_sppr_step_result rc = perform(&run, step);
 
-		if (rc == SPPR_STEP_CONFIRMED && step == SPPR_SNAPSHOT && !qualify_mr_snapshot(&run)) {
-			report.confirmed &= ~(1u << SPPR_SNAPSHOT);
-			report.mr_snapshot_unqualified = true;
-			rc = SPPR_STEP_REFUSED_UNCHANGED;
-		}
 		if (rc == SPPR_STEP_CONFIRMED)
 			continue;
 		report.failed_step = step;
