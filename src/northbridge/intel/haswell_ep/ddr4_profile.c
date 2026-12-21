@@ -105,17 +105,111 @@ enum hswep_ddr4_draft_status hswep_ddr4_calculate_draft(
 	if (status != HSWEP_DDR4_DRAFT_ONLY)
 		return status;
 
-	const uint64_t allowed_cas = ((1ull << (limits->max_cl + 1)) - 1) & ~((1ull << 9) - 1);
 	for (size_t i = 0; i < sizeof(bins) / sizeof(bins[0]); i++) {
 		struct hswep_ddr4_draft candidate = bins[i];
+		struct hswep_ddr4_jedec_timing nominal;
 		if (candidate.mts > ceiling ||
-		    !ddr4_timing_minima_ratio(&common, HSWEP_DDR_PERIOD_PS, candidate.ratio,
-					       allowed_cas, 18000, &candidate.timings))
+		    !hswep_ddr4_jedec_timing(&common, candidate.mts, limits->max_cl, &nominal))
 			continue;
+		if (candidate.ratio != nominal.ratio_133)
+			continue;
+		candidate.timings = nominal.timings;
 		candidate.timing_20c = hswep_pack_timing_20c(candidate.mts == 2666 ? 32 : 29, 8);
 		candidate.rcd_policy_required = rcd_policy;
 		*out = candidate;
 		return HSWEP_DDR4_DRAFT_ONLY;
 	}
 	return HSWEP_DDR4_DRAFT_TIMING;
+}
+
+static unsigned int ratio_133_for_jedec_rate(unsigned int mts)
+{
+	switch (mts) {
+	case 2133: return 16;
+	case 2400: return 18;
+	case 2666: return 20;
+	case 2933: return 22;
+	case 3200: return 24;
+	default: return 0;
+	}
+}
+
+bool hswep_ddr4_jedec_timing(const struct ddr4_spd_timings *common, unsigned int mts,
+			    unsigned int max_cl, struct hswep_ddr4_jedec_timing *out)
+{
+	const unsigned int ratio = ratio_133_for_jedec_rate(mts);
+	if (!out || !common || !ratio || max_cl < 9 || max_cl > 24)
+		return false;
+
+	const uint64_t allowed_cas = ((1ull << (max_cl + 1)) - 1) & ~((1ull << 9) - 1);
+	struct hswep_ddr4_jedec_timing candidate = { .mts = mts, .ratio_133 = ratio };
+	if (!ddr4_timing_minima_ratio(common, HSWEP_DDR_PERIOD_PS, ratio, allowed_cas,
+				       18000, &candidate.timings))
+		return false;
+	*out = candidate;
+	return true;
+}
+
+static const enum hswep_ddr4_apply_phase cold_sequence[] = {
+	HSWEP_DDR4_PHASE_CHECK_WINDOWS_AND_TOPOLOGY,
+	HSWEP_DDR4_PHASE_PREPARE_TIMING_IMAGES,
+	HSWEP_DDR4_PHASE_ARM_SINGLE_RESTART_RECOVERY,
+	/* Existing PCU preconditions depend on the written IMC mode/state. */
+	HSWEP_DDR4_PHASE_PROGRAM_IMC_GEOMETRY,
+	HSWEP_DDR4_PHASE_PCU_MATCH_OR_REQUEST_AND_RESET,
+	HSWEP_DDR4_PHASE_REVALIDATE_CLOCK_AND_POPULATION,
+	HSWEP_DDR4_PHASE_PROGRAM_IMC_TIMINGS,
+	HSWEP_DDR4_PHASE_CHECK_UNCORE_CLOCK_FLOOR,
+	HSWEP_DDR4_PHASE_DDRIO_CLOCK_RCOMP_AND_PHASES,
+	HSWEP_DDR4_PHASE_IMC_RANK_WIDTH_AND_IOSAV,
+	HSWEP_DDR4_PHASE_DIMM_RESET_WITH_CKE_LOW,
+	HSWEP_DDR4_PHASE_RCD_BEFORE_CKE,
+	HSWEP_DDR4_PHASE_CKE_AND_RCD_FINISH,
+	HSWEP_DDR4_PHASE_DRAM_MRS_AND_ZQ,
+	HSWEP_DDR4_PHASE_RX_CALIBRATION_AND_POST_PHY,
+	HSWEP_DDR4_PHASE_RCVEN_START,
+};
+
+static uint32_t required_evidence(unsigned int mts)
+{
+	uint32_t required = HSWEP_DDR4_PROOF_PLATFORM | HSWEP_DDR4_PROOF_TOPOLOGY |
+		HSWEP_DDR4_PROOF_PCU_TRANSITION | HSWEP_DDR4_PROOF_TIMING_AND_MRS |
+		HSWEP_DDR4_PROOF_DDRIO_TABLES | HSWEP_DDR4_PROOF_RCD_SEQUENCE |
+		HSWEP_DDR4_PROOF_TRAINING_PROFILE | HSWEP_DDR4_PROOF_COLD_RECOVERY;
+	if (mts > 2400)
+		required |= HSWEP_DDR4_PROOF_RCD_CA_LATENCY;
+	return required;
+}
+
+static void fill_cold_steps(struct hswep_ddr4_apply_plan *out)
+{
+	out->step_count = sizeof(cold_sequence) / sizeof(cold_sequence[0]);
+	for (size_t i = 0; i < out->step_count; i++) {
+		out->steps[i] = cold_sequence[i];
+		if (cold_sequence[i] == HSWEP_DDR4_PHASE_PROGRAM_IMC_GEOMETRY)
+			out->first_mutation = i;
+	}
+}
+
+enum hswep_ddr4_apply_status hswep_ddr4_build_dry_plan(
+	unsigned int mts, uint32_t evidence, struct hswep_ddr4_apply_plan *out)
+{
+	if (!out)
+		return HSWEP_DDR4_APPLY_INVALID;
+	*out = (struct hswep_ddr4_apply_plan) { 0 };
+	const bool stock_only = mts == 2800 || mts == 3000;
+	if ((!ratio_133_for_jedec_rate(mts) && !stock_only) || mts <= 2133)
+		return HSWEP_DDR4_APPLY_INVALID;
+
+	out->missing = required_evidence(mts) & ~evidence;
+	/* Nominal stock rate labels do not establish an IMC/PHY profile. */
+	if (mts > 2666)
+		out->missing |= HSWEP_DDR4_MISSING_STOCK_RATE_PROFILE;
+	if (stock_only)
+		out->missing |= HSWEP_DDR4_NON_JEDEC_STOCK_CANDIDATE;
+	if (out->missing)
+		return HSWEP_DDR4_APPLY_INCOMPLETE;
+
+	fill_cold_steps(out);
+	return HSWEP_DDR4_APPLY_DRY_ONLY;
 }
