@@ -15,3 +15,8 @@ haswell-ep-imc-smbus-test-srcs += src/device/dram/ddr_common.c
 haswell-ep-imc-smbus-test-srcs += src/device/dram/ddr4.c
 haswell-ep-imc-smbus-test-srcs += tests/stubs/console.c tests/stubs/die.c
 haswell-ep-imc-smbus-test-stage := romstage
+
+tests-y += haswell-ep-sppr-fields-test
+haswell-ep-sppr-fields-test-srcs += tests/northbridge/haswell-ep-sppr-fields-test.c
+haswell-ep-sppr-fields-test-srcs += src/northbridge/intel/haswell_ep/sppr_fields.c
+haswell-ep-sppr-fields-test-stage := romstage
