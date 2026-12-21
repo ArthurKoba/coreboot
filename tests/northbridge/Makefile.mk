@@ -20,3 +20,12 @@ tests-y += haswell-ep-sppr-fields-test
 haswell-ep-sppr-fields-test-srcs += tests/northbridge/haswell-ep-sppr-fields-test.c
 haswell-ep-sppr-fields-test-srcs += src/northbridge/intel/haswell_ep/sppr_fields.c
 haswell-ep-sppr-fields-test-stage := romstage
+
+tests-y += haswell-ep-sppr-policy-test
+haswell-ep-sppr-policy-test-srcs += tests/northbridge/haswell-ep-sppr-policy-test.c
+haswell-ep-sppr-policy-test-srcs += src/northbridge/intel/haswell_ep/sppr_policy.c
+haswell-ep-sppr-policy-test-srcs += src/northbridge/intel/haswell_ep/sppr_fields.c
+haswell-ep-sppr-policy-test-srcs += src/mainboard/x99z/v500/memory.c
+haswell-ep-sppr-policy-test-srcs += src/device/dram/ddr_common.c src/device/dram/ddr4.c
+haswell-ep-sppr-policy-test-srcs += tests/stubs/console.c tests/stubs/die.c
+haswell-ep-sppr-policy-test-stage := romstage
