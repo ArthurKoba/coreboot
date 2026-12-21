@@ -48,3 +48,8 @@ tests-y += haswell-ep-early-diag-test
 haswell-ep-early-diag-test-srcs += tests/northbridge/haswell-ep-early-diag-test.c
 haswell-ep-early-diag-test-srcs += src/northbridge/intel/haswell_ep/early_diag.c
 haswell-ep-early-diag-test-stage := romstage
+
+tests-y += haswell-ep-sppr-iosav-mrs-test
+haswell-ep-sppr-iosav-mrs-test-srcs += tests/northbridge/haswell-ep-sppr-iosav-mrs-test.c
+haswell-ep-sppr-iosav-mrs-test-srcs += src/northbridge/intel/haswell_ep/sppr_lab.c
+haswell-ep-sppr-iosav-mrs-test-stage := romstage
