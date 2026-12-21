@@ -17,6 +17,7 @@
 
 #define PMCON1_FIELD1	(1 << 11)
 #define PMBASE_RTE	1
+#define RCBA_PRSTS	0x3310
 #define RCBA_PM_CFG	0x3318
 #define PM_CFG_FIELD1_MASK	(7u << 24)
 #define PM_CFG_FIELD1_VALUE	(5u << 24)
@@ -24,6 +25,35 @@
 
 _Static_assert(WELLSBURG_PMBASE >= 0x100 && WELLSBURG_PMBASE <= LPC_BASE_MASK &&
 	       !(WELLSBURG_PMBASE & (LPC_IO_SIZE - 1)), "Invalid Wellsburg PMBASE");
+
+_Static_assert(GPE0_STS == 0x20 && GPE0_EN == 0x28 &&
+	       GPE0_EN + 2 * sizeof(uint32_t) <= LPC_IO_SIZE, "Invalid Wellsburg GPE0 range");
+
+/*
+ * Sample only after the PM I/O aperture, RCBA and PM timer are available.
+ * RTC register C clears on read and is deliberately not sampled.
+ * Take the register samples before UART output. GPE fields are high:low.
+ */
+static void wellsburg_log_early_wake(uint32_t pm_cfg)
+{
+	const uint16_t pm1_sts = inw(WELLSBURG_PMBASE + PM1_STS);
+	const uint16_t pm1_en = inw(WELLSBURG_PMBASE + PM1_EN);
+	const uint32_t pm1_cnt = inl(WELLSBURG_PMBASE + PM1_CNT);
+	const uint32_t gpe_sts_lo = inl(WELLSBURG_PMBASE + GPE0_STS);
+	const uint32_t gpe_sts_hi = inl(WELLSBURG_PMBASE + GPE0_STS + 4);
+	const uint32_t gpe_en_lo = inl(WELLSBURG_PMBASE + GPE0_EN);
+	const uint32_t gpe_en_hi = inl(WELLSBURG_PMBASE + GPE0_EN + 4);
+	const uint16_t pmcon2 = pci_io_read_config16(LPC_DEV, D31F0_GEN_PMCON_2);
+	const uint16_t pmcon3 = pci_io_read_config16(LPC_DEV, D31F0_GEN_PMCON_3);
+	const uint32_t prsts = read32((void *)(uintptr_t)(CONFIG_FIXED_RCBA_MMIO_BASE + RCBA_PRSTS));
+
+	printk(BIOS_INFO, "Wellsburg: early PM wake PMBASE=%04x PM1_STS=%04x PM1_EN=%04x "
+	       "PM1_CNT=%08x GPE0_STS=%08x:%08x GPE0_EN=%08x:%08x GEN_PMCON_3=%04x PRSTS=%08x\n",
+	       WELLSBURG_PMBASE, pm1_sts, pm1_en, pm1_cnt, gpe_sts_hi, gpe_sts_lo,
+	       gpe_en_hi, gpe_en_lo, pmcon3, prsts);
+	printk(BIOS_INFO, "Wellsburg: early PM context GEN_PMCON_2=%04x PM_CFG=%08x\n",
+	       pmcon2, pm_cfg);
+}
 
 /*
  * C610/X99 PCH datasheet 330788-003, sections 12.1.13-14, 12.9.1.1
@@ -86,6 +116,8 @@ bool wellsburg_init_pm(void)
 	}
 
 	ready = wellsburg_pm_timer_ready();
+	if (CONFIG(WELLSBURG_PM_WAKE_TRACE) && ready)
+		wellsburg_log_early_wake(cfg);
 out:
 	outl(saved, PCI_IO_CONFIG_INDEX);
 	return ready;
@@ -122,7 +154,8 @@ bool wellsburg_enable_sci(void)
 	 * Retain evidence normally discarded below. SLP_TYP may be stale:
 	 * this is a register snapshot, not proof of an S5 power transition.
 	 */
-	if ((cnt & SLP_TYP) == (SLP_TYP_S5 << SLP_TYP_SHIFT)) {
+	if (CONFIG(WELLSBURG_PM_WAKE_TRACE) ||
+	    (cnt & SLP_TYP) == (SLP_TYP_S5 << SLP_TYP_SHIFT)) {
 		const uint16_t status = read_pmbase16(PM1_STS);
 		const uint16_t enable = read_pmbase16(PM1_EN);
 
