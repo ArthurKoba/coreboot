@@ -31,3 +31,11 @@ config WELLSBURG_GPIOBASE
 	hex
 	depends on SOUTHBRIDGE_INTEL_WELLSBURG
 	default 0x500
+
+config WELLSBURG_PM_WAKE_TRACE
+	bool "Log early and pre-FADT Wellsburg power state"
+	depends on SOUTHBRIDGE_INTEL_WELLSBURG
+	help
+	  For a diagnostic build, log the early PM1/GPE and power context,
+	  and sample PM1 again before FADT SCI setup. No wake masks or sleep
+	  policy are changed. Leave disabled on normal builds.
