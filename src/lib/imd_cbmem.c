@@ -80,6 +80,8 @@ void cbmem_initialize_empty_id_size(u32 id, u64 size)
 
 	/* Complete migration to CBMEM. */
 	cbmem_run_init_hooks(no_recovery);
+	if (CONFIG(X99Z_V500_CBMEM_HANDOFF_TRACE) && ENV_SEPARATE_ROMSTAGE)
+		printk(BIOS_INFO, "DRS CBMEM init hooks returned\n");
 
 	cbmem_initialized = 1;
 }
