@@ -1,0 +1,219 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+#include <commonlib/helpers.h>
+#include "sppr_lab.h"
+
+/* JESD79-4C 3.4.1 and 4.33.1: tMOD, four MR0 guards, ACT/tRCD,
+ * WR qualification (WL + 4nCK + tWR), PRE and recognition, soft exit/tMOD.
+ * No MR bit encoding, guard values or IOSAV MMIO are supplied here.
+ */
+#define SPPR_TMOD_PS 15000u
+#define SPPR_TMOD_CK 24u
+#define SPPR_RECOGNITION_PS 20000u
+#define SPPR_SELECT_CK 4u
+_Static_assert(SPPR_STEP_COUNT < 32, "sPPR report uses a 32 bit step bitmap");
+
+static int hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+bool hswep_sppr_lab_parse(const char *args, size_t count, struct hswep_sppr_request *out)
+{
+	unsigned int v[HSWEP_SPPR_LAB_ARG_LEN];
+
+	if (!args || !out || count != ARRAY_SIZE(v))
+		return false;
+	for (unsigned int i = 0; i < ARRAY_SIZE(v); i++) {
+		const int nibble = hex_nibble(args[i]);
+
+		if (nibble < 0)
+			return false;
+		v[i] = nibble;
+	}
+	*out = (struct hswep_sppr_request) {
+		.address = { .channel = v[0], .slot = v[1], .dimm_rank = v[2],
+			     .bank_group = v[3], .bank = v[4],
+			     .row = (v[5] << 12) | (v[6] << 8) | (v[7] << 4) | v[8] },
+		.device = (v[9] << 4) | v[10],
+	};
+	return true;
+}
+
+const char *hswep_sppr_step_name(enum hswep_sppr_step step)
+{
+	static const char *const names[SPPR_STEP_COUNT] = {
+		[SPPR_CLAIM] = "claim", [SPPR_SNAPSHOT] = "snapshot",
+		[SPPR_PREPARE] = "prepare-rank", [SPPR_ENTER] = "enter-soft",
+		[SPPR_WAIT_ENTRY] = "tMOD", [SPPR_GUARD_0] = "guard0",
+		[SPPR_WAIT_GUARD_0] = "tMOD", [SPPR_GUARD_1] = "guard1",
+		[SPPR_WAIT_GUARD_1] = "tMOD", [SPPR_GUARD_2] = "guard2",
+		[SPPR_WAIT_GUARD_2] = "tMOD", [SPPR_GUARD_3] = "guard3",
+		[SPPR_WAIT_GUARD_3] = "tMOD", [SPPR_ACT_ONE] = "qualified-act",
+		[SPPR_WAIT_RCD] = "tRCD", [SPPR_SELECT_WR] = "qualified-wr-all-dq",
+		[SPPR_WAIT_WR] = "WL+4+tWR", [SPPR_PRE] = "precharge",
+		[SPPR_WAIT_PRE] = "recognition", [SPPR_EXIT] = "exit-soft",
+		[SPPR_WAIT_EXIT] = "tMOD", [SPPR_RESTORE] = "restore",
+		[SPPR_RELEASE] = "release", [SPPR_RECOVER_IDLE] = "recover-proven-idle",
+	};
+
+	return (unsigned int)step < ARRAY_SIZE(names) ? names[step] : "none";
+}
+
+const char *hswep_sppr_lab_outcome_name(enum hswep_sppr_lab_outcome outcome)
+{
+	switch (outcome) {
+	case SPPR_LAB_BLOCKED:
+		return "blocked";
+	case SPPR_LAB_REFUSED_UNCHANGED:
+		return "refused-no-state-change";
+	case SPPR_LAB_SEQUENCE_CONFIRMED:
+		return "sequence-confirmed-effect-unverified";
+	case SPPR_LAB_FAILED_RESTORED:
+		return "failed-controller-restored";
+	case SPPR_LAB_HELD:
+		return "held-state-unverified";
+	}
+	return "unknown";
+}
+
+static uint32_t ceil_clocks(uint32_t ps, uint32_t tck)
+{
+	return ps / tck + (ps % tck != 0);
+}
+
+static bool timing_valid(const struct hswep_sppr_lab_timing *timing)
+{
+	if (!timing || !timing->tck_ps || !timing->trcd_ck || !timing->wl_ck ||
+	    !timing->twr_ck || !timing->deadline_us)
+		return false;
+
+	const uint32_t tmod = MAX(SPPR_TMOD_CK, ceil_clocks(SPPR_TMOD_PS, timing->tck_ps));
+	const uint32_t recognition = ceil_clocks(SPPR_RECOGNITION_PS, timing->tck_ps);
+	const uint32_t cycles = 6 * tmod + timing->trcd_ck + timing->wl_ck + SPPR_SELECT_CK +
+		timing->twr_ck + recognition;
+
+	/* Leave time beyond mandatory waits for command issue and cleanup. The
+	 * transport, not this arithmetic bound, owns the deadline and refresh. */
+	return (uint64_t)cycles * timing->tck_ps < (uint64_t)timing->deadline_us * 1000000;
+}
+
+static uint32_t wait_clocks(enum hswep_sppr_step step, const struct hswep_sppr_lab_timing *t)
+{
+	switch (step) {
+	case SPPR_WAIT_ENTRY:
+	case SPPR_WAIT_GUARD_0:
+	case SPPR_WAIT_GUARD_1:
+	case SPPR_WAIT_GUARD_2:
+	case SPPR_WAIT_GUARD_3:
+	case SPPR_WAIT_EXIT:
+		return MAX(SPPR_TMOD_CK, ceil_clocks(SPPR_TMOD_PS, t->tck_ps));
+	case SPPR_WAIT_RCD:
+		return t->trcd_ck;
+	case SPPR_WAIT_WR:
+		return t->wl_ck + SPPR_SELECT_CK + t->twr_ck;
+	case SPPR_WAIT_PRE:
+		return ceil_clocks(SPPR_RECOGNITION_PS, t->tck_ps);
+	default:
+		return 0;
+	}
+}
+
+struct lab_run {
+	const struct hswep_sppr_request *request;
+	const struct hswep_sppr_lab_timing *timing;
+	const struct hswep_sppr_transport *transport;
+	struct hswep_sppr_lab_report *report;
+};
+
+static enum hswep_sppr_step_result perform(const struct lab_run *run, enum hswep_sppr_step step)
+{
+	const struct hswep_sppr_event event = {
+		.step = step,
+		.wait_ck = wait_clocks(step, run->timing),
+		.deadline_us = run->timing->deadline_us,
+	};
+
+	run->report->attempted |= 1u << step;
+	enum hswep_sppr_step_result rc =
+		run->transport->perform(run->transport->ctx, run->request, &event);
+
+	if (rc == SPPR_STEP_CONFIRMED)
+		run->report->confirmed |= 1u << step;
+	else if (rc != SPPR_STEP_REFUSED_UNCHANGED)
+		rc = SPPR_STEP_TIMEOUT;
+	return rc;
+}
+
+static bool cleanup(const struct lab_run *run, enum hswep_sppr_step step)
+{
+	const enum hswep_sppr_step_result rc = perform(run, step);
+
+	if (rc == SPPR_STEP_CONFIRMED)
+		return true;
+	run->report->cleanup_failed_step = step;
+	run->report->cleanup_failure = rc;
+	return false;
+}
+
+static enum hswep_sppr_lab_outcome failed(const struct lab_run *run)
+{
+	const struct hswep_sppr_lab_report *r = run->report;
+
+	if (r->failed_step == SPPR_CLAIM)
+		return r->failure == SPPR_STEP_REFUSED_UNCHANGED ?
+			SPPR_LAB_REFUSED_UNCHANGED : SPPR_LAB_HELD;
+	if (r->failed_step >= SPPR_RESTORE)
+		return SPPR_LAB_HELD; /* No retry or release after unknown cleanup. */
+
+	const bool may_be_entered = (r->confirmed & (1u << SPPR_ENTER)) ||
+		(r->failed_step == SPPR_ENTER && r->failure == SPPR_STEP_TIMEOUT);
+
+	if (may_be_entered && !(r->confirmed & (1u << SPPR_WAIT_EXIT)) &&
+	    !cleanup(run, SPPR_RECOVER_IDLE))
+		return SPPR_LAB_HELD;
+	if ((r->attempted & (1u << SPPR_PREPARE)) &&
+	    !cleanup(run, SPPR_RESTORE))
+		return SPPR_LAB_HELD;
+	return cleanup(run, SPPR_RELEASE) ?
+		SPPR_LAB_FAILED_RESTORED : SPPR_LAB_HELD;
+}
+
+struct hswep_sppr_lab_report hswep_sppr_lab_run(const struct hswep_spd_inventory *inventory,
+	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence,
+	const struct hswep_sppr_lab_timing *timing, const struct hswep_sppr_transport *transport)
+{
+	struct hswep_sppr_lab_report report = {
+		.planned = (1u << (SPPR_RELEASE + 1)) - 1,
+		.admission_blockers = hswep_sppr_plan_blockers(inventory, request, evidence),
+		.transport_unavailable = !transport || !transport->perform,
+		.timing_unqualified = !timing_valid(timing),
+		.outcome = SPPR_LAB_BLOCKED,
+		.failed_step = SPPR_STEP_COUNT,
+		.cleanup_failed_step = SPPR_STEP_COUNT,
+	};
+	const struct lab_run run = {
+		.request = request, .timing = timing, .transport = transport, .report = &report,
+	};
+
+	if (report.admission_blockers || report.transport_unavailable || report.timing_unqualified)
+		return report;
+	for (enum hswep_sppr_step step = SPPR_CLAIM; step <= SPPR_RELEASE; step++) {
+		enum hswep_sppr_step_result rc = perform(&run, step);
+
+		if (rc == SPPR_STEP_CONFIRMED)
+			continue;
+		report.failed_step = step;
+		report.failure = rc;
+		report.outcome = failed(&run);
+		return report;
+	}
+	report.outcome = SPPR_LAB_SEQUENCE_CONFIRMED;
+	return report;
+}
