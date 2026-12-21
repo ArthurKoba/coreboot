@@ -1,0 +1,77 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+#ifndef NORTHBRIDGE_INTEL_HASWELL_EP_SPPR_LAB_H
+#define NORTHBRIDGE_INTEL_HASWELL_EP_SPPR_LAB_H
+
+#include "sppr_policy.h"
+
+#define HSWEP_SPPR_LAB_ARG_LEN 11
+
+enum hswep_sppr_step {
+	SPPR_CLAIM, SPPR_SNAPSHOT, SPPR_PREPARE, SPPR_ENTER, SPPR_WAIT_ENTRY,
+	SPPR_GUARD_0, SPPR_WAIT_GUARD_0, SPPR_GUARD_1, SPPR_WAIT_GUARD_1,
+	SPPR_GUARD_2, SPPR_WAIT_GUARD_2, SPPR_GUARD_3, SPPR_WAIT_GUARD_3,
+	SPPR_ACT_ONE, SPPR_WAIT_RCD, SPPR_SELECT_WR, SPPR_WAIT_WR, SPPR_PRE,
+	SPPR_WAIT_PRE, SPPR_EXIT, SPPR_WAIT_EXIT, SPPR_RESTORE, SPPR_RELEASE,
+	SPPR_RECOVER_IDLE, SPPR_STEP_COUNT,
+};
+
+enum hswep_sppr_step_result {
+	SPPR_STEP_CONFIRMED, SPPR_STEP_REFUSED_UNCHANGED, SPPR_STEP_TIMEOUT,
+};
+
+enum hswep_sppr_lab_outcome {
+	SPPR_LAB_BLOCKED, SPPR_LAB_REFUSED_UNCHANGED, SPPR_LAB_SEQUENCE_CONFIRMED,
+	SPPR_LAB_FAILED_RESTORED, SPPR_LAB_HELD,
+};
+
+struct hswep_sppr_lab_timing {
+	uint32_t tck_ps;	/* Qualified operating clock, not the SPD minimum. */
+	uint16_t trcd_ck, wl_ck, twr_ck;
+	uint32_t deadline_us;	/* Qualified total transaction budget, including cleanup. */
+};
+
+struct hswep_sppr_event {
+	enum hswep_sppr_step step;
+	uint32_t wait_ck;
+	uint32_t deadline_us;
+};
+
+struct hswep_sppr_lab_report {
+	uint32_t planned, attempted, confirmed;
+	unsigned int admission_blockers;
+	bool transport_unavailable, timing_unqualified;
+	enum hswep_sppr_lab_outcome outcome;
+	enum hswep_sppr_step failed_step, cleanup_failed_step;
+	enum hswep_sppr_step_result failure, cleanup_failure;
+};
+
+/*
+ * No native backend implements this contract. The lab UART never supplies one.
+ * A qualified backend would need to track a single monotonic deadline from
+ * CLAIM (reserve time for cleanup), an exclusive controller and an expendable
+ * target rank. An untrustworthy/unknown outcome is TIMEOUT, not REFUSED.
+ *
+ * CLAIM/SNAPSHOT do not change DRAM state. PREPARE consumes the snapshot, qualifies the
+ * selected rank, establishes precharged banks, ordinary soft-mode entry
+ * prerequisites and bounded refresh ownership. ENTER/EXIT preserve the
+ * proven MR4 baseline; GUARD owns the four ordered MR0 writes. ACT_ONE and
+ * SELECT_WR must independently prove address and all ECC/DQ at the device.
+ * RECOVER_IDLE must prove normal command state without blindly reissuing
+ * a command. RESTORE returns the entire saved controller/refresh state.
+ * RELEASE must not run after an unconfirmed restore.
+ */
+struct hswep_sppr_transport {
+	void *ctx;
+	enum hswep_sppr_step_result (*perform)(void *ctx,
+		const struct hswep_sppr_request *request, const struct hswep_sppr_event *event);
+};
+
+bool hswep_sppr_lab_parse(const char *args, size_t count, struct hswep_sppr_request *out);
+const char *hswep_sppr_step_name(enum hswep_sppr_step step);
+const char *hswep_sppr_lab_outcome_name(enum hswep_sppr_lab_outcome outcome);
+struct hswep_sppr_lab_report hswep_sppr_lab_run(const struct hswep_spd_inventory *inventory,
+	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence,
+	const struct hswep_sppr_lab_timing *timing, const struct hswep_sppr_transport *transport);
+
+#endif

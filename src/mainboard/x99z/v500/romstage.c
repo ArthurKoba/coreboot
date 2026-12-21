@@ -21,6 +21,9 @@
 #include <northbridge/intel/haswell_ep/early_fabric.h>
 #include <northbridge/intel/haswell_ep/imc_smbus.h>
 #include <northbridge/intel/haswell_ep/training_debug.h>
+#if CONFIG(X99Z_V500_SPPR_LAB)
+#include <northbridge/intel/haswell_ep/sppr_lab.h>
+#endif
 #include <northbridge/intel/haswell_ep/memory_map.h>
 #include <southbridge/intel/common/pmbase.h>
 #include <southbridge/intel/common/pmutil.h>
@@ -781,6 +784,35 @@ static void lab_trace_capture_report(void)
 	printk(BIOS_INFO, "TRACE CAPTURE END %u\n", boot_trace.count);
 }
 
+#if CONFIG(X99Z_V500_SPPR_LAB)
+static void lab_sppr_preview(const char *args, unsigned int count)
+{
+	struct hswep_sppr_request request;
+
+	if (!hswep_sppr_lab_parse(args, count, &request)) {
+		printk(BIOS_INFO, "SPPR1 ERR expected Pcsrbbrrrrdd (11 hex digits)\n");
+		return;
+	}
+
+	/* Do not provide transport, timing or physical-route evidence. This
+	 * monitor command can only show a plan from the cached SPD inventory. */
+	const struct hswep_sppr_lab_report report =
+		hswep_sppr_lab_run(hswep_spd_inventory(), &request, NULL, NULL, NULL);
+
+	printk(BIOS_INFO, "SPPR1 CH%u slot=%u rank=%u BG=%u BA=%u row=%04x device=%u status=%s\n",
+	       request.address.channel, request.address.slot, request.address.dimm_rank,
+	       request.address.bank_group, request.address.bank, request.address.row,
+	       request.device, hswep_sppr_lab_outcome_name(report.outcome));
+	printk(BIOS_INFO, "SPPR1 planned=%06x attempted=%06x confirmed=%06x admission=%02x "
+	       "ACT=unverified ECC-DQ=unverified native-transport=absent timing=unqualified\n",
+	       report.planned, report.attempted, report.confirmed, report.admission_blockers);
+	printk(BIOS_INFO, "SPPR1 planned order:");
+	for (enum hswep_sppr_step step = SPPR_CLAIM; step <= SPPR_RELEASE; step++)
+		printk(BIOS_INFO, " %s", hswep_sppr_step_name(step));
+	printk(BIOS_INFO, "\n");
+}
+#endif
+
 void mainboard_romstage_entry(void)
 {
 	static const char prefix[] = "!DRS:";
@@ -847,7 +879,8 @@ void mainboard_romstage_entry(void)
 			    ch != 'j' && ch != 'e' && ch != 'k' && ch != 'l' && ch != 'v' &&
 			    ch != 'g' && ch != 'u' && ch != 'a' &&
 			    ch != 'A' && ch != 'H' && ch != 'G' && ch != 'K' &&
-			    ch != 'N' && ch != 'T' && ch != 'V' && ch != 'Z') {
+			    ch != 'N' && ch != 'T' && ch != 'V' && ch != 'Z' &&
+			    !(CONFIG(X99Z_V500_SPPR_LAB) && ch == 'P')) {
 				pos = 0;
 				rejected++;
 				continue;
@@ -858,7 +891,8 @@ void mainboard_romstage_entry(void)
 			continue;
 		}
 		if ((command == 't' || command == 'd' || command == 'e' ||
-		     command == 'l' || command == 'g') && ch != '\n') {
+		     command == 'l' || command == 'g' ||
+		     (CONFIG(X99Z_V500_SPPR_LAB) && command == 'P')) && ch != '\n') {
 			if (arg_len == (command == 't' ? HSWEP_TRACE_ARG_LEN : sizeof(args))) {
 				pos = 0;
 				rejected++;
@@ -875,6 +909,11 @@ void mainboard_romstage_entry(void)
 		pos = 0;
 
 		switch (command) {
+#if CONFIG(X99Z_V500_SPPR_LAB)
+		case 'P':
+			lab_sppr_preview(args, arg_len);
+			break;
+#endif
 		case 'd': {
 			struct hswep_smbus_io io;
 			char reply[SPD_REPLY_SIZE];
@@ -931,6 +970,8 @@ void mainboard_romstage_entry(void)
 				printk(BIOS_INFO, "TRACE ERR length\n");
 			break;
 		case '?':
+			if (CONFIG(X99Z_V500_SPPR_LAB))
+				printk(BIOS_INFO, "LAB sPPR plan only: !DRS:Pcsrbbrrrrdd followed by LF\n");
 			printk(BIOS_INFO, "LAB commands: !DRS:p ping; i IMC; a decoder status; N finish training; T CPU DRAM test; V three windows; Z row aliases; H sparse physical test; A full physical test; G initialize ECC and boot; K full test and boot; s SPD; d SPD service; r route; m PM; b arm button test; o direct S5; w direct S5 without PCIe wake; n S5 with SIO preparation; R board reset; F full reset; 8 POST80; 9 POST90; q halt (LF)\n");
 			break;
 		case 'p':

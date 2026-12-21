@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <commonlib/helpers.h>
-#include <northbridge/intel/haswell_ep/sppr_policy.h>
+#include <northbridge/intel/haswell_ep/sppr_lab.h>
 #include <string.h>
 #include <tests/test.h>
 
@@ -170,6 +170,205 @@ static void test_synthetic_act_and_ecc_dq_remain_independent(void **state)
 	assert_int_equal(hswep_sppr_plan_blockers(&inventory, &ch3_rank1, &evidence), 0);
 }
 
+struct lab_mock {
+	struct hswep_sppr_event event[SPPR_STEP_COUNT];
+	enum hswep_sppr_step_result result[SPPR_STEP_COUNT];
+	unsigned int count;
+};
+
+static const struct hswep_sppr_lab_timing lab_timing = {
+	.tck_ps = 938, .trcd_ck = 14, .wl_ck = 12, .twr_ck = 16, .deadline_us = 5,
+};
+
+static struct hswep_sppr_evidence lab_fixture(void)
+{
+	synthetic_spd(source[1], 0x11, 0x60, 2);
+	build_inventory(NULL, source[1]);
+	return (struct hswep_sppr_evidence) {
+		.inventory = &inventory, .spd = source[1], .spd_size = sizeof(source[1]),
+		.target = ch3_rank1, .die_profile_verified = true,
+		.single_act_verified = true, .ecc_dq_verified = true,
+	};
+}
+
+static enum hswep_sppr_step_result lab_mock_step(void *ctx,
+	const struct hswep_sppr_request *request, const struct hswep_sppr_event *event)
+{
+	struct lab_mock *mock = ctx;
+
+	assert_int_equal(request->address.row, 0xc123);
+	assert_int_equal(request->address.dimm_rank, 1);
+	assert_int_equal(request->device, 17);
+	assert_true(mock->count < ARRAY_SIZE(mock->event));
+	mock->event[mock->count++] = *event;
+	return mock->result[event->step];
+}
+
+static struct hswep_sppr_lab_report lab_run(struct lab_mock *mock,
+	const struct hswep_sppr_evidence *evidence, const struct hswep_sppr_lab_timing *timing)
+{
+	const struct hswep_sppr_transport transport = {
+		.ctx = mock, .perform = lab_mock_step,
+	};
+
+	return hswep_sppr_lab_run(&inventory, &ch3_rank1, evidence, timing, &transport);
+}
+
+static void test_lab_parse_is_strict(void **state)
+{
+	struct hswep_sppr_request req;
+
+	assert_true(hswep_sppr_lab_parse("30121c12311", HSWEP_SPPR_LAB_ARG_LEN, &req));
+	assert_int_equal(req.address.channel, 3);
+	assert_int_equal(req.address.slot, 0);
+	assert_int_equal(req.address.dimm_rank, 1);
+	assert_int_equal(req.address.bank_group, 2);
+	assert_int_equal(req.address.bank, 1);
+	assert_int_equal(req.address.row, 0xc123);
+	assert_int_equal(req.device, 17);
+	assert_false(hswep_sppr_lab_parse("30121c1231", HSWEP_SPPR_LAB_ARG_LEN - 1, &req));
+	assert_false(hswep_sppr_lab_parse("30121x12311", HSWEP_SPPR_LAB_ARG_LEN, &req));
+	assert_int_equal(req.address.row, 0xc123);
+}
+
+static void test_lab_no_transport_or_proof_means_zero_steps(void **state)
+{
+	struct hswep_sppr_evidence evidence = lab_fixture();
+	struct lab_mock mock = { 0 };
+	struct hswep_sppr_lab_report report =
+		hswep_sppr_lab_run(&inventory, &ch3_rank1, &evidence, &lab_timing, NULL);
+
+	assert_int_equal(report.outcome, SPPR_LAB_BLOCKED);
+	assert_true(report.transport_unavailable);
+	assert_int_equal(report.attempted, 0);
+	assert_int_equal(report.confirmed, 0);
+	assert_true(report.planned & (1u << SPPR_SELECT_WR));
+
+	evidence.single_act_verified = false;
+	evidence.ecc_dq_verified = false;
+	report = lab_run(&mock, &evidence, &lab_timing);
+	assert_int_equal(report.outcome, SPPR_LAB_BLOCKED);
+	assert_int_equal(report.admission_blockers, HSWEP_SPPR_PLAN_ACT_UNVERIFIED |
+			 HSWEP_SPPR_PLAN_ECC_DQ_UNVERIFIED);
+	assert_int_equal(mock.count, 0);
+}
+
+static void test_lab_guards_waits_and_exit_order(void **state)
+{
+	const struct hswep_sppr_evidence evidence = lab_fixture();
+	struct lab_mock mock = { 0 };
+	const struct hswep_sppr_lab_report report = lab_run(&mock, &evidence, &lab_timing);
+	const struct {
+		enum hswep_sppr_step step;
+		unsigned int cycles;
+	} expected[] = {
+		{ SPPR_CLAIM, 0 }, { SPPR_SNAPSHOT, 0 }, { SPPR_PREPARE, 0 },
+		{ SPPR_ENTER, 0 }, { SPPR_WAIT_ENTRY, 24 },
+		{ SPPR_GUARD_0, 0 }, { SPPR_WAIT_GUARD_0, 24 },
+		{ SPPR_GUARD_1, 0 }, { SPPR_WAIT_GUARD_1, 24 },
+		{ SPPR_GUARD_2, 0 }, { SPPR_WAIT_GUARD_2, 24 },
+		{ SPPR_GUARD_3, 0 }, { SPPR_WAIT_GUARD_3, 24 },
+		{ SPPR_ACT_ONE, 0 }, { SPPR_WAIT_RCD, 14 },
+		{ SPPR_SELECT_WR, 0 }, { SPPR_WAIT_WR, 32 },
+		{ SPPR_PRE, 0 }, { SPPR_WAIT_PRE, 22 },
+		{ SPPR_EXIT, 0 }, { SPPR_WAIT_EXIT, 24 },
+		{ SPPR_RESTORE, 0 }, { SPPR_RELEASE, 0 },
+	};
+
+	assert_int_equal(mock.count, ARRAY_SIZE(expected));
+	for (unsigned int i = 0; i < ARRAY_SIZE(expected); i++) {
+		assert_int_equal(mock.event[i].step, expected[i].step);
+		assert_int_equal(mock.event[i].wait_ck, expected[i].cycles);
+		assert_int_equal(mock.event[i].deadline_us, lab_timing.deadline_us);
+	}
+	assert_int_equal(report.outcome, SPPR_LAB_SEQUENCE_CONFIRMED);
+	assert_string_equal(hswep_sppr_lab_outcome_name(report.outcome),
+			    "sequence-confirmed-effect-unverified");
+	assert_int_equal(report.confirmed, report.planned);
+	assert_int_equal(report.failed_step, SPPR_STEP_COUNT);
+}
+
+static void test_lab_unqualified_timing_refused_early(void **state)
+{
+	const struct hswep_sppr_evidence evidence = lab_fixture();
+	struct lab_mock mock = { 0 };
+	struct hswep_sppr_lab_timing timing = lab_timing;
+
+	timing.wl_ck = 0;
+	struct hswep_sppr_lab_report report = lab_run(&mock, &evidence, &timing);
+
+	assert_true(report.timing_unqualified);
+	assert_int_equal(mock.count, 0);
+	timing = lab_timing;
+	timing.deadline_us = 1;
+	timing.trcd_ck = 2000;
+	report = lab_run(&mock, &evidence, &timing);
+	assert_true(report.timing_unqualified);
+	assert_int_equal(mock.count, 0);
+}
+
+static void test_lab_claim_and_prepare_refusal(void **state)
+{
+	const struct hswep_sppr_evidence evidence = lab_fixture();
+	struct lab_mock mock = { .result[SPPR_CLAIM] = SPPR_STEP_REFUSED_UNCHANGED };
+	struct hswep_sppr_lab_report r = lab_run(&mock, &evidence, &lab_timing);
+
+	assert_int_equal(r.outcome, SPPR_LAB_REFUSED_UNCHANGED);
+	assert_int_equal(mock.count, 1);
+	assert_int_equal(r.confirmed, 0);
+
+	mock = (struct lab_mock){ .result[SPPR_PREPARE] = SPPR_STEP_REFUSED_UNCHANGED };
+	r = lab_run(&mock, &evidence, &lab_timing);
+	assert_int_equal(r.failed_step, SPPR_PREPARE);
+	assert_int_equal(r.outcome, SPPR_LAB_FAILED_RESTORED);
+	assert_int_equal(mock.count, 5);
+	assert_int_equal(mock.event[3].step, SPPR_RESTORE);
+	assert_int_equal(mock.event[4].step, SPPR_RELEASE);
+	assert_false(r.attempted & (1u << SPPR_ENTER));
+}
+
+static void test_lab_timeout_recovery_precedes_restore(void **state)
+{
+	const struct hswep_sppr_evidence evidence = lab_fixture();
+	const enum hswep_sppr_step timeouts[] = { SPPR_ENTER, SPPR_ACT_ONE, SPPR_WAIT_EXIT };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(timeouts); i++) {
+		struct lab_mock mock = { 0 };
+
+		mock.result[timeouts[i]] = SPPR_STEP_TIMEOUT;
+		const struct hswep_sppr_lab_report r = lab_run(&mock, &evidence, &lab_timing);
+
+		assert_int_equal(r.outcome, SPPR_LAB_FAILED_RESTORED);
+		assert_int_equal(r.failed_step, timeouts[i]);
+		assert_int_equal(r.failure, SPPR_STEP_TIMEOUT);
+		assert_false(r.confirmed & (1u << timeouts[i]));
+		assert_int_equal(mock.event[mock.count - 3].step, SPPR_RECOVER_IDLE);
+		assert_int_equal(mock.event[mock.count - 2].step, SPPR_RESTORE);
+		assert_int_equal(mock.event[mock.count - 1].step, SPPR_RELEASE);
+	}
+}
+
+static void test_lab_no_release_after_unknown_recovery_or_restore(void **state)
+{
+	const struct hswep_sppr_evidence evidence = lab_fixture();
+	const enum hswep_sppr_step cleanup[] = { SPPR_RECOVER_IDLE, SPPR_RESTORE };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cleanup); i++) {
+		struct lab_mock mock = { .result[SPPR_ACT_ONE] = SPPR_STEP_TIMEOUT };
+
+		mock.result[cleanup[i]] = SPPR_STEP_TIMEOUT;
+		const struct hswep_sppr_lab_report r = lab_run(&mock, &evidence, &lab_timing);
+
+		assert_int_equal(r.outcome, SPPR_LAB_HELD);
+		assert_int_equal(r.failed_step, SPPR_ACT_ONE);
+		assert_int_equal(r.cleanup_failed_step, cleanup[i]);
+		assert_int_equal(r.cleanup_failure, SPPR_STEP_TIMEOUT);
+		assert_false(r.attempted & (1u << SPPR_SELECT_WR));
+		assert_false(r.attempted & (1u << SPPR_RELEASE));
+		assert_int_equal(mock.event[mock.count - 1].step, cleanup[i]);
+	}
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -177,6 +376,13 @@ int main(void)
 		cmocka_unit_test(test_synthetic_unknown_vs_unsupported_spd),
 		cmocka_unit_test(test_synthetic_geometry_and_slot_binding),
 		cmocka_unit_test(test_synthetic_act_and_ecc_dq_remain_independent),
+		cmocka_unit_test(test_lab_parse_is_strict),
+		cmocka_unit_test(test_lab_no_transport_or_proof_means_zero_steps),
+		cmocka_unit_test(test_lab_guards_waits_and_exit_order),
+		cmocka_unit_test(test_lab_unqualified_timing_refused_early),
+		cmocka_unit_test(test_lab_claim_and_prepare_refusal),
+		cmocka_unit_test(test_lab_timeout_recovery_precedes_restore),
+		cmocka_unit_test(test_lab_no_release_after_unknown_recovery_or_restore),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);

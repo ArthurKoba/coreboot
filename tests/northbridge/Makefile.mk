@@ -34,6 +34,7 @@ haswell-ep-sppr-policy-test-stage := romstage
 tests-y += haswell-ep-sppr-pipeline-test
 haswell-ep-sppr-pipeline-test-srcs += tests/northbridge/haswell-ep-sppr-pipeline-test.c
 haswell-ep-sppr-pipeline-test-srcs += src/northbridge/intel/haswell_ep/sppr_policy.c
+haswell-ep-sppr-pipeline-test-srcs += src/northbridge/intel/haswell_ep/sppr_lab.c
 haswell-ep-sppr-pipeline-test-srcs += src/northbridge/intel/haswell_ep/sppr_fields.c
 haswell-ep-sppr-pipeline-test-srcs += src/northbridge/intel/haswell_ep/raminit.c
 haswell-ep-sppr-pipeline-test-srcs += src/mainboard/x99z/v500/memory.c
