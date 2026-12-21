@@ -19,6 +19,19 @@ static bool sppr_preview_token(const char *text)
 	return text[12] == '\0';
 }
 
+bool hswep_early_diag_cached_spd_request(const char *text, unsigned int *ch, unsigned int *slot)
+{
+	static const char prefix[] = "spd-cached ";
+	const size_t pos = sizeof(prefix) - 1;
+
+	if (!text || !ch || !slot || strncmp(text, prefix, pos) || strlen(text) != pos + 2 ||
+	    text[pos] < '0' || text[pos] > '3' || text[pos + 1] < '0' || text[pos + 1] > '2')
+		return false;
+	*ch = text[pos] - '0';
+	*slot = text[pos + 1] - '0';
+	return true;
+}
+
 bool hswep_early_diag_dry_request(const char *text, unsigned int *scenario)
 {
 	const unsigned int prefix = sizeof(HSWEP_DIAG_SPPR_DRY_PREFIX) - 1;
@@ -62,9 +75,11 @@ static enum hswep_early_diag_command parse_command(const char *text)
 	};
 	if (text[0] == 'P')
 		return sppr_preview_token(text) ? HSWEP_DIAG_SPPR_PLAN : HSWEP_DIAG_INVALID;
-	unsigned int scenario;
+	unsigned int scenario, ch, slot;
 	if (hswep_early_diag_dry_request(text, &scenario))
 		return HSWEP_DIAG_SPPR_DRY;
+	if (hswep_early_diag_cached_spd_request(text, &ch, &slot))
+		return HSWEP_DIAG_SPD_CACHED;
 	for (unsigned int i = 0; i < ARRAY_SIZE(commands); i++)
 		if (!strcmp(text, commands[i].text))
 			return commands[i].command;

@@ -36,8 +36,10 @@ static void help(void)
 		       "ddr-trace-on ddr-trace-off\n");
 	if (CONFIG(X99Z_V500_SPPR_LAB))
 		printk(BIOS_INFO, "EARLY DIAG Pcsrbbrrrrdd: read-only plan, no repair\n");
-	if (CONFIG(X99Z_V500_SPPR_DRY_RUN))
+	if (CONFIG(X99Z_V500_SPPR_DRY_RUN)) {
 		printk(BIOS_INFO, "EARLY DIAG sppr-dry csrbbrrrrdd [0-2]: simulation only\n");
+		printk(BIOS_INFO, "EARLY DIAG spd-cached CS: read-only cached SPD, channel and slot\n");
+	}
 	printk(BIOS_INFO, "step: memory, ECC, then CBMEM; continue/exit: finish and boot\n");
 }
 
@@ -198,6 +200,21 @@ static void sppr_dry(const struct early_menu *menu)
 #endif
 }
 
+static void spd_cached(const struct early_menu *menu)
+{
+#if CONFIG(X99Z_V500_SPPR_DRY_RUN)
+	unsigned int ch, slot;
+
+	if (hswep_early_diag_cached_spd_request(menu->input.data, &ch, &slot) &&
+	    hswep_early_diag_spd_cached(ch, slot))
+		return;
+	printk(BIOS_INFO, "SPD-CACHED unavailable: requires mapped memory and a complete cached DIMM\n");
+#else
+	(void)menu;
+	printk(BIOS_INFO, "EARLY DIAG cached SPD not built\n");
+#endif
+}
+
 static void dispatch(struct early_menu *menu, enum hswep_early_diag_command command)
 {
 	switch (command) {
@@ -234,6 +251,9 @@ static void dispatch(struct early_menu *menu, enum hswep_early_diag_command comm
 		break;
 	case HSWEP_DIAG_SPPR_DRY:
 		sppr_dry(menu);
+		break;
+	case HSWEP_DIAG_SPD_CACHED:
+		spd_cached(menu);
 		break;
 	case HSWEP_DIAG_PCU:
 	case HSWEP_DIAG_IMC:

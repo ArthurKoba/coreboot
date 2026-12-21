@@ -989,6 +989,79 @@ enum hswep_early_diag_stage hswep_early_diag_current(void)
 	return early_stage;
 }
 
+#if CONFIG(X99Z_V500_SPPR_DRY_RUN)
+static const struct hswep_spd_endpoint *cached_spd_slot(unsigned int ch, unsigned int slot,
+	unsigned int *segment, unsigned int *address)
+{
+	struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL];
+
+	if (ch >= HSWEP_CHANNELS || slot >= HSWEP_SLOTS_PER_CHANNEL ||
+	    !mainboard_get_dimm_slots(&inventory, slots) || slots[ch][slot].state != HSWEP_SLOT_POPULATED ||
+	    !slots[ch][slot].dimm)
+		return NULL;
+	for (unsigned int seg = 0; seg < ARRAY_SIZE(inventory.endpoint); seg++)
+		for (unsigned int sa = 0; sa < ARRAY_SIZE(inventory.endpoint[seg]); sa++) {
+			const struct hswep_spd_endpoint *ep = &inventory.endpoint[seg][sa];
+			if (&ep->dimm == slots[ch][slot].dimm && ep->result == HSWEP_SMBUS_OK &&
+			    ep->valid && ep->geometry_valid && ep->timing_status == SPD_STATUS_OK) {
+				*segment = seg;
+				*address = 0x50 + sa;
+				return ep;
+			}
+		}
+	return NULL;
+}
+
+static void report_cached_geometry(const struct hswep_spd_endpoint *ep,
+	unsigned int seg, unsigned int addr, uint16_t crc)
+{
+	printk(BIOS_INFO,
+	       "DDR4 geometry %u:%02x rows=%u columns=%u BA=%u BG=%u DIMMMTR candidate=%08x rankmask=%02x\n",
+	       seg, addr, ep->dimm.row_bits, ep->dimm.column_bits, ep->dimm.bank_address_bits,
+	       ep->dimm.bank_group_bits, ep->geometry.mtr, ep->geometry.rank_mask);
+	printk(BIOS_INFO, "DDR4 SPD %u:%02x type=%02x size=%u MiB ranks=%u ECC=%u part=%.20s\n",
+	       seg, addr, ep->dimm.dimm_type, ep->dimm.size_mb, ep->dimm.ranks,
+	       ep->dimm.ecc_extension, ep->dimm.part_number);
+	printk(BIOS_INFO, "DDR4 SPD 512-byte CRC16=%04x\n", crc);
+}
+
+static void report_cached_spd(const struct hswep_spd_endpoint *ep, uint16_t crc)
+{
+	static const char hex[] = "0123456789abcdef";
+	enum { CHUNK = 32 };
+	char line[2 * CHUNK + 1] = { 0 };
+
+	_Static_assert(sizeof(ep->raw) == 512, "cached DDR4 SPD reports exactly 512 bytes");
+	for (unsigned int off = 0; off < sizeof(ep->raw); off += CHUNK) {
+		for (unsigned int i = 0; i < CHUNK; i++) {
+			const uint8_t byte = ep->raw[off + i];
+			line[2 * i] = hex[byte >> 4];
+			line[2 * i + 1] = hex[byte & 0xf];
+		}
+		printk(BIOS_INFO, "SPD-CACHED off=%03x data=%s\n", off, line);
+	}
+	printk(BIOS_INFO, "SPD-CACHED END crc16=%04x\n", crc);
+}
+
+bool hswep_early_diag_spd_cached(unsigned int ch, unsigned int slot)
+{
+	unsigned int seg, addr;
+
+	/* MAP_DONE requires the verified, complete current boot SPD scan and training. */
+	if (map_state != MAP_DONE || early_stage < HSWEP_DIAG_ECC || early_stage >= HSWEP_DIAG_FAILED)
+		return false;
+	const struct hswep_spd_endpoint *ep = cached_spd_slot(ch, slot, &seg, &addr);
+	if (!ep)
+		return false;
+	const uint16_t crc = ddr_crc16(ep->raw, sizeof(ep->raw));
+	report_cached_geometry(ep, seg, addr, crc);
+	printk(BIOS_INFO, "SPD-CACHED CH%u slot=%u endpoint=%u:%02x bytes=%zu crc16=%04x\n",
+	       ch, slot, seg, addr, sizeof(ep->raw), crc);
+	report_cached_spd(ep, crc);
+	return true;
+}
+#endif
+
 bool hswep_early_diag_sppr_window_open(void)
 {
 	return hswep_early_diag_sppr_in_window(early_stage, map_state == MAP_DONE, cbmem_online());

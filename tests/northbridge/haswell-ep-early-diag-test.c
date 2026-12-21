@@ -107,6 +107,26 @@ static void test_entry_token(void **state)
 	assert_false(hswep_early_diag_entry_suffix("IAG", 3));
 }
 
+static void test_cached_spd_uses_one_channel_and_slot(void **state)
+{
+	(void)state;
+	struct hswep_early_diag_line line = { 0 };
+	enum hswep_early_diag_command command;
+	unsigned int ch = 9, slot = 9;
+
+	assert_int_equal(feed(&line, "spd-cached 30\r\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_SPD_CACHED);
+	assert_true(hswep_early_diag_cached_spd_request(line.data, &ch, &slot));
+	assert_int_equal(ch, 3);
+	assert_int_equal(slot, 0);
+	assert_int_equal(feed(&line, "spd-cached 301\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+	assert_false(hswep_early_diag_cached_spd_request("spd-cached 40", &ch, &slot));
+	assert_false(hswep_early_diag_cached_spd_request("spd-cached 33", &ch, &slot));
+	assert_int_equal(ch, 3);
+	assert_int_equal(slot, 0);
+}
+
 static void test_sppr_preview_syntax(void **state)
 {
 	(void)state;
@@ -171,6 +191,7 @@ int main(void)
 {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_entry_token),
+		cmocka_unit_test(test_cached_spd_uses_one_channel_and_slot),
 		cmocka_unit_test(test_sppr_preview_syntax),
 		cmocka_unit_test(test_sppr_window_before_ecc),
 		cmocka_unit_test(test_uart_rx_summary),
