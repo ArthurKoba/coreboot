@@ -780,20 +780,31 @@ static void mcache_to_cbmem(const struct cbfs_boot_device *cbd, u32 cbmem_id)
 	if (!cbd)
 		return;
 
+	const bool trace = CONFIG(X99Z_V500_CBMEM_HANDOFF_TRACE) && ENV_SEPARATE_ROMSTAGE &&
+			   cbmem_id == CBMEM_ID_CBFS_RO_MCACHE;
 	size_t real_size = cbfs_mcache_real_size(cbd->mcache, cbd->mcache_size);
+	if (trace)
+		printk(BIOS_INFO, "DRS CBFS RO size returned\n");
 	void *cbmem_mcache = cbmem_add(cbmem_id, real_size);
+	if (trace)
+		printk(BIOS_INFO, "DRS CBFS RO allocation returned\n");
 	if (!cbmem_mcache) {
 		printk(BIOS_ERR, "Cannot allocate CBMEM mcache %#x (%#zx bytes)!\n",
 		       cbmem_id, real_size);
 		return;
 	}
 	memcpy(cbmem_mcache, cbd->mcache, real_size);
+	if (trace)
+		printk(BIOS_INFO, "DRS CBFS RO copy returned\n");
 }
 
 static void cbfs_mcache_migrate(int unused)
 {
 	mcache_to_cbmem(vboot_get_cbfs_boot_device(), CBMEM_ID_CBFS_RW_MCACHE);
-	mcache_to_cbmem(cbfs_get_boot_device(true), CBMEM_ID_CBFS_RO_MCACHE);
+	const struct cbfs_boot_device *ro = cbfs_get_boot_device(true);
+	if (CONFIG(X99Z_V500_CBMEM_HANDOFF_TRACE) && ENV_SEPARATE_ROMSTAGE)
+		printk(BIOS_INFO, "DRS CBFS RO locator returned\n");
+	mcache_to_cbmem(ro, CBMEM_ID_CBFS_RO_MCACHE);
 }
 CBMEM_CREATION_HOOK(cbfs_mcache_migrate);
 #endif

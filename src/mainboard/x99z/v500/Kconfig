@@ -29,6 +29,13 @@ config X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS
 	  offline CAPID4/CAPID5 DDRIO column predictions for the selected rate.
 	  This does not change settings or verify memory calibration.
 
+config X99Z_V500_CBMEM_HANDOFF_TRACE
+	bool "Log the romstage CBMEM handoff boundaries"
+	default n
+	help
+	  Add serial observation markers to the existing CBFS cache migration
+	  and romstage handoff. Do not change the boot policy.
+
 # The board's POST display receives port 80h through the LPC route.
 config POST_IO_PORT
 	default 0x80
