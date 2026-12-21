@@ -398,6 +398,7 @@ static struct {
 	unsigned int tag, ch, rank, flags;
 	enum hswep_wl_status status;
 	bool centering, probe;
+	uint32_t mr6_init;
 	union {
 		struct hswep_rank_probe ranks;
 		struct hswep_tx_scan scan;
@@ -434,6 +435,8 @@ bool training_debug_tx(const char *args, unsigned int length)
 		return tx.status != WL_UNSAFE;
 	}
 	if (centering) {
+		/* Cache the JEDEC command word at measurement time for the report. */
+		tx.mr6_init = eye.mr[6];
 		tx.status = hswep_measure_tx_eye(&eye.cfg, ch, rank, tx.flags, &tx.eye);
 		printk(BIOS_INFO, "TX %04x DONE %u %u\n", tag, tx.status, tx.eye.samples);
 		return tx.status != WL_UNSAFE;
@@ -447,6 +450,19 @@ reject:
 	return true;
 }
 
+static void report_tx_mr6_shadow(void)
+{
+	const uint32_t mr6 = tx.mr6_init;
+
+	/* The programmed initializer is not a DIMM register readback. */
+	if ((mr6 >> 20) != 6 || (mr6 & 0x80))
+		printk(BIOS_INFO, "TX-MR6 %04x %u %u source=unknown\n",
+		       tx.tag, tx.ch, tx.rank);
+	else
+		printk(BIOS_INFO, "TX-MR6 %04x %u %u source=jedec-init-shadow range=%u code=%u\n",
+		       tx.tag, tx.ch, tx.rank, 1 + ((mr6 >> 6) & 1), mr6 & 0x3f);
+}
+
 void training_debug_tx_report(void)
 {
 	if (tx.probe) {
@@ -458,6 +474,8 @@ void training_debug_tx_report(void)
 	}
 	if (tx.centering) {
 		const struct hswep_tx_eye *e = &tx.eye;
+
+		report_tx_mr6_shadow();
 		printk(BIOS_INFO, "TX %04x BEGIN %u %u %u %u %u %05x %05x %05x\n",
 		       tx.tag, tx.ch, tx.rank, tx.flags, tx.status, e->samples,
 		       e->valid, e->errors, e->disagreement);

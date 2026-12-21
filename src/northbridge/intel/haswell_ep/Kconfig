@@ -1,5 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+config NORTHBRIDGE_INTEL_HASWELL_EP_SPD_PPR_REPORT
+	bool "Report declared DDR4 row repair capabilities"
+	depends on NORTHBRIDGE_INTEL_HASWELL_EP
+	default n
+	help
+	  Report the modes declared by the DDR4 SPD before memory training.
+	  This does not read spare-row availability or attempt a repair.
+
 config NORTHBRIDGE_INTEL_HASWELL_EP
 	bool
 	select CPU_INTEL_HASWELL_EP

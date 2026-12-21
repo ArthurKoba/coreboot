@@ -80,6 +80,16 @@ typedef u8 spd_ddr4_raw_data[SPD_SIZE_MAX_DDR4];
 
 int spd_decode_ddr4(struct dimm_attr_ddr4_st *dimm, spd_ddr4_raw_data spd);
 
+enum ddr4_spd_ppr_capability {
+	SPD_DDR4_PPR_UNKNOWN,
+	SPD_DDR4_PPR_NOT_ADVERTISED,
+	SPD_DDR4_PPR_ADVERTISED_HARD_ONLY,
+	SPD_DDR4_PPR_ADVERTISED_SOFT,
+};
+
+/* Decode the declared capability from the base block, not spare-row state. */
+enum ddr4_spd_ppr_capability spd_ddr4_ppr_capability(const uint8_t *spd, size_t size);
+
 /* JEDEC SPD time minima, before controller-specific constraints. */
 enum ddr4_timing {
 	DDR4_TAA, DDR4_TRCD, DDR4_TRP, DDR4_TRAS, DDR4_TRC,

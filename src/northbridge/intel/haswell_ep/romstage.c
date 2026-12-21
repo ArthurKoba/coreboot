@@ -229,6 +229,21 @@ bool hswep_spd_service_io(struct hswep_smbus_io *io)
 	return !spd_controller_uncertain && io->ctx;
 }
 
+static void hswep_report_spd_ppr(unsigned int segment, unsigned int slave,
+				const uint8_t *spd, size_t size)
+{
+	static const char *const names[] = {
+		[SPD_DDR4_PPR_UNKNOWN] = "unknown",
+		[SPD_DDR4_PPR_NOT_ADVERTISED] = "not-advertised",
+		[SPD_DDR4_PPR_ADVERTISED_HARD_ONLY] = "advertised-hard-only",
+		[SPD_DDR4_PPR_ADVERTISED_SOFT] = "advertised-soft",
+	};
+
+	if (CONFIG(NORTHBRIDGE_INTEL_HASWELL_EP_SPD_PPR_REPORT))
+		printk(BIOS_INFO, "DDR4 SPD %u:%02x PPR=%s; spare rows unknown\n",
+		       segment, 0x50 + slave, names[spd_ddr4_ppr_capability(spd, size)]);
+}
+
 bool hswep_collect_spd(void)
 {
 	struct hswep_smbus_io io;
@@ -268,6 +283,7 @@ bool hswep_collect_spd(void)
 				spd_controller_uncertain = true;
 				return false;
 			}
+			hswep_report_spd_ppr(seg, sa, ep->raw, sizeof(ep->raw));
 			ep->decode_status = spd_decode_ddr4(&ep->dimm, ep->raw);
 			if (ep->decode_status != SPD_STATUS_OK) {
 				timing_error = true;

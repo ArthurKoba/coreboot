@@ -266,6 +266,28 @@ static uint32_t ddr4_spd_word(const uint8_t *p)
 	return p[0] | ((uint32_t)p[1] << 8);
 }
 
+enum ddr4_spd_ppr_capability spd_ddr4_ppr_capability(const uint8_t *spd, size_t size)
+{
+	if (!spd || size < 128 || spd[2] != SPD_MEMORY_TYPE_DDR4_SDRAM ||
+	    (spd[1] >> 4) != 1 || (spd[0] & 0x70) != 0x20 ||
+	    !(spd[0] & 0xf) || (spd[0] & 0xf) > 4)
+		return SPD_DDR4_PPR_UNKNOWN;
+	if (ddr_crc16(spd, 126) != ddr4_spd_word(spd + 126))
+		return SPD_DDR4_PPR_UNKNOWN;
+
+	/* JESD21-C Annex L, table 24: byte 9 announces optional PPR modes. */
+	switch (spd[9]) {
+	case 0x00:
+		return SPD_DDR4_PPR_NOT_ADVERTISED;
+	case 0x40:
+		return SPD_DDR4_PPR_ADVERTISED_HARD_ONLY;
+	case 0x60:
+		return SPD_DDR4_PPR_ADVERTISED_SOFT;
+	default:
+		return SPD_DDR4_PPR_UNKNOWN;
+	}
+}
+
 enum spd_status spd_decode_ddr4_timings(struct ddr4_spd_timings *out,
 				       const uint8_t spd[SPD_SIZE_MAX_DDR4])
 {

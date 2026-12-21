@@ -255,6 +255,44 @@ static void ddr4_rev10_rdimm_test(void **state)
 	assert_int_equal(spd_decode_ddr4_timings(&t, spd), SPD_STATUS_INVALID_FIELD);
 }
 
+static void ddr4_spd_ppr_capability_test(void **state)
+{
+	(void)state;
+	spd_ddr4_raw_data spd = { 0x23, 0x11, SPD_MEMORY_TYPE_DDR4_SDRAM };
+	static const struct {
+		uint8_t raw;
+		enum ddr4_spd_ppr_capability expected;
+	} cases[] = {
+		{ 0x00, SPD_DDR4_PPR_NOT_ADVERTISED },
+		{ 0x40, SPD_DDR4_PPR_ADVERTISED_HARD_ONLY },
+		{ 0x60, SPD_DDR4_PPR_ADVERTISED_SOFT },
+		{ 0x20, SPD_DDR4_PPR_UNKNOWN },
+		{ 0x61, SPD_DDR4_PPR_UNKNOWN },
+		{ 0x80, SPD_DDR4_PPR_UNKNOWN },
+		{ 0xc0, SPD_DDR4_PPR_UNKNOWN },
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		spd[9] = cases[i].raw;
+		set_base_crc(spd);
+		assert_int_equal(spd_ddr4_ppr_capability(spd, 128), cases[i].expected);
+	}
+
+	spd[9] = 0x60;
+	set_base_crc(spd);
+	assert_int_equal(spd_ddr4_ppr_capability(spd, 127), SPD_DDR4_PPR_UNKNOWN);
+	assert_int_equal(spd_ddr4_ppr_capability(NULL, 128), SPD_DDR4_PPR_UNKNOWN);
+	spd[126] ^= 1;
+	assert_int_equal(spd_ddr4_ppr_capability(spd, 128), SPD_DDR4_PPR_UNKNOWN);
+	spd[2] = SPD_MEMORY_TYPE_SDRAM_DDR3;
+	set_base_crc(spd);
+	assert_int_equal(spd_ddr4_ppr_capability(spd, 128), SPD_DDR4_PPR_UNKNOWN);
+	spd[2] = SPD_MEMORY_TYPE_DDR4_SDRAM;
+	spd[1] = 0x21;
+	set_base_crc(spd);
+	assert_int_equal(spd_ddr4_ppr_capability(spd, 128), SPD_DDR4_PPR_UNKNOWN);
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -264,6 +302,7 @@ int main(void)
 		cmocka_unit_test(ddr4_timing_failures_test),
 		cmocka_unit_test(ddr4_common_timings_test),
 		cmocka_unit_test(ddr4_high_cas_range_test),
+		cmocka_unit_test(ddr4_spd_ppr_capability_test),
 	};
 
 	return cb_run_group_tests(tests, NULL, NULL);
