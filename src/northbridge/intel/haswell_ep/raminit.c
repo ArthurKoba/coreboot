@@ -7,6 +7,7 @@
 #include <string.h>
 #include "early_fabric.h"
 #include "imc_snapshot.h"
+#include "ddr4_profile.h"
 #include "raminit_internal.h"
 #include "training_debug.h"
 
@@ -239,8 +240,6 @@ bool hswep_configure_imc_geometry(const struct hswep_imc_config *config,
 #define PCU_CLOCK_REFERENCE_MASK 0xf00u
 #define HSWEP_PCU1_ID 0x2f998086u
 
-/* Two transfers per clock at the 133 1/3 MHz reference. */
-#define HSWEP_DDR_PERIOD_PS 15000u
 
 static unsigned int mem_clock_ratio(unsigned int mts)
 {
@@ -538,7 +537,7 @@ bool hswep_program_timings(const struct hswep_imc_config *config,
 		{ HSWEP_TC_SECONDARY, HSWEP_TC_SECONDARY_MASK | 0xc0000f00 |
 			(mts == 2133 ? 0xc00000 : 0),
 			secondary | 0xc0000000 | profile | (bin->spacing << 8) },
-		{ 0x20c, 0xff, bin->recovery | (bin->command_gap << 5) },
+		{ 0x20c, 0xff, hswep_pack_timing_20c(bin->recovery, bin->command_gap) },
 		{ 0x210, ~0xffc00000u, 0x4883f },
 		{ 0x218, ~0x04000000u, 0xc2000000 | (bin->exit_delay << 12) |
 			(mts == 2133 ? 0x300 : 0x255) },
