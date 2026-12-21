@@ -38,12 +38,19 @@ struct hswep_sppr_lab_timing {
 	uint32_t deadline_us;	/* Qualified total transaction budget, including cleanup. */
 };
 
+enum hswep_sppr_dq_drive {
+	SPPR_DQ_NOT_SPECIFIED,
+	SPPR_DQ_ALL_HIGH,
+	SPPR_DQ_SELECTED_LOW,
+};
+
 struct hswep_sppr_event {
 	enum hswep_sppr_step step;
 	uint32_t wait_ck;
 	uint32_t deadline_us;
 	uint64_t training_epoch;
-	struct hswep_sppr_dq_beat selection_beat; /* Valid only for SELECT_WR. */
+	enum hswep_sppr_dq_drive dq_drive;
+	struct hswep_sppr_dq_beat selection_beat; /* Valid when dq_drive is not NOT_SPECIFIED. */
 };
 
 struct hswep_sppr_lab_report {
@@ -63,9 +70,10 @@ struct hswep_sppr_lab_report {
  * target rank. An untrustworthy/unknown outcome is TIMEOUT, not REFUSED.
  *
  * CLAIM/SNAPSHOT do not change DRAM state. PREPARE consumes the snapshot, qualifies the
- * selected rank, establishes precharged banks, ordinary soft-mode entry
- * prerequisites and bounded refresh ownership. ENTER/EXIT preserve the
- * proven MR4 baseline; GUARD owns the four ordered MR0 writes. ACT_ONE and
+ * selected rank, establishes idle/precharged banks, DBI/CRC disabled and bounded
+ * refresh ownership. No REF while sPPR is entered. ENTER/EXIT preserve the
+ * proven MR4 baseline; ENTER requires all-high DQ. GUARD owns the uninterrupted
+ * ordered MR0 writes with legal wait gaps, not injected DRAM commands. ACT_ONE and
  * SELECT_WR must independently prove address and all ECC/DQ at the device.
  * RECOVER_IDLE must prove normal command state without blindly reissuing
  * a command. RESTORE returns the entire saved controller/refresh state.

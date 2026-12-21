@@ -133,6 +133,24 @@ struct lab_run {
 	struct hswep_sppr_dq_beat selection_beat;
 };
 
+static enum hswep_sppr_dq_drive step_dq_drive(enum hswep_sppr_step step)
+{
+	if (step == SPPR_ENTER)
+		return SPPR_DQ_ALL_HIGH;
+	if (step == SPPR_SELECT_WR)
+		return SPPR_DQ_SELECTED_LOW;
+	return SPPR_DQ_NOT_SPECIFIED;
+}
+
+static struct hswep_sppr_dq_beat step_beat(const struct lab_run *run, enum hswep_sppr_step step)
+{
+	if (step == SPPR_ENTER)
+		return (struct hswep_sppr_dq_beat){ .data = UINT64_MAX, .ecc = UINT8_MAX };
+	if (step == SPPR_SELECT_WR)
+		return run->selection_beat;
+	return (struct hswep_sppr_dq_beat){ 0 };
+}
+
 static enum hswep_sppr_step_result perform(const struct lab_run *run, enum hswep_sppr_step step)
 {
 	const struct hswep_sppr_event event = {
@@ -140,8 +158,8 @@ static enum hswep_sppr_step_result perform(const struct lab_run *run, enum hswep
 		.wait_ck = wait_clocks(step, run->timing),
 		.deadline_us = run->timing->deadline_us,
 		.training_epoch = run->transport->training_epoch,
-		.selection_beat = step == SPPR_SELECT_WR ? run->selection_beat :
-			(struct hswep_sppr_dq_beat){ 0 },
+		.dq_drive = step_dq_drive(step),
+		.selection_beat = step_beat(run, step),
 	};
 
 	run->report->attempted |= 1u << step;

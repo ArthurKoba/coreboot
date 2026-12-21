@@ -317,10 +317,14 @@ static void test_lab_guards_waits_and_exit_order(void **state)
 			    "sequence-confirmed-effect-unverified");
 	assert_int_equal(report.confirmed, report.planned);
 	assert_int_equal(report.dq_status, HSWEP_SPPR_DQ_OK);
+	assert_int_equal(mock.event[SPPR_ENTER].dq_drive, SPPR_DQ_ALL_HIGH);
+	assert_int_equal(mock.event[SPPR_ENTER].selection_beat.data, UINT64_MAX);
+	assert_int_equal(mock.event[SPPR_ENTER].selection_beat.ecc, UINT8_MAX);
+	assert_int_equal(mock.event[SPPR_SELECT_WR].dq_drive, SPPR_DQ_SELECTED_LOW);
 	assert_int_equal(mock.event[SPPR_SELECT_WR].selection_beat.data, UINT64_MAX);
 	assert_int_equal(mock.event[SPPR_SELECT_WR].selection_beat.ecc, 0x0f);
 	assert_int_equal(mock.event[SPPR_SELECT_WR].training_epoch, 1);
-	assert_int_equal(mock.event[SPPR_ACT_ONE].selection_beat.ecc, 0);
+	assert_int_equal(mock.event[SPPR_ACT_ONE].dq_drive, SPPR_DQ_NOT_SPECIFIED);
 	assert_int_equal(report.failed_step, SPPR_STEP_COUNT);
 }
 
