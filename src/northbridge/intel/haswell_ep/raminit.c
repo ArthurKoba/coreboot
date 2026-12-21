@@ -3278,15 +3278,16 @@ static enum hswep_wl_status run_write_level(const struct hswep_rcven_config *cfg
 		/* FFE5217B uses the start array, not the midpoint returned
 		 * alongside it. The scan starts one clock above zero and the
 		 * write strobe precedes the rising edge by half a clock. */
-		result->min_width = RCVEN_PHASES;
 		for (unsigned int b = 0; b < bits; b++) {
 			uint16_t start, width;
 			if (!circular_window(scan->pass[b], RCVEN_PHASES, &start, &width) ||
 			    width < 4)
 				continue;
 			result->delay[b] = RCVEN_PHASES + start - RCVEN_PHASES / 2;
+			/* Width stays zero if no phase-dependent window qualified. */
+			if (!result->valid || width < result->min_width)
+				result->min_width = width;
 			result->valid |= 1u << b;
-			result->min_width = MIN(result->min_width, width);
 		}
 		if (result->valid != (1u << bits) - 1)
 			status = WL_MISSED;

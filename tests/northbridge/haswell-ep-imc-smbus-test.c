@@ -195,6 +195,7 @@ static bool rdimm_testing, rdimm_exit_fault, rdimm_split, rdimm_one_done;
 static unsigned int rdimm_commands[4], rdimm_missing[4], rdimm_runs[2];
 static unsigned int rdimm_mask = 0xa;
 static bool wl_testing, wl_flat;
+static enum { WL_PHASE_EDGES, WL_CONSTANT_LOW, WL_CONSTANT_HIGH } wl_feedback;
 static unsigned int wl_samples, wl_fail, wl_rank;
 static bool tx_testing, tx_extended, tx_training, tx_eye_testing;
 static unsigned int tx_phase, tx_eye_case, probe_step;
@@ -619,8 +620,13 @@ void udelay(unsigned int usecs)
 				for (unsigned int n = 0; n < 2; n++)
 					assert_int_equal(reg[(0x240 + n * 0x100) / 4 + wl_rank],
 						(phase << 9) | ((phase & 32) << 17));
-				reg[0x2a8 / 4] = l == 8 && wl_samples == wl_fail ? UINT32_MAX :
-					(wl_samples < 64 ? 6 : 5) | ((wl_samples < 64 && !(wl_flat && l == 8) ? 5 : 7) << 9);
+				uint32_t counts = (wl_samples < 64 ? 6 : 5) |
+					((wl_samples < 64 && !(wl_flat && l == 8) ? 5 : 7) << 9);
+				if (wl_feedback != WL_PHASE_EDGES) {
+					const uint32_t level = wl_feedback == WL_CONSTANT_LOW ? 5 : 6;
+					counts = level | (level << 9);
+				}
+				reg[0x2a8 / 4] = l == 8 && wl_samples == wl_fail ? UINT32_MAX : counts;
 			}
 			wl_samples++;
 		}
@@ -2672,6 +2678,22 @@ static void test_dual_rank_rdimm(void **unused)
 		assert_int_equal(config[0xb4 / 4], 0x1e0e);
 		assert_int_equal(seq_csr[3][0x540 / 4], 0);
 	}
+	/* Constant low and high feedback both lack a qualified phase window.
+	 * They are completed sweeps (not transport errors) with width zero. */
+	for (unsigned int i = WL_CONSTANT_LOW; i <= WL_CONSTANT_HIGH; i++) {
+		struct hswep_wl_result wl;
+		wl_feedback = i;
+		rdimm_commands[3] = wl_samples = 0;
+		assert_int_equal(hswep_train_write_level(&training, 3, 1, mr, &wl), WL_MISSED);
+		assert_int_equal(wl_samples, 128);
+		assert_int_equal(wl.valid, 0);
+		assert_int_equal(wl.min_width, 0);
+		assert_int_equal(feedback_regs[0][0x244 / 4], 64 << 9);
+		assert_int_equal(feedback_regs[1][0x544 / 4], 128 << 9);
+		assert_int_equal(config[0xb4 / 4], 0x1e0e);
+		assert_int_equal(seq_csr[3][0x540 / 4], 0);
+	}
+	wl_feedback = WL_PHASE_EDGES;
 	wl_testing = false;
 	tx_testing = true;
 	const unsigned int probes[] = { 0, 1, 2, 3, 0x86, 0x7e };
