@@ -29,3 +29,14 @@ haswell-ep-sppr-policy-test-srcs += src/mainboard/x99z/v500/memory.c
 haswell-ep-sppr-policy-test-srcs += src/device/dram/ddr_common.c src/device/dram/ddr4.c
 haswell-ep-sppr-policy-test-srcs += tests/stubs/console.c tests/stubs/die.c
 haswell-ep-sppr-policy-test-stage := romstage
+
+tests-y += haswell-ep-sppr-pipeline-test
+haswell-ep-sppr-pipeline-test-srcs += tests/northbridge/haswell-ep-sppr-pipeline-test.c
+haswell-ep-sppr-pipeline-test-srcs += src/northbridge/intel/haswell_ep/sppr_policy.c
+haswell-ep-sppr-pipeline-test-srcs += src/northbridge/intel/haswell_ep/sppr_fields.c
+haswell-ep-sppr-pipeline-test-srcs += src/northbridge/intel/haswell_ep/raminit.c
+haswell-ep-sppr-pipeline-test-srcs += src/mainboard/x99z/v500/memory.c
+haswell-ep-sppr-pipeline-test-srcs += src/device/dram/ddr_common.c src/device/dram/ddr4.c
+haswell-ep-sppr-pipeline-test-srcs += tests/stubs/console.c tests/stubs/die.c
+haswell-ep-sppr-pipeline-test-syssrcs += tests/northbridge/haswell-ep-sppr-pipeline-input.c
+haswell-ep-sppr-pipeline-test-stage := romstage
