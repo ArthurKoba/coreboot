@@ -52,6 +52,25 @@ struct hswep_early_diag_line {
 	bool invalid;
 };
 
+enum hswep_early_diag_rx_end {
+	HSWEP_DIAG_RX_TIMEOUT,
+	HSWEP_DIAG_RX_ACCEPTED,
+	HSWEP_DIAG_RX_OTHER_REQUEST,
+	HSWEP_DIAG_RX_UART_UNAVAILABLE,
+	HSWEP_DIAG_RX_TIMER_UNAVAILABLE,
+};
+
+struct hswep_early_diag_rx_info {
+	uint16_t bytes;
+	uint8_t lsr_errors;
+	uint8_t prefix_max;
+	bool diag_selector;
+};
+
+void hswep_early_diag_rx_sample(struct hswep_early_diag_rx_info *info, uint8_t lsr);
+void hswep_early_diag_rx_prefix(struct hswep_early_diag_rx_info *info, unsigned int matched);
+const char *hswep_early_diag_rx_end_name(enum hswep_early_diag_rx_end end);
+
 bool hswep_early_diag_entry_suffix(const char *text, unsigned int length);
 bool hswep_early_diag_line_byte(struct hswep_early_diag_line *line, unsigned char byte,
 			      enum hswep_early_diag_command *command);

@@ -18,9 +18,7 @@
 #include <device/pnp_ops.h>
 #include <superio/nuvoton/common/nuvoton.h>
 #include <superio/nuvoton/nct6779d/nct6779d.h>
-#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
 #include <northbridge/intel/haswell_ep/early_diag.h>
-#endif
 #include <northbridge/intel/haswell_ep/early_fabric.h>
 #include <northbridge/intel/haswell_ep/imc_smbus.h>
 #include <northbridge/intel/haswell_ep/training_debug.h>
@@ -714,6 +712,15 @@ bool mainboard_early_diag_requested(void)
 }
 #endif
 
+static void early_diag_rx_report(enum hswep_early_diag_rx_end end,
+				 const struct hswep_early_diag_rx_info *info)
+{
+	printk(BIOS_INFO, "EARLY DIAG RX result=%s bytes=%u lsr-errors=%02x "
+	       "prefix=%u/5 diag-selector=%u\n",
+	       hswep_early_diag_rx_end_name(end), info->bytes, info->lsr_errors,
+	       info->prefix_max, info->diag_selector);
+}
+
 struct hswep_trace_plan *mainboard_trace_prepare(void)
 {
 	static const char prefix[] = "!DRS:";
@@ -723,18 +730,28 @@ struct hswep_trace_plan *mainboard_trace_prepare(void)
 	char args[HSWEP_TRACE_PLAN_MAX_LEN];
 	unsigned int pos = 0, len = 0;
 	struct stopwatch sw;
+	struct hswep_early_diag_rx_info rx = { 0 };
+	enum hswep_early_diag_rx_end end = HSWEP_DIAG_RX_TIMEOUT;
 
 	boot_trace.count = 0;
-	if (!base || !CONFIG(HAVE_MONOTONIC_TIMER))
+	if (!base || !CONFIG(HAVE_MONOTONIC_TIMER)) {
+		if (CONFIG(X99Z_V500_EARLY_DIAG_RX_TRACE))
+			early_diag_rx_report(base ? HSWEP_DIAG_RX_TIMER_UNAVAILABLE :
+					     HSWEP_DIAG_RX_UART_UNAVAILABLE, &rx);
 		return &boot_trace;
+	}
 	printk(BIOS_INFO, "TRACE READY %u\n", HSWEP_TRACE_PLAN_MAX);
 	if (CONFIG(X99Z_V500_EARLY_DIAG_MENU))
 		printk(BIOS_INFO, "EARLY DIAG READY: !DRS:diag followed by LF\n");
 	stopwatch_init_msecs_expire(&sw, 1000);
 	while (!stopwatch_expired(&sw)) {
 		uint8_t status = inb(base + 5);
-		if (status == 0xff)
+		if (status == 0xff) {
+			end = HSWEP_DIAG_RX_UART_UNAVAILABLE;
 			break;
+		}
+		if (CONFIG(X99Z_V500_EARLY_DIAG_RX_TRACE) && (status & 0x1f))
+			hswep_early_diag_rx_sample(&rx, status);
 		if (status & 0x1e) {
 			if (status & 1)
 				(void)inb(base);
@@ -749,15 +766,21 @@ struct hswep_trace_plan *mainboard_trace_prepare(void)
 		if (c == '!') {
 			pos = 1;
 			len = 0;
+			if (CONFIG(X99Z_V500_EARLY_DIAG_RX_TRACE))
+				hswep_early_diag_rx_prefix(&rx, pos);
 			continue;
 		}
 		if (pos < sizeof(prefix) - 1) {
 			pos = c == prefix[pos] ? pos + 1 : 0;
+			if (CONFIG(X99Z_V500_EARLY_DIAG_RX_TRACE))
+				hswep_early_diag_rx_prefix(&rx, pos);
 			continue;
 		}
 		if (pos == sizeof(prefix) - 1) {
 			debug = c == 'x';
 			diagnostic = CONFIG(X99Z_V500_EARLY_DIAG_MENU) && c == 'd';
+			if (CONFIG(X99Z_V500_EARLY_DIAG_RX_TRACE))
+				rx.diag_selector |= diagnostic;
 			pos = debug || diagnostic || c == 'a' ? pos + 1 : 0;
 			continue;
 		}
@@ -766,6 +789,7 @@ struct hswep_trace_plan *mainboard_trace_prepare(void)
 			if (diagnostic) {
 				if (hswep_early_diag_entry_suffix(args, len)) {
 					early_diag_requested = true;
+					end = HSWEP_DIAG_RX_ACCEPTED;
 					break;
 				}
 				printk(BIOS_INFO, "EARLY DIAG ERR entry token\n");
@@ -774,10 +798,12 @@ struct hswep_trace_plan *mainboard_trace_prepare(void)
 			}
 #endif
 			if (debug && training_debug_parse(args, len)) {
+				end = HSWEP_DIAG_RX_OTHER_REQUEST;
 				printk(BIOS_INFO, "DBG ARMED\n");
 				break;
 			}
 			if (!debug && hswep_trace_plan_parse(args, len, &boot_trace)) {
+				end = HSWEP_DIAG_RX_OTHER_REQUEST;
 				printk(BIOS_INFO, "TRACE ARMED %u\n", boot_trace.count);
 				break;
 			}
@@ -791,6 +817,8 @@ struct hswep_trace_plan *mainboard_trace_prepare(void)
 		}
 		args[len++] = c;
 	}
+	if (CONFIG(X99Z_V500_EARLY_DIAG_RX_TRACE))
+		early_diag_rx_report(end, &rx);
 	return &boot_trace;
 }
 
