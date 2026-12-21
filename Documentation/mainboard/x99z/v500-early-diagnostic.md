@@ -7,6 +7,25 @@ followed by LF (CRLF is also accepted). With no token the normal boot
 decision is unchanged. This choice is per boot: nothing is persisted in
 CMOS or an EFI variable, and EFI cannot change a stage already executed.
 
+For a focused transport investigation, enable the separate, default-off
+`CONFIG_X99Z_V500_EARLY_DIAG_RX_TRACE` option. It adds exactly one
+`EARLY DIAG RX result=... bytes=... lsr-errors=... prefix=.../5 diag-selector=...`
+summary when the usual receive window ends. It counts previous reads
+including discarded bytes and retains the union of observed receive error
+bits, longest match of the fixed `!DRS:` prefix, and whether its `d`
+selector was seen. It does not log byte values or lengthen the window.
+`other-request` is a valid legacy debug or trace selection.
+`uart-unavailable` or `timer-unavailable` bypasses capture; if UART is
+unavailable the summary itself may not appear on that UART.
+
+Report the summary from the same uninterrupted boot as `READY`, any
+operator transmission and the first prompt. A positive `accepted`
+separates parser acceptance from delivery of the later prompt. With
+`timeout` and no observations, the firmware saw no receive bytes in its
+window; an upstream TX acknowledgement alone is not proof of delivery.
+A timeout with a completed prefix and `diag-selector=1` localizes the
+remaining uncertainty to the suffix, line ending, receive errors or timing.
+
 The restricted `EARLY-DIAG>` prompt takes one plain command per line:
 
 | Command | Effect |

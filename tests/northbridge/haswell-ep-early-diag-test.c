@@ -127,12 +127,54 @@ static void test_sppr_preview_syntax(void **state)
 	assert_int_equal(command, HSWEP_DIAG_INVALID);
 }
 
+static void test_uart_rx_summary(void **state)
+{
+	(void)state;
+	struct hswep_early_diag_rx_info rx = { 0 };
+
+	hswep_early_diag_rx_sample(&rx, 0x60); /* TX idle, no receive. */
+	hswep_early_diag_rx_sample(&rx, 0xff); /* No UART. */
+	assert_int_equal(rx.bytes, 0);
+	assert_int_equal(rx.lsr_errors, 0);
+
+	hswep_early_diag_rx_sample(&rx, 0x61); /* Ordinary receive. */
+	hswep_early_diag_rx_sample(&rx, 0x0d); /* Framing/parity and a discarded byte. */
+	hswep_early_diag_rx_sample(&rx, 0x12); /* Break/overrun without a byte. */
+	assert_int_equal(rx.bytes, 2);
+	assert_int_equal(rx.lsr_errors, 0x1e);
+
+	hswep_early_diag_rx_prefix(&rx, 3);
+	hswep_early_diag_rx_prefix(&rx, 1);
+	assert_int_equal(rx.prefix_max, 3);
+	hswep_early_diag_rx_prefix(&rx, 6);
+	assert_int_equal(rx.prefix_max, 5);
+
+	rx.bytes = UINT16_MAX;
+	hswep_early_diag_rx_sample(&rx, 0x01);
+	assert_int_equal(rx.bytes, UINT16_MAX);
+}
+
+static void test_uart_rx_result_names(void **state)
+{
+	(void)state;
+	assert_string_equal(hswep_early_diag_rx_end_name(HSWEP_DIAG_RX_TIMEOUT), "timeout");
+	assert_string_equal(hswep_early_diag_rx_end_name(HSWEP_DIAG_RX_ACCEPTED), "accepted");
+	assert_string_equal(hswep_early_diag_rx_end_name(HSWEP_DIAG_RX_OTHER_REQUEST),
+			    "other-request");
+	assert_string_equal(hswep_early_diag_rx_end_name(HSWEP_DIAG_RX_UART_UNAVAILABLE),
+			    "uart-unavailable");
+	assert_string_equal(hswep_early_diag_rx_end_name(HSWEP_DIAG_RX_TIMER_UNAVAILABLE),
+			    "timer-unavailable");
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_entry_token),
 		cmocka_unit_test(test_sppr_preview_syntax),
 		cmocka_unit_test(test_sppr_window_before_ecc),
+		cmocka_unit_test(test_uart_rx_summary),
+		cmocka_unit_test(test_uart_rx_result_names),
 		cmocka_unit_test(test_commands),
 		cmocka_unit_test(test_invalid_commands),
 		cmocka_unit_test(test_required_stages),

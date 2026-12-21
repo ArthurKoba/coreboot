@@ -2,6 +2,7 @@
 
 #include <northbridge/intel/haswell_ep/early_diag.h>
 #include <commonlib/bsd/helpers.h>
+#include <drivers/uart/uart8250reg.h>
 #include <string.h>
 
 /* A P request is only a typed preview. Never accept other raw arguments. */
@@ -47,6 +48,33 @@ static enum hswep_early_diag_command parse_command(const char *text)
 		if (!strcmp(text, commands[i].text))
 			return commands[i].command;
 	return HSWEP_DIAG_INVALID;
+}
+
+void hswep_early_diag_rx_sample(struct hswep_early_diag_rx_info *info, uint8_t lsr)
+{
+	if (lsr == 0xff)
+		return; /* A missing UART is not a received byte or a line error. */
+	info->lsr_errors |= lsr & (UART8250_LSR_OE | UART8250_LSR_PE |
+				   UART8250_LSR_FE | UART8250_LSR_BI);
+	if ((lsr & UART8250_LSR_DR) && info->bytes < UINT16_MAX)
+		info->bytes++;
+}
+
+void hswep_early_diag_rx_prefix(struct hswep_early_diag_rx_info *info, unsigned int matched)
+{
+	info->prefix_max = MAX(info->prefix_max, MIN(matched, 5u));
+}
+
+const char *hswep_early_diag_rx_end_name(enum hswep_early_diag_rx_end end)
+{
+	switch (end) {
+	case HSWEP_DIAG_RX_TIMEOUT: return "timeout";
+	case HSWEP_DIAG_RX_ACCEPTED: return "accepted";
+	case HSWEP_DIAG_RX_OTHER_REQUEST: return "other-request";
+	case HSWEP_DIAG_RX_UART_UNAVAILABLE: return "uart-unavailable";
+	case HSWEP_DIAG_RX_TIMER_UNAVAILABLE: return "timer-unavailable";
+	default: return "unknown";
+	}
 }
 
 bool hswep_early_diag_entry_suffix(const char *text, unsigned int length)

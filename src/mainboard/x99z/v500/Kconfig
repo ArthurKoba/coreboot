@@ -45,6 +45,16 @@ config X99Z_V500_EARLY_DIAG_MENU
 	  all remaining stages. An unsupported or failed stage blocks the
 	  diagnostic handoff. No request leaves the usual boot path unchanged.
 
+config X99Z_V500_EARLY_DIAG_RX_TRACE
+	bool "Summarize the early diagnostic UART receive window"
+	depends on X99Z_V500_EARLY_DIAG_MENU
+	default n
+	help
+	  Report one summary after the existing pre-memory receive window.
+	  It shows the result, consumed byte count, UART receive error flags
+	  and progress through the fixed diagnostic prefix. The timeout,
+	  accepted commands and ordinary boot decision are unchanged.
+
 config X99Z_V500_SPPR_LAB
 	bool "Report the DDR4 sPPR laboratory plan (no hardware execution)"
 	default n
