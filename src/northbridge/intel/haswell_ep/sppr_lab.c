@@ -295,20 +295,41 @@ bool hswep_sppr_lab_allows_boot(const struct hswep_sppr_lab_report *report)
 	return false;
 }
 
-struct hswep_sppr_lab_report hswep_sppr_lab_run(const struct hswep_spd_inventory *inventory,
-	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence,
-	const struct hswep_sppr_lab_timing *timing, const struct hswep_sppr_transport *transport)
+static struct hswep_sppr_lab_report default_report(void)
 {
-	struct hswep_sppr_lab_report report = {
+	return (struct hswep_sppr_lab_report) {
 		.planned = (1u << (SPPR_RELEASE + 1)) - 1,
-		.admission_blockers = hswep_sppr_plan_blockers(inventory, request, evidence),
-		.transport_unavailable = !transport || !transport->perform,
-		.timing_unqualified = !timing_valid(timing),
 		.dq_status = HSWEP_SPPR_DQ_NO_PROOF,
 		.outcome = SPPR_LAB_BLOCKED,
 		.failed_step = SPPR_STEP_COUNT,
 		.cleanup_failed_step = SPPR_STEP_COUNT,
 	};
+}
+
+static void drive(struct lab_run *run)
+{
+	for (enum hswep_sppr_step step = SPPR_CLAIM; step <= SPPR_RELEASE; step++) {
+		enum hswep_sppr_step_result rc = perform(run, step);
+
+		if (rc == SPPR_STEP_CONFIRMED)
+			continue;
+		run->report->failed_step = step;
+		run->report->failure = rc;
+		run->report->outcome = failed(run);
+		return;
+	}
+	run->report->outcome = SPPR_LAB_SEQUENCE_CONFIRMED;
+}
+
+struct hswep_sppr_lab_report hswep_sppr_lab_run(const struct hswep_spd_inventory *inventory,
+	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence,
+	const struct hswep_sppr_lab_timing *timing, const struct hswep_sppr_transport *transport)
+{
+	struct hswep_sppr_lab_report report = default_report();
+
+	report.admission_blockers = hswep_sppr_plan_blockers(inventory, request, evidence);
+	report.transport_unavailable = !transport || !transport->perform;
+	report.timing_unqualified = !timing_valid(timing);
 	struct lab_run run = {
 		.request = request, .timing = timing, .transport = transport, .report = &report,
 	};
@@ -320,16 +341,66 @@ struct hswep_sppr_lab_report hswep_sppr_lab_run(const struct hswep_spd_inventory
 		&run.selection_beat);
 	if (report.dq_status != HSWEP_SPPR_DQ_OK)
 		return report;
-	for (enum hswep_sppr_step step = SPPR_CLAIM; step <= SPPR_RELEASE; step++) {
-		enum hswep_sppr_step_result rc = perform(&run, step);
-
-		if (rc == SPPR_STEP_CONFIRMED)
-			continue;
-		report.failed_step = step;
-		report.failure = rc;
-		report.outcome = failed(&run);
-		return report;
-	}
-	report.outcome = SPPR_LAB_SEQUENCE_CONFIRMED;
+	drive(&run);
 	return report;
+}
+
+static bool dry_target_valid(const struct hswep_sppr_request *request)
+{
+	const struct hswep_sppr_dimm_row *a = &request->address;
+
+	return a->channel == 3 && a->slot == 0 && a->dimm_rank < 2 &&
+		a->bank_group < 4 && a->bank < 4 && a->row <= 0xffff &&
+		request->device < HSWEP_SPPR_X4_GROUPS;
+}
+
+static struct hswep_sppr_dq_beat dry_beat(unsigned int device)
+{
+	struct hswep_sppr_dq_beat b = { .data = UINT64_MAX, .ecc = UINT8_MAX };
+
+	if (device < 16)
+		b.data &= ~(0xfull << (device * 4));
+	else
+		b.ecc &= ~(0xfu << ((device - 16) * 4));
+	return b;
+}
+
+static enum hswep_sppr_step_result dry_perform(void *ctx,
+	const struct hswep_sppr_request *request, const struct hswep_sppr_event *event)
+{
+	const enum hswep_sppr_dry_case scenario = *(const enum hswep_sppr_dry_case *)ctx;
+
+	if (event->step == SPPR_SNAPSHOT)
+		*event->snapshot_out = (struct hswep_sppr_mr_snapshot) {
+			.profile = SPPR_MR_PROFILE_MICRON_8GB_REV_T,
+			.rank = request->address, .training_epoch = 1, .normal_mr4 = 0x882,
+		};
+	if ((scenario == SPPR_DRY_SELECT_TIMEOUT && event->step == SPPR_SELECT_WR) ||
+	    (scenario == SPPR_DRY_RESTORE_TIMEOUT && event->step == SPPR_RESTORE))
+		return SPPR_STEP_TIMEOUT;
+	return SPPR_STEP_CONFIRMED;
+}
+
+bool hswep_sppr_lab_simulate(const char *args, size_t count, enum hswep_sppr_dry_case scenario,
+	struct hswep_sppr_lab_report *out)
+{
+	struct hswep_sppr_request request;
+	const struct hswep_sppr_lab_timing timing = {
+		.tck_ps = 938, .trcd_ck = 14, .wl_ck = 12, .twr_ck = 16, .deadline_us = 5,
+	};
+	const struct hswep_sppr_transport transport = {
+		.ctx = &scenario, .perform = dry_perform, .training_epoch = 1,
+	};
+
+	if (!out || (unsigned int)scenario > SPPR_DRY_RESTORE_TIMEOUT ||
+	    !hswep_sppr_lab_parse(args, count, &request) || !dry_target_valid(&request))
+		return false;
+	*out = default_report();
+	out->dq_status = HSWEP_SPPR_DQ_OK;
+	struct lab_run run = {
+		.request = &request, .timing = &timing, .transport = &transport, .report = out,
+		.selection_beat = dry_beat(request.device),
+	};
+	drive(&run);
+	return true;
 }

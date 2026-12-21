@@ -121,6 +121,16 @@ const char *hswep_sppr_step_name(enum hswep_sppr_step step);
 const char *hswep_sppr_lab_outcome_name(enum hswep_sppr_lab_outcome outcome);
 enum hswep_sppr_selection hswep_sppr_lab_selection(const struct hswep_sppr_lab_report *report);
 bool hswep_sppr_lab_allows_boot(const struct hswep_sppr_lab_report *report);
+enum hswep_sppr_dry_case {
+	SPPR_DRY_OK,
+	SPPR_DRY_SELECT_TIMEOUT,
+	SPPR_DRY_RESTORE_TIMEOUT,
+};
+
+/* No live inventory, MMIO or caller callback. out is software evidence only. */
+bool hswep_sppr_lab_simulate(const char *args, size_t count, enum hswep_sppr_dry_case scenario,
+	struct hswep_sppr_lab_report *out);
+
 struct hswep_sppr_lab_report hswep_sppr_lab_run(const struct hswep_spd_inventory *inventory,
 	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence,
 	const struct hswep_sppr_lab_timing *timing, const struct hswep_sppr_transport *transport);

@@ -19,6 +19,24 @@ static bool sppr_preview_token(const char *text)
 	return text[12] == '\0';
 }
 
+bool hswep_early_diag_dry_request(const char *text, unsigned int *scenario)
+{
+	const unsigned int prefix = sizeof(HSWEP_DIAG_SPPR_DRY_PREFIX) - 1;
+	const unsigned int end = prefix + 11;
+
+	if (!text || !scenario || strncmp(text, HSWEP_DIAG_SPPR_DRY_PREFIX, prefix))
+		return false;
+	const size_t len = strlen(text);
+	if (len == end) {
+		*scenario = 0;
+		return true;
+	}
+	if (len != end + 2 || text[end] != ' ' || text[end + 1] < '0' || text[end + 1] > '2')
+		return false;
+	*scenario = text[end + 1] - '0';
+	return true;
+}
+
 static enum hswep_early_diag_command parse_command(const char *text)
 {
 	static const struct {
@@ -44,6 +62,9 @@ static enum hswep_early_diag_command parse_command(const char *text)
 	};
 	if (text[0] == 'P')
 		return sppr_preview_token(text) ? HSWEP_DIAG_SPPR_PLAN : HSWEP_DIAG_INVALID;
+	unsigned int scenario;
+	if (hswep_early_diag_dry_request(text, &scenario))
+		return HSWEP_DIAG_SPPR_DRY;
 	for (unsigned int i = 0; i < ARRAY_SIZE(commands); i++)
 		if (!strcmp(text, commands[i].text))
 			return commands[i].command;

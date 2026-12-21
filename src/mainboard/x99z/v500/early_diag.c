@@ -7,6 +7,9 @@
 #include <drivers/uart/uart8250reg.h>
 #include <halt.h>
 #include <northbridge/intel/haswell_ep/early_diag.h>
+#if CONFIG(X99Z_V500_SPPR_DRY_RUN)
+#include <northbridge/intel/haswell_ep/sppr_lab.h>
+#endif
 #if CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS)
 #include <northbridge/intel/haswell_ep/ddr_diag_menu.h>
 #endif
@@ -33,6 +36,8 @@ static void help(void)
 		       "ddr-trace-on ddr-trace-off\n");
 	if (CONFIG(X99Z_V500_SPPR_LAB))
 		printk(BIOS_INFO, "EARLY DIAG Pcsrbbrrrrdd: read-only plan, no repair\n");
+	if (CONFIG(X99Z_V500_SPPR_DRY_RUN))
+		printk(BIOS_INFO, "EARLY DIAG sppr-dry csrbbrrrrdd [0-2]: simulation only\n");
 	printk(BIOS_INFO, "step: memory, ECC, then CBMEM; continue/exit: finish and boot\n");
 }
 
@@ -167,6 +172,32 @@ static void sppr_plan(const struct early_menu *menu)
 #endif
 }
 
+static void sppr_dry(const struct early_menu *menu)
+{
+#if CONFIG(X99Z_V500_SPPR_DRY_RUN)
+	const char *const text = menu->input.data;
+	const char *const target = text + sizeof(HSWEP_DIAG_SPPR_DRY_PREFIX) - 1;
+	struct hswep_sppr_lab_report report;
+	unsigned int scenario;
+
+	printk(BIOS_INFO, "SPPR-DRY simulation-only: no commands sent to DRAM\n");
+	if (!hswep_early_diag_dry_request(text, &scenario) ||
+	    !hswep_sppr_lab_simulate(target, HSWEP_SPPR_LAB_ARG_LEN, scenario, &report)) {
+		printk(BIOS_INFO, "SPPR-DRY invalid synthetic target; use CH3 slot0 rank0/1\n");
+		return;
+	}
+	printk(BIOS_INFO, "SPPR-DRY scenario=%u model=%s planned=%08x attempted=%08x confirmed=%08x\n",
+	       scenario, hswep_sppr_lab_outcome_name(report.outcome), report.planned,
+	       report.attempted, report.confirmed);
+	printk(BIOS_INFO, "SPPR-DRY failed=%s cleanup=%s model-can-boot=%u live-state=unchanged\n",
+	       hswep_sppr_step_name(report.failed_step), hswep_sppr_step_name(report.cleanup_failed_step),
+	       hswep_sppr_lab_allows_boot(&report));
+#else
+	(void)menu;
+	printk(BIOS_INFO, "EARLY DIAG sPPR dry-run not built\n");
+#endif
+}
+
 static void dispatch(struct early_menu *menu, enum hswep_early_diag_command command)
 {
 	switch (command) {
@@ -200,6 +231,9 @@ static void dispatch(struct early_menu *menu, enum hswep_early_diag_command comm
 		break;
 	case HSWEP_DIAG_SPPR_PLAN:
 		sppr_plan(menu);
+		break;
+	case HSWEP_DIAG_SPPR_DRY:
+		sppr_dry(menu);
 		break;
 	case HSWEP_DIAG_PCU:
 	case HSWEP_DIAG_IMC:

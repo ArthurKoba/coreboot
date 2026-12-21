@@ -85,6 +85,16 @@ config X99Z_V500_SPPR_LAB
 	  Haswell-EP ACT and ECC-DQ transport are not implemented. No mode
 	  register, memory or SPD writes can be made from this command.
 
+config X99Z_V500_SPPR_DRY_RUN
+	bool "Enable synthetic sPPR lifecycle simulation in the early diagnostics menu"
+	depends on X99Z_V500_SPPR_LAB && X99Z_V500_EARLY_DIAG_MENU
+	default n
+	help
+	  Exercise the software state machine with a synthetic rank and an
+	  explicit success, SELECT timeout, or restore timeout scenario.
+	  It never uses live SPD or a hardware transport and does not change
+	  the real memory, boot state, or refresh ownership.
+
 # The board's POST display receives port 80h through the LPC route.
 config POST_IO_PORT
 	default 0x80

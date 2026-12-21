@@ -274,6 +274,27 @@ static void test_lab_logical_mrs_guard_profile_is_explicit(void **state)
 	assert_int_equal(mrs.address, keys[3]);
 }
 
+static void test_dry_dispatch_models_outcomes_without_backend(void **state)
+{
+	const char target[] = "30121c12311";
+	struct hswep_sppr_lab_report report;
+
+	assert_true(hswep_sppr_lab_simulate(target, 11, SPPR_DRY_OK, &report));
+	assert_int_equal(report.outcome, SPPR_LAB_SEQUENCE_CONFIRMED);
+	assert_int_equal(report.attempted, report.confirmed);
+	assert_true(hswep_sppr_lab_simulate(target, 11, SPPR_DRY_SELECT_TIMEOUT, &report));
+	assert_int_equal(report.outcome, SPPR_LAB_FAILED_RESTORED);
+	assert_int_equal(report.failed_step, SPPR_SELECT_WR);
+	assert_true(report.confirmed & (1u << SPPR_RECOVER_IDLE));
+	assert_true(hswep_sppr_lab_simulate(target, 11, SPPR_DRY_RESTORE_TIMEOUT, &report));
+	assert_int_equal(report.outcome, SPPR_LAB_HELD);
+	assert_int_equal(report.failed_step, SPPR_RESTORE);
+	assert_false(report.attempted & (1u << SPPR_RELEASE));
+	assert_false(hswep_sppr_lab_simulate("10121c12311", 11, SPPR_DRY_OK, &report));
+	assert_false(hswep_sppr_lab_simulate(target, 11, (enum hswep_sppr_dry_case)3, &report));
+	assert_int_equal(report.outcome, SPPR_LAB_HELD);
+}
+
 static void test_lab_parse_is_strict(void **state)
 {
 	struct hswep_sppr_request req;
@@ -565,6 +586,7 @@ int main(void)
 		cmocka_unit_test(test_synthetic_act_and_ecc_dq_remain_independent),
 		cmocka_unit_test(test_lab_logical_mrs_preserves_current_mr4),
 		cmocka_unit_test(test_lab_logical_mrs_guard_profile_is_explicit),
+		cmocka_unit_test(test_dry_dispatch_models_outcomes_without_backend),
 		cmocka_unit_test(test_lab_parse_is_strict),
 		cmocka_unit_test(test_lab_no_transport_or_proof_means_zero_steps),
 		cmocka_unit_test(test_lab_no_ecc_coverage_means_no_claim),

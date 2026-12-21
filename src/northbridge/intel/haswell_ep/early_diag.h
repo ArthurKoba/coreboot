@@ -32,6 +32,7 @@ enum hswep_early_diag_command {
 	HSWEP_DIAG_DDR_TRACE_ON,
 	HSWEP_DIAG_DDR_TRACE_OFF,
 	HSWEP_DIAG_SPPR_PLAN,
+	HSWEP_DIAG_SPPR_DRY,
 };
 
 struct hswep_trace_plan;
@@ -46,6 +47,7 @@ bool hswep_early_diag_boot(void);
 
 #define HSWEP_DIAG_DEFAULT_WINDOW_MS 1000u
 #define HSWEP_DIAG_LINE_SIZE 24
+#define HSWEP_DIAG_SPPR_DRY_PREFIX "sppr-dry "
 #define HSWEP_DIAG_UDR_MASK 1u
 
 struct hswep_early_diag_line {
@@ -73,6 +75,7 @@ void hswep_early_diag_rx_sample(struct hswep_early_diag_rx_info *info, uint8_t l
 void hswep_early_diag_rx_prefix(struct hswep_early_diag_rx_info *info, unsigned int matched);
 const char *hswep_early_diag_rx_end_name(enum hswep_early_diag_rx_end end);
 
+bool hswep_early_diag_dry_request(const char *text, unsigned int *scenario);
 bool hswep_early_diag_entry_suffix(const char *text, unsigned int length);
 bool hswep_early_diag_line_byte(struct hswep_early_diag_line *line, unsigned char byte,
 			      enum hswep_early_diag_command *command);
