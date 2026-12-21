@@ -46,7 +46,14 @@ enum hswep_ddr4_draft_status hswep_ddr4_2400_calculate(
 		return HSWEP_DDR4_DRAFT_DIMM;
 	if (!valid_spd_crc(raw))
 		return HSWEP_DDR4_DRAFT_SPD_CRC;
-	if ((raw[131] >> 4) != 1 || raw[133] != 4 || raw[134] != 0xb3 || raw[135] != 0x10)
+	const uint16_t rcd_id = (raw[134] << 8) | (raw[133] & 0x7f);
+	/* AAX99018 FFE582CE: ordinary RDIMM inventory excludes B304
+	 * revision zero before initial RCWs. Passing this exclusion does
+	 * not prove the separate runtime DIMM gate or vendor RCWs.
+	 */
+	if (rcd_id == 0xb304 && raw[135] == 0)
+		return HSWEP_DDR4_DRAFT_RCD_REV_ZERO;
+	if ((raw[131] >> 4) != 1 || raw[133] != 4 || rcd_id != 0xb304 || raw[135] != 0x10)
 		return HSWEP_DDR4_DRAFT_RCD;
 
 	struct hswep_ddr4_2400_draft result = {
