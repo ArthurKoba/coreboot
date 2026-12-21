@@ -4,6 +4,7 @@
 #include <arch/io.h>
 #include <arch/mmio.h>
 #include <arch/pci_io_cfg.h>
+#include <console/console.h>
 #include <device/pci_ops.h>
 #include <stdint.h>
 #include <southbridge/intel/common/lpc_def.h>
@@ -117,6 +118,17 @@ bool wellsburg_enable_sci(void)
 
 	if (cnt == UINT32_MAX)
 		return false;
+	/*
+	 * Retain evidence normally discarded below. SLP_TYP may be stale:
+	 * this is a register snapshot, not proof of an S5 power transition.
+	 */
+	if ((cnt & SLP_TYP) == (SLP_TYP_S5 << SLP_TYP_SHIFT)) {
+		const uint16_t status = read_pmbase16(PM1_STS);
+		const uint16_t enable = read_pmbase16(PM1_EN);
+
+		printk(BIOS_INFO, "Wellsburg: pre-FADT PM1 CNT=%08x STS=%04x EN=%04x\n",
+		       cnt, status, enable);
+	}
 	/* Clear stale sleep requests. Do not replay a global lock release. */
 	if ((cnt & (SCI_EN | SLP_TYP | SLP_EN)) != SCI_EN) {
 		cnt &= ~(SLP_TYP | SLP_EN | GBL_RLS);
