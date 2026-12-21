@@ -185,6 +185,35 @@ static enum hswep_sppr_lab_outcome failed(const struct lab_run *run)
 		SPPR_LAB_FAILED_RESTORED : SPPR_LAB_HELD;
 }
 
+enum hswep_sppr_selection hswep_sppr_lab_selection(const struct hswep_sppr_lab_report *report)
+{
+	if (!report)
+		return SPPR_SELECT_POSSIBLY_ISSUED;
+	if (report->confirmed & (1u << SPPR_SELECT_WR))
+		return SPPR_SELECT_CONFIRMED;
+	if ((report->attempted & (1u << SPPR_SELECT_WR)) &&
+	    !(report->failed_step == SPPR_SELECT_WR &&
+	      report->failure == SPPR_STEP_REFUSED_UNCHANGED))
+		return SPPR_SELECT_POSSIBLY_ISSUED;
+	return SPPR_SELECT_NOT_ISSUED;
+}
+
+bool hswep_sppr_lab_allows_boot(const struct hswep_sppr_lab_report *report)
+{
+	if (!report)
+		return false;
+	switch (report->outcome) {
+	case SPPR_LAB_BLOCKED:
+	case SPPR_LAB_REFUSED_UNCHANGED:
+	case SPPR_LAB_SEQUENCE_CONFIRMED:
+	case SPPR_LAB_FAILED_RESTORED:
+		return true;
+	case SPPR_LAB_HELD:
+		return false;
+	}
+	return false;
+}
+
 struct hswep_sppr_lab_report hswep_sppr_lab_run(const struct hswep_spd_inventory *inventory,
 	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence,
 	const struct hswep_sppr_lab_timing *timing, const struct hswep_sppr_transport *transport)

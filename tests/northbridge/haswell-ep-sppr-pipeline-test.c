@@ -288,6 +288,28 @@ static void test_lab_guards_waits_and_exit_order(void **state)
 	assert_int_equal(report.failed_step, SPPR_STEP_COUNT);
 }
 
+static void test_lab_selection_evidence_survives_cleanup(void **state)
+{
+	const struct hswep_sppr_evidence evidence = lab_fixture();
+	struct lab_mock mock = { .result[SPPR_SELECT_WR] = SPPR_STEP_TIMEOUT };
+	struct hswep_sppr_lab_report report = lab_run(&mock, &evidence, &lab_timing);
+
+	assert_int_equal(report.outcome, SPPR_LAB_FAILED_RESTORED);
+	assert_int_equal(hswep_sppr_lab_selection(&report), SPPR_SELECT_POSSIBLY_ISSUED);
+	assert_true(hswep_sppr_lab_allows_boot(&report));
+
+	mock = (struct lab_mock){ .result[SPPR_SELECT_WR] = SPPR_STEP_REFUSED_UNCHANGED };
+	report = lab_run(&mock, &evidence, &lab_timing);
+	assert_int_equal(hswep_sppr_lab_selection(&report), SPPR_SELECT_NOT_ISSUED);
+	assert_true(hswep_sppr_lab_allows_boot(&report));
+
+	mock = (struct lab_mock){ .result[SPPR_RESTORE] = SPPR_STEP_TIMEOUT };
+	report = lab_run(&mock, &evidence, &lab_timing);
+	assert_int_equal(hswep_sppr_lab_selection(&report), SPPR_SELECT_CONFIRMED);
+	assert_false(hswep_sppr_lab_allows_boot(&report));
+	assert_false(hswep_sppr_lab_allows_boot(NULL));
+}
+
 static void test_lab_unqualified_timing_refused_early(void **state)
 {
 	const struct hswep_sppr_evidence evidence = lab_fixture();
@@ -379,6 +401,7 @@ int main(void)
 		cmocka_unit_test(test_lab_parse_is_strict),
 		cmocka_unit_test(test_lab_no_transport_or_proof_means_zero_steps),
 		cmocka_unit_test(test_lab_guards_waits_and_exit_order),
+		cmocka_unit_test(test_lab_selection_evidence_survives_cleanup),
 		cmocka_unit_test(test_lab_unqualified_timing_refused_early),
 		cmocka_unit_test(test_lab_claim_and_prepare_refusal),
 		cmocka_unit_test(test_lab_timeout_recovery_precedes_restore),

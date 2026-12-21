@@ -25,6 +25,13 @@ enum hswep_sppr_lab_outcome {
 	SPPR_LAB_FAILED_RESTORED, SPPR_LAB_HELD,
 };
 
+/* Commands can be confirmed without confirming physical row remapping. */
+enum hswep_sppr_selection {
+	SPPR_SELECT_NOT_ISSUED,
+	SPPR_SELECT_POSSIBLY_ISSUED,
+	SPPR_SELECT_CONFIRMED,
+};
+
 struct hswep_sppr_lab_timing {
 	uint32_t tck_ps;	/* Qualified operating clock, not the SPD minimum. */
 	uint16_t trcd_ck, wl_ck, twr_ck;
@@ -70,6 +77,8 @@ struct hswep_sppr_transport {
 bool hswep_sppr_lab_parse(const char *args, size_t count, struct hswep_sppr_request *out);
 const char *hswep_sppr_step_name(enum hswep_sppr_step step);
 const char *hswep_sppr_lab_outcome_name(enum hswep_sppr_lab_outcome outcome);
+enum hswep_sppr_selection hswep_sppr_lab_selection(const struct hswep_sppr_lab_report *report);
+bool hswep_sppr_lab_allows_boot(const struct hswep_sppr_lab_report *report);
 struct hswep_sppr_lab_report hswep_sppr_lab_run(const struct hswep_spd_inventory *inventory,
 	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence,
 	const struct hswep_sppr_lab_timing *timing, const struct hswep_sppr_transport *transport);
