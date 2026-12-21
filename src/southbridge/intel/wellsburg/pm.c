@@ -1,30 +1,28 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
+#include <acpi/acpi.h>
 #include <arch/io.h>
 #include <arch/mmio.h>
 #include <arch/pci_io_cfg.h>
+#include <device/pci_ops.h>
 #include <stdint.h>
 #include <southbridge/intel/common/lpc_def.h>
 #include <southbridge/intel/common/pmbase.h>
 #include <southbridge/intel/common/pmutil.h>
 #include <southbridge/intel/common/rcba.h>
 
+#include "lpc.h"
 #include "pm.h"
 
-#define LPC_DEV		PCI_DEV(0, 31, 0)
-#define LPC_ID		0x8d448086
-#define ACPI_CNTL	0x44
 #define PMCON1_FIELD1	(1 << 11)
-#define ACPI_EN		(1 << 7)
-#define PMBASE_MASK	0xff80
 #define PMBASE_RTE	1
 #define RCBA_PM_CFG	0x3318
 #define PM_CFG_FIELD1_MASK	(7u << 24)
 #define PM_CFG_FIELD1_VALUE	(5u << 24)
 #define PM_TMR_MASK	0xffffff
 
-_Static_assert(WELLSBURG_PMBASE >= 0x100 && WELLSBURG_PMBASE <= 0xff80 &&
-	       !(WELLSBURG_PMBASE & 0x7f), "Invalid Wellsburg PMBASE");
+_Static_assert(WELLSBURG_PMBASE >= 0x100 && WELLSBURG_PMBASE <= LPC_BASE_MASK &&
+	       !(WELLSBURG_PMBASE & (LPC_IO_SIZE - 1)), "Invalid Wellsburg PMBASE");
 
 /*
  * C610/X99 PCH datasheet 330788-003, sections 12.1.13-14, 12.9.1.1
@@ -37,7 +35,7 @@ bool wellsburg_init_pm(void)
 	const uint32_t saved = inl(PCI_IO_CONFIG_INDEX);
 	const uint32_t base = WELLSBURG_PMBASE | PMBASE_RTE;
 	void *const pm_cfg = (void *)(uintptr_t)(CONFIG_FIXED_RCBA_MMIO_BASE + RCBA_PM_CFG);
-	uint32_t pmbase, gpiobase, cfg, start, now;
+	uint32_t pmbase, gpiobase, cfg;
 	uint16_t pmcon1;
 	uint8_t acpi;
 	bool ready = false;
@@ -54,7 +52,7 @@ bool wellsburg_init_pm(void)
 	if ((pmbase != PMBASE_RTE && pmbase != base) ||
 	    (acpi != 0 && acpi != ACPI_EN) ||
 	    ((acpi & ACPI_EN) && pmbase != base) ||
-	    gpiobase == UINT32_MAX || (gpiobase & PMBASE_MASK) == WELLSBURG_PMBASE)
+	    gpiobase == UINT32_MAX || (gpiobase & LPC_BASE_MASK) == WELLSBURG_PMBASE)
 		goto out;
 
 	cfg = read32(pm_cfg);
@@ -86,23 +84,44 @@ bool wellsburg_init_pm(void)
 			goto out;
 	}
 
-	/* A changing PM timer qualifies the I/O decode. Bound the polling
-	   independently of any clock that this initialization enables. */
-	if (lpc_get_pmbase() != WELLSBURG_PMBASE)
-		goto out;
-	start = read_pmbase32(PM1_TMR);
-	if (start == UINT32_MAX)
-		goto out;
-	for (unsigned int i = 0; i < 1024; i++) {
-		now = read_pmbase32(PM1_TMR);
-		if (now == UINT32_MAX)
-			goto out;
-		if ((now ^ start) & PM_TMR_MASK) {
-			ready = true;
-			break;
-		}
-	}
+	ready = wellsburg_pm_timer_ready();
 out:
 	outl(saved, PCI_IO_CONFIG_INDEX);
 	return ready;
+}
+
+/* The payload uses this counter for delays, even with LAPIC interrupts.
+   Bound the probe independently of the clock being tested. */
+bool wellsburg_pm_timer_ready(void)
+{
+	if (pci_s_read_config8(LPC_DEV, ACPI_CNTL) != ACPI_EN ||
+	    lpc_get_pmbase() != WELLSBURG_PMBASE)
+		return false;
+
+	const uint32_t start = read_pmbase32(PM1_TMR);
+	if (start == UINT32_MAX)
+		return false;
+	for (unsigned int i = 0; i < 1024; i++) {
+		uint32_t now = read_pmbase32(PM1_TMR);
+		if (now == UINT32_MAX)
+			return false;
+		if ((now ^ start) & PM_TMR_MASK)
+			return true;
+	}
+	return false;
+}
+
+bool wellsburg_enable_sci(void)
+{
+	uint32_t cnt = read_pmbase32(PM1_CNT);
+
+	if (cnt == UINT32_MAX)
+		return false;
+	/* Clear stale sleep requests. Do not replay a global lock release. */
+	if ((cnt & (SCI_EN | SLP_TYP | SLP_EN)) != SCI_EN) {
+		cnt &= ~(SLP_TYP | SLP_EN | GBL_RLS);
+		write_pmbase32(PM1_CNT, cnt | SCI_EN);
+		cnt = read_pmbase32(PM1_CNT);
+	}
+	return (cnt & (SCI_EN | SLP_TYP | SLP_EN)) == SCI_EN;
 }

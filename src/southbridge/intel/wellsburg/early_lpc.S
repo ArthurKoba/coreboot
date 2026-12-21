@@ -10,7 +10,8 @@
 #define RCBA_GCS		0x3410
 #define GCS_RPR			(1 << 2)
 #define LPC_COMA_MASK		7
-#define LPC_IO_ENABLE		0x10010000
+#define LPC_IO_ENABLE		((CONFIG_WELLSBURG_LPC_IO_ENABLE << 16) | \
+				 CONFIG_WELLSBURG_LPC_COMA_DECODE)
 
 /*
  * Called by the BSP after processor PCI routing is established.

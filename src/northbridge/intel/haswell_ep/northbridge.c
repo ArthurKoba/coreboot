@@ -1,34 +1,46 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-#include <arch/mmio.h>
+#include <acpi/acpi.h>
+#include <acpi/acpigen_pci.h>
 #include <cbmem.h>
 #include <console/console.h>
+#include <cpu/x86/lapic.h>
 #include <cpu/x86/mtrr.h>
 #include <device/device.h>
 #include <device/pci.h>
 #include <device/pci_ids.h>
 #include <halt.h>
 #include "early_fabric.h"
+#include "pci_root.h"
 
 /* IIO TOLM/TOHM hold inclusive limits with 64 MiB granularity. */
-static void iio_read_resources(struct device *dev)
+static void domain_read_resources(struct device *domain)
 {
-	uint32_t low = pci_read_config32(dev, 0xd0) & 0xfc000000;
-	uint64_t high = (uint64_t)pci_read_config32(dev, 0xd8) << 32 |
-			(pci_read_config32(dev, 0xd4) & 0xfc000000);
-	uintptr_t top = low + 64 * MiB;
-	high += 64 * MiB;
+	const struct device *dev = pcidev_path_behind(domain->downstream, PCI_DEVFN(5, 0));
+	if (!dev || !dev->enabled || dev->vendor != PCI_VID_INTEL ||
+	    dev->device != (HSWEP_IIO_ID >> 16))
+		die("Missing Haswell-EP IIO\n");
+
+	const uint32_t mask = ~(IIO_BLOCK_SIZE - 1);
+	const uintptr_t top = (pci_read_config32(dev, IIO_TOLM) & mask) + IIO_BLOCK_SIZE;
+	uint64_t high = (uint64_t)pci_read_config32(dev, IIO_TOHM_HI) << 32 |
+			(pci_read_config32(dev, IIO_TOHM) & mask);
+	high += IIO_BLOCK_SIZE;
 	if (top != cbmem_top() || top > HSWEP_ECAM_BASE || high < 4ULL * GiB)
 		die("Inconsistent IIO memory limits\n");
 
-	pci_dev_read_resources(dev);
+	/* Keep PCI producer windows above ECAM and remapped DRAM in _CRS. */
+	pci_domain_read_resources(domain);
+	find_resource(domain, IOINDEX_SUBTRACTIVE(1, 0))->base = HSWEP_ECAM_END;
+	find_resource(domain, IOINDEX_SUBTRACTIVE(2, 0))->base = high;
+
 	unsigned int index = 0x100;
-	ram_range(dev, index++, 0, 0xa0000);
-	mmio_from_to(dev, index++, 0xa0000, 1 * MiB);
-	ram_from_to(dev, index++, 1 * MiB, top);
+	ram_range(domain, index++, 0, 0xa0000);
+	mmio_from_to(domain, index++, 0xa0000, 1 * MiB);
+	ram_from_to(domain, index++, 1 * MiB, top);
 	if (high > 4ULL * GiB)
-		upper_ram_end(dev, index++, high);
-	mmio_from_to(dev, index++, HSWEP_ECAM_BASE, HSWEP_ECAM_LIMIT + 64 * MiB);
+		upper_ram_end(domain, index++, high);
+	mmio_from_to(domain, index++, HSWEP_ECAM_BASE, HSWEP_ECAM_END);
 	printk(BIOS_INFO, "Haswell-EP ramstage: TOLM %08lx TOHM %llx\n",
 	       (unsigned long)top, (unsigned long long)high);
 }
@@ -37,10 +49,13 @@ static void iio_init(struct device *dev)
 {
 	x86_setup_mtrrs_with_detect();
 	x86_mtrr_check();
+
+	/* This BSP-only port does not run the common MP initialization path. */
+	setup_lapic_interrupts();
 }
 
 static struct device_operations iio_ops = {
-	.read_resources = iio_read_resources,
+	.read_resources = pci_dev_read_resources,
 	.set_resources = pci_dev_set_resources,
 	.enable_resources = pci_dev_enable_resources,
 	.init = iio_init,
@@ -53,10 +68,37 @@ static const struct pci_driver iio_driver __pci_driver = {
 	.device = HSWEP_IIO_ID >> 16,
 };
 
+#if CONFIG(HAVE_ACPI_TABLES)
+unsigned long acpi_fill_madt(unsigned long current)
+{
+	/* Only the BSP is initialized until this port brings up APs. */
+	current = acpi_create_madt_one_lapic(current, 0, initial_lapicid());
+	return acpi_create_madt_lapic_nmis(current);
+}
+
+static const char *domain_acpi_name(const struct device *dev)
+{
+	return "PCI0";
+}
+#endif
+
+static void domain_scan_bus(struct device *dev)
+{
+	/* Bus 3f is reserved for the uncore, outside the PCI0 hierarchy. */
+	dev->downstream->max_subordinate = HSWEP_UNCORE_BUS - 1;
+	pci_host_bridge_scan_bus(dev);
+	dev->downstream->max_subordinate = dev->downstream->subordinate;
+}
+
 static struct device_operations domain_ops = {
-	.read_resources = pci_domain_read_resources,
+	.read_resources = domain_read_resources,
 	.set_resources = pci_domain_set_resources,
-	.scan_bus = pci_host_bridge_scan_bus,
+	.scan_bus = domain_scan_bus,
+	.final = hsw_ep_publish_pci_root,
+#if CONFIG(HAVE_ACPI_TABLES)
+	.acpi_name = domain_acpi_name,
+	.acpi_fill_ssdt = pci_domain_fill_ssdt,
+#endif
 };
 
 static void enable_dev(struct device *dev)

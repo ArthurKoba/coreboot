@@ -9,5 +9,7 @@
 
 /* Establish PM register access without changing sleep or wake policy. */
 bool wellsburg_init_pm(void);
+bool wellsburg_pm_timer_ready(void);
+bool wellsburg_enable_sci(void);
 
 #endif

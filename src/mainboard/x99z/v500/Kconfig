@@ -9,8 +9,17 @@ config BOARD_SPECIFIC_OPTIONS
 	select SOUTHBRIDGE_INTEL_WELLSBURG
 	select SUPERIO_NUVOTON_NCT6779D
 	select SUPERIO_NUVOTON_COMMON_COM_A
-	select NO_ECAM_MMCONF_SUPPORT
 	select BOOTBLOCK_PRE_C_BOARD_INIT
+	select HAVE_ACPI_TABLES
+	select ACPI_S1_NOT_SUPPORTED
+	select DISABLE_ACPI_HIBERNATE
+
+# COMA at 3f8h and Super I/O configuration at 2eh/2fh.
+config WELLSBURG_LPC_IO_ENABLE
+	default 0x1001
+
+config WELLSBURG_LPC_COMA_DECODE
+	default 0
 
 config X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS
 	bool "Log DDR4-2400 research inputs without changing memory settings"
