@@ -55,6 +55,16 @@ config X99Z_V500_EARLY_DIAG_RX_TRACE
 	  and progress through the fixed diagnostic prefix. The timeout,
 	  accepted commands and ordinary boot decision are unchanged.
 
+config X99Z_V500_EARLY_DIAG_BOOT_TO_MENU
+	bool "Enter the early diagnostic menu in a dedicated bench build"
+	depends on X99Z_V500_EARLY_DIAG_MENU && !X99Z_V500_EARLY_DIAG_RX_TRACE
+	default n
+	help
+	  Explicitly build a bench-only image that enters the menu before SPD
+	  without waiting for a timed UART request. The standard firmware
+	  should leave this off. No memory stage or repair runs on entry.
+	  The operator must choose to step or continue the required stages.
+
 config X99Z_V500_SPPR_LAB
 	bool "Report the DDR4 sPPR laboratory plan (no hardware execution)"
 	default n

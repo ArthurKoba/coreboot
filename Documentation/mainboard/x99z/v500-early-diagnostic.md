@@ -26,6 +26,16 @@ window; an upstream TX acknowledgement alone is not proof of delivery.
 A timeout with a completed prefix and `diag-selector=1` localizes the
 remaining uncertainty to the suffix, line ending, receive errors or timing.
 
+If the bench has reliable ordinary UART input but cannot deliver the
+request within the one-second window, a separate build can explicitly
+set `CONFIG_X99Z_V500_EARLY_DIAG_BOOT_TO_MENU=y` (default off). Keep the
+RX trace option off for this different experiment. The firmware prints
+`EARLY DIAG bench profile: entering before SPD` and waits in the same
+restricted prompt without a timed entry token. A missing console does
+not request the menu. This profile does not start a repair or skip
+memory, ECC or CBMEM. It is not an ordinary boot configuration: an
+operator must issue `step` or `continue` after the prompt appears.
+
 The restricted `EARLY-DIAG>` prompt takes one plain command per line:
 
 | Command | Effect |

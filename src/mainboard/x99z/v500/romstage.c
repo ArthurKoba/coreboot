@@ -9,6 +9,7 @@
 #include <arch/romstage.h>
 #include <console/console.h>
 #include <console/uart.h>
+#include <drivers/uart/uart8250reg.h>
 #include <delay.h>
 #include <timer.h>
 #include <cf9_reset.h>
@@ -740,6 +741,15 @@ struct hswep_trace_plan *mainboard_trace_prepare(void)
 					     HSWEP_DIAG_RX_UART_UNAVAILABLE, &rx);
 		return &boot_trace;
 	}
+#if CONFIG(X99Z_V500_EARLY_DIAG_BOOT_TO_MENU)
+	if (inb(base + UART8250_LSR) == 0xff) {
+		printk(BIOS_INFO, "EARLY DIAG bench profile: no console, normal boot\n");
+		return &boot_trace;
+	}
+	early_diag_requested = true;
+	printk(BIOS_INFO, "EARLY DIAG bench profile: entering before SPD\n");
+	return &boot_trace;
+#endif
 	printk(BIOS_INFO, "TRACE READY %u\n", HSWEP_TRACE_PLAN_MAX);
 	if (CONFIG(X99Z_V500_EARLY_DIAG_MENU))
 		printk(BIOS_INFO, "EARLY DIAG READY: !DRS:diag followed by LF\n");
