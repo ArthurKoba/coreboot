@@ -321,6 +321,16 @@ static bool lab_sio_s5_access(struct lab_sio_s5_state *state, bool prepare, bool
 	if (e0 == UINT8_MAX || e4 == UINT8_MAX || e5 == UINT8_MAX ||
 	    e6 == UINT8_MAX || e7 == UINT8_MAX)
 		goto restore_selector;
+
+	/*
+	 * NCT6779D LDN A CRE4[6:5] selects what to do after G3:
+	 * 00 = off, 01 = on, 10 = pre-state, 11 = user flag in CRE6[4].
+	 * A read-back of CRE6 alone is not evidence of an S5 wake policy.
+	 */
+	const unsigned int g3_policy = (e4 >> 5) & 3;
+	printk(BIOS_INFO, "LAB S5 SIO G3 policy=%u user-off=%u user-flag-selected=%u\n",
+	       g3_policy, !!(e6 & LAB_SIO_SAVED_OFF), g3_policy == 3);
+
 	if (!prepare && !restore) {
 		ok = true;
 		goto restore_selector;
@@ -523,7 +533,8 @@ static bool lab_clear_transition_status(void)
 static void lab_request_s5(bool disable_pcie_wake, bool prepare_sio)
 {
 	struct lab_sio_s5_state sio = { 0 };
-	uint32_t cnt = inl(LAB_PMBASE + 4);
+	bool sleep_type_staged = false;
+	const uint32_t cnt = inl(LAB_PMBASE + 4);
 	uint16_t en = inw(LAB_PMBASE + 2);
 	uint32_t smi = inl(LAB_PMBASE + 0x30);
 
@@ -554,8 +565,8 @@ static void lab_request_s5(bool disable_pcie_wake, bool prepare_sio)
 	/* PM1_CNT has only BM_RLD and SCI_EN as ordinary low R/W bits.
 	 * SCI_EN is qualified zero; do not copy reserved or write-only bits.
 	 */
-	cnt = (cnt & (1 << 1)) | (SLP_TYP_S5 << SLP_TYP_SHIFT);
-	outl(cnt, LAB_PMBASE + 4);
+	sleep_type_staged = true;
+	outl((cnt & BM_RLD) | (SLP_TYP_S5 << SLP_TYP_SHIFT), LAB_PMBASE + 4);
 	if ((inl(LAB_PMBASE + 4) & SLP_TYP) != (SLP_TYP_S5 << SLP_TYP_SHIFT))
 		goto abort;
 
@@ -575,6 +586,14 @@ static void lab_request_s5(bool disable_pcie_wake, bool prepare_sio)
 	udelay(500000);
 	printk(BIOS_INFO, "LAB PM S5 returned to CPU; shutdown unconfirmed\n");
 abort:
+	if (sleep_type_staged) {
+		const uint32_t mask = SLP_TYP | BM_RLD | SCI_EN;
+
+		/* Do not leave an S5 selector after a failed experiment. */
+		outl(cnt & mask, LAB_PMBASE + 4);
+		if ((inl(LAB_PMBASE + 4) & mask) != (cnt & mask))
+			printk(BIOS_ERR, "LAB S5 PM1_CNT restore unconfirmed\n");
+	}
 	if (sio.valid && !lab_sio_s5_access(&sio, false, true))
 		printk(BIOS_ERR, "LAB S5 SIO restore unconfirmed\n");
 	if (disable_pcie_wake) {
