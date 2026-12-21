@@ -989,6 +989,11 @@ enum hswep_early_diag_stage hswep_early_diag_current(void)
 	return early_stage;
 }
 
+bool hswep_early_diag_sppr_window_open(void)
+{
+	return hswep_early_diag_sppr_in_window(early_stage, map_state == MAP_DONE, cbmem_online());
+}
+
 void hswep_early_diag_step(struct hswep_trace_plan *trace)
 {
 	bool ok;

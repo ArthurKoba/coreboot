@@ -94,6 +94,13 @@ bool hswep_early_diag_can_handoff(enum hswep_early_diag_stage stage,
 	return stage == HSWEP_DIAG_HANDOFF && map_done && cbmem_ready;
 }
 
+bool hswep_early_diag_sppr_in_window(enum hswep_early_diag_stage stage,
+				    bool map_done, bool cbmem_ready)
+{
+	/* ECC is the next stage, not one already completed. */
+	return stage == HSWEP_DIAG_ECC && map_done && !cbmem_ready;
+}
+
 const char *hswep_early_diag_stage_name(enum hswep_early_diag_stage stage)
 {
 	switch (stage) {

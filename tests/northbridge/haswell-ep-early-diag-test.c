@@ -65,6 +65,17 @@ static void test_handoff_requires_all_stages(void **state)
 	}
 }
 
+static void test_sppr_window_before_ecc(void **state)
+{
+	(void)state;
+	for (enum hswep_early_diag_stage s = HSWEP_DIAG_MEMORY; s <= HSWEP_DIAG_FAILED; s++) {
+		for (unsigned int map = 0; map < 2; map++)
+			for (unsigned int cbmem = 0; cbmem < 2; cbmem++)
+				assert_int_equal(hswep_early_diag_sppr_in_window(s, map, cbmem),
+						 s == HSWEP_DIAG_ECC && map && !cbmem);
+	}
+}
+
 static void test_failure_latches(void **state)
 {
 	(void)state;
@@ -112,6 +123,8 @@ static void test_sppr_preview_syntax(void **state)
 	assert_int_equal(command, HSWEP_DIAG_INVALID);
 	assert_int_equal(feed(&line, "P300030150Ag\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_INVALID);
+	assert_int_equal(feed(&line, "sppr-run 300030150af\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
 }
 
 int main(void)
@@ -119,6 +132,7 @@ int main(void)
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_entry_token),
 		cmocka_unit_test(test_sppr_preview_syntax),
+		cmocka_unit_test(test_sppr_window_before_ecc),
 		cmocka_unit_test(test_commands),
 		cmocka_unit_test(test_invalid_commands),
 		cmocka_unit_test(test_required_stages),

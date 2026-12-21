@@ -59,6 +59,9 @@ enum hswep_early_diag_stage hswep_early_diag_next(enum hswep_early_diag_stage st
 						bool completed);
 bool hswep_early_diag_can_handoff(enum hswep_early_diag_stage stage,
 				 bool map_done, bool cbmem_ready);
+bool hswep_early_diag_sppr_in_window(enum hswep_early_diag_stage stage,
+				    bool map_done, bool cbmem_ready);
+bool hswep_early_diag_sppr_window_open(void);
 const char *hswep_early_diag_stage_name(enum hswep_early_diag_stage stage);
 uint8_t hswep_early_diag_udr(uint8_t current, bool marked);
 

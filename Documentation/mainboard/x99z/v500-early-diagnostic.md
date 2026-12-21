@@ -38,7 +38,20 @@ With the separately default-off sPPR preview option, `P` prints syntax
 and `Pcsrbbrrrrdd` previews a plan after confirmed memory using cached
 SPD. The existing preview receives no hardware transport; it cannot
 issue a repair, write the DIMM, or continue boot. It returns to the
-same prompt.
+same prompt. `status` reports `sPPR=preview-only` separately from
+`phase-window=map-done/pre-ecc`. The phase window opens only after
+normal controller handoff (`NORMAL`, `MRC_DONE`) and the map CPU test,
+while the next step is ECC and CBMEM is still offline. It closes as
+soon as ECC has run. An open phase window is not hardware admission:
+the transport must still qualify the exact DIMM, command/data routing,
+refresh ownership and restoration before any explicit operation can be
+supported. No execution command is accepted by this build.
+
+An eventual execution command must return to the same early menu only
+with a known controller and refresh state, without replaying memory
+training. No continuation through ECC, CBMEM or PostCAR is permitted
+if that state is unknown. Returning to the menu after an issued
+sequence must not be reported as a verified remap.
 
 A real `postcar starting` banner proves PostCAR entry; the preceding
 `IMC leaving CAR for postcar` alone does not. Do not mix messages

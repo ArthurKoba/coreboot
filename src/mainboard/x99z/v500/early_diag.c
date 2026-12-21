@@ -45,6 +45,9 @@ static void status(const struct early_menu *menu)
 		printk(BIOS_INFO, " last-attempt=%s reset-required",
 		       hswep_early_diag_stage_name(menu->attempted));
 	printk(BIOS_INFO, "\n");
+	if (CONFIG(X99Z_V500_SPPR_LAB))
+		printk(BIOS_INFO, "EARLY DIAG sPPR=preview-only phase-window=%s\n",
+		       hswep_early_diag_sppr_window_open() ? "map-done/pre-ecc" : "closed");
 }
 
 static void trace_status(const struct early_menu *menu)
