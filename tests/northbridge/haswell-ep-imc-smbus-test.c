@@ -1940,6 +1940,20 @@ static void test_2400_draft(void **unused)
 	profile_test_set_crc(raw, 128);
 	assert_int_equal(hswep_ddr4_2400_calculate(&dimm, raw, &spd, 0x306f2, 0x20000283,
 						0, 0x0c20, &plan), HSWEP_DDR4_DRAFT_RCD);
+
+	spd.tck_min_ps = 833;
+	raw[131] = 0x19;
+	raw[135] = 0;
+	profile_test_set_crc(raw, 128);
+	plan.ratio = 0x55;
+	assert_int_equal(hswep_ddr4_2400_calculate(&dimm, raw, &spd, 0x306f2, 0x20000283,
+						0, 0x0c20, &plan), HSWEP_DDR4_DRAFT_RCD_REV_ZERO);
+	assert_int_equal(plan.ratio, 0x55);
+	raw[135] = 0x11;
+	profile_test_set_crc(raw, 128);
+	assert_int_equal(hswep_ddr4_2400_calculate(&dimm, raw, &spd, 0x306f2, 0x20000283,
+						0, 0x0c20, &plan), HSWEP_DDR4_DRAFT_RCD);
+	assert_int_equal(plan.ratio, 0x55);
 }
 
 static void test_mem_clock_request(void **unused)
