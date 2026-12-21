@@ -18,6 +18,9 @@
 #include "early_fabric.h"
 #include "imc_smbus.h"
 #include "training_debug.h"
+#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
+#include "early_diag.h"
+#endif
 #include "memory_map.h"
 #include "raminit_internal.h"
 
@@ -400,14 +403,21 @@ void fill_postcar_frame(struct postcar_frame *pcf)
 	postcar_frame_add_mtrr(pcf, cbmem_top() - 16 * MiB, 16 * MiB, MTRR_TYPE_WRBACK);
 }
 
-static void boot_from_dram(bool checked)
+static bool boot_ecc(bool checked)
 {
 	printk(BIOS_INFO, "IMC initializing DRAM ECC\n");
 	if (!hswep_walk_dram(&memory_map, checked ? DRAM_TEST : DRAM_CLEAR)) {
 		printk(BIOS_ERR, "IMC ECC initialization failed\n");
-		return;
+		return false;
 	}
 	printk(BIOS_INFO, "IMC ECC initialized, CBMEM top=%08lx\n", (unsigned long)cbmem_top());
+	return true;
+}
+
+static void boot_from_dram(bool checked)
+{
+	if (!boot_ecc(checked))
+		return;
 	cbmem_initialize_empty();
 	if (romstage_handoff_init(false) < 0)
 		die("Unable to initialize romstage handoff\n");
@@ -971,6 +981,52 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 	return true;
 }
 
+#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
+static enum hswep_early_diag_stage early_stage;
+
+enum hswep_early_diag_stage hswep_early_diag_current(void)
+{
+	return early_stage;
+}
+
+void hswep_early_diag_step(struct hswep_trace_plan *trace)
+{
+	bool ok;
+
+	switch (early_stage) {
+	case HSWEP_DIAG_MEMORY:
+		ok = hswep_collect_spd() && initialize_memory(trace) && map_state == MAP_DONE;
+		break;
+	case HSWEP_DIAG_ECC:
+		ok = map_state == MAP_DONE && boot_ecc(false);
+		break;
+	case HSWEP_DIAG_CBMEM:
+		if (map_state != MAP_DONE) {
+			ok = false;
+			break;
+		}
+		cbmem_initialize_empty();
+		ok = cbmem_online();
+		break;
+	default:
+		return;
+	}
+	early_stage = hswep_early_diag_next(early_stage, ok);
+}
+
+bool hswep_early_diag_boot(void)
+{
+	if (!hswep_early_diag_can_handoff(early_stage, map_state == MAP_DONE, cbmem_online()) ||
+	    romstage_handoff_init(false) < 0) {
+		early_stage = HSWEP_DIAG_FAILED;
+		printk(BIOS_ERR, "EARLY DIAG PostCAR handoff blocked\n");
+		return false;
+	}
+	printk(BIOS_INFO, "IMC leaving CAR for postcar\n");
+	prepare_and_run_postcar();
+}
+#endif
+
 void __noreturn romstage_main(void)
 {
 	uint32_t id;
@@ -987,6 +1043,12 @@ void __noreturn romstage_main(void)
 	       pci_io_read_config32(IIO_DEV, IIO_MMCFG_LIMIT));
 
 	struct hswep_trace_plan *trace = mainboard_trace_prepare();
+#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
+	if (mainboard_early_diag_requested()) {
+		mainboard_early_diag(trace);
+		die("EARLY DIAG unexpected return");
+	}
+#endif
 	const bool diagnostic_hold = training_debug_armed() || (trace && trace->count);
 	if (!hswep_collect_spd())
 		printk(BIOS_ERR, "Haswell-EP SPD inventory incomplete\n");

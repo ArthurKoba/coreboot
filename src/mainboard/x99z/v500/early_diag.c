@@ -1,0 +1,246 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+#include <arch/io.h>
+#include <console/console.h>
+#include <console/uart.h>
+#include <delay.h>
+#include <drivers/uart/uart8250reg.h>
+#include <halt.h>
+#include <northbridge/intel/haswell_ep/early_diag.h>
+#if CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS)
+#include <northbridge/intel/haswell_ep/ddr_diag_menu.h>
+#endif
+
+#define COMA_BASE 0x3f8
+#define UART_RX_ERRORS (UART8250_LSR_OE | UART8250_LSR_PE | UART8250_LSR_FE | UART8250_LSR_BI)
+
+struct early_menu {
+	struct hswep_trace_plan *trace;
+	struct hswep_early_diag_line input;
+	uintptr_t base;
+	enum hswep_early_diag_stage attempted;
+	bool trace_enabled;
+	bool udr_saved;
+	bool original_mark;
+};
+
+static void help(void)
+{
+	printk(BIOS_INFO, "EARLY DIAG commands: help status step continue exit trace "
+	       "trace-on trace-off udr mark-on mark-off\n");
+	if (CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS))
+		printk(BIOS_INFO, "EARLY DIAG DDR commands: pcu imc ddr-plan "
+		       "ddr-trace-on ddr-trace-off\n");
+	if (CONFIG(X99Z_V500_SPPR_LAB))
+		printk(BIOS_INFO, "EARLY DIAG Pcsrbbrrrrdd: read-only plan, no repair\n");
+	printk(BIOS_INFO, "step: memory, ECC, then CBMEM; continue/exit: finish and boot\n");
+}
+
+static void status(const struct early_menu *menu)
+{
+	enum hswep_early_diag_stage stage = hswep_early_diag_current();
+
+	printk(BIOS_INFO, "EARLY DIAG stage=%s", hswep_early_diag_stage_name(stage));
+	if (stage == HSWEP_DIAG_FAILED)
+		printk(BIOS_INFO, " last-attempt=%s reset-required",
+		       hswep_early_diag_stage_name(menu->attempted));
+	printk(BIOS_INFO, "\n");
+}
+
+static void trace_status(const struct early_menu *menu)
+{
+	printk(BIOS_INFO, "EARLY DIAG trace=%s linked-CBMEM-trace=%s\n",
+	       menu->trace_enabled ? "on" : "off",
+	       CONFIG(X99Z_V500_CBMEM_HANDOFF_TRACE) ? "on" : "off");
+}
+
+static bool udr_available(const struct early_menu *menu)
+{
+	return menu->base == COMA_BASE && CONFIG_TTYS0_BASE == COMA_BASE;
+}
+
+static bool set_mark(struct early_menu *menu, bool enabled, bool save)
+{
+	if (!udr_available(menu)) {
+		printk(BIOS_INFO, "EARLY DIAG COMA UDR unavailable\n");
+		return false;
+	}
+	const uint16_t port = menu->base + UART8250_SCR;
+	const uint8_t before = inb(port);
+	if (save && !menu->udr_saved) {
+		menu->original_mark = (before & HSWEP_DIAG_UDR_MASK) != 0;
+		menu->udr_saved = true;
+	}
+	const uint8_t wanted = hswep_early_diag_udr(before, enabled);
+	if (wanted != before)
+		outb(wanted, port);
+	const uint8_t actual = inb(port);
+	printk(BIOS_INFO, "EARLY DIAG COMA UDR mask=01 %02x -> %02x (%s)\n",
+	       before, actual, actual == wanted ? "ok" : "readback mismatch");
+	return actual == wanted;
+}
+
+static void read_udr(const struct early_menu *menu)
+{
+	if (!udr_available(menu)) {
+		printk(BIOS_INFO, "EARLY DIAG COMA UDR unavailable\n");
+		return;
+	}
+	printk(BIOS_INFO, "EARLY DIAG COMA UDR=%02x diagnostic-mask=01\n",
+	       inb(menu->base + UART8250_SCR));
+}
+
+static bool step(struct early_menu *menu)
+{
+	enum hswep_early_diag_stage stage = hswep_early_diag_current();
+
+	if (stage == HSWEP_DIAG_FAILED || stage == HSWEP_DIAG_HANDOFF)
+		return false;
+	menu->attempted = stage;
+	if (menu->trace_enabled)
+		printk(BIOS_INFO, "EARLY DIAG TRACE begin %s\n",
+		       hswep_early_diag_stage_name(stage));
+	hswep_early_diag_step(menu->trace);
+	if (menu->trace_enabled)
+		printk(BIOS_INFO, "EARLY DIAG TRACE end %s -> %s\n",
+		       hswep_early_diag_stage_name(stage),
+		       hswep_early_diag_stage_name(hswep_early_diag_current()));
+	return true;
+}
+
+static void continue_boot(struct early_menu *menu)
+{
+	while (step(menu))
+		;
+	if (hswep_early_diag_current() != HSWEP_DIAG_HANDOFF) {
+		status(menu);
+		return;
+	}
+	if (menu->udr_saved && !set_mark(menu, menu->original_mark, false)) {
+		printk(BIOS_ERR, "EARLY DIAG cannot restore diagnostic mark; try continue again\n");
+		return;
+	}
+	menu->udr_saved = false;
+	menu->attempted = HSWEP_DIAG_HANDOFF;
+	if (!hswep_early_diag_boot())
+		status(menu);
+}
+
+static bool ddr_diagnostic(enum hswep_early_diag_command command)
+{
+#if CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS)
+	switch (command) {
+	case HSWEP_DIAG_PCU: return hswep_ddr_menu_command(HSWEP_DDR_MENU_PCU);
+	case HSWEP_DIAG_IMC: return hswep_ddr_menu_command(HSWEP_DDR_MENU_IMC);
+	case HSWEP_DIAG_DDR_PLAN: return hswep_ddr_menu_command(HSWEP_DDR_MENU_PLAN);
+	case HSWEP_DIAG_DDR_TRACE_ON: return hswep_ddr_menu_command(HSWEP_DDR_MENU_TRACE_ON);
+	case HSWEP_DIAG_DDR_TRACE_OFF: return hswep_ddr_menu_command(HSWEP_DDR_MENU_TRACE_OFF);
+	default:
+		break;
+	}
+#else
+	(void)command;
+#endif
+	return false;
+}
+
+static void sppr_plan(const struct early_menu *menu)
+{
+#if CONFIG(X99Z_V500_SPPR_LAB)
+	const char *args = menu->input.data + 1;
+	if (!args[0]) {
+		printk(BIOS_INFO, "EARLY DIAG use Pcsrbbrrrrdd for a read-only plan\n");
+		return;
+	}
+	const enum hswep_early_diag_stage stage = hswep_early_diag_current();
+	if (stage == HSWEP_DIAG_MEMORY || stage == HSWEP_DIAG_FAILED) {
+		printk(BIOS_INFO, "EARLY DIAG sPPR plan requires confirmed memory\n");
+		return;
+	}
+	mainboard_early_diag_sppr_preview(args, 11);
+#else
+	(void)menu;
+	printk(BIOS_INFO, "EARLY DIAG sPPR plan not built\n");
+#endif
+}
+
+static void dispatch(struct early_menu *menu, enum hswep_early_diag_command command)
+{
+	switch (command) {
+	case HSWEP_DIAG_HELP:
+		help();
+		break;
+	case HSWEP_DIAG_STATUS:
+		status(menu);
+		break;
+	case HSWEP_DIAG_STEP:
+		step(menu);
+		status(menu);
+		break;
+	case HSWEP_DIAG_CONTINUE:
+		continue_boot(menu);
+		break;
+	case HSWEP_DIAG_TRACE:
+		trace_status(menu);
+		break;
+	case HSWEP_DIAG_TRACE_ON:
+	case HSWEP_DIAG_TRACE_OFF:
+		menu->trace_enabled = command == HSWEP_DIAG_TRACE_ON;
+		trace_status(menu);
+		break;
+	case HSWEP_DIAG_UDR:
+		read_udr(menu);
+		break;
+	case HSWEP_DIAG_MARK_ON:
+	case HSWEP_DIAG_MARK_OFF:
+		set_mark(menu, command == HSWEP_DIAG_MARK_ON, true);
+		break;
+	case HSWEP_DIAG_SPPR_PLAN:
+		sppr_plan(menu);
+		break;
+	case HSWEP_DIAG_PCU:
+	case HSWEP_DIAG_IMC:
+	case HSWEP_DIAG_DDR_PLAN:
+	case HSWEP_DIAG_DDR_TRACE_ON:
+	case HSWEP_DIAG_DDR_TRACE_OFF:
+		if (!ddr_diagnostic(command))
+			printk(BIOS_INFO, "EARLY DIAG DDR observation unavailable\n");
+		break;
+	default:
+		printk(BIOS_INFO, "EARLY DIAG invalid command; use help\n");
+		break;
+	}
+}
+
+void mainboard_early_diag(struct hswep_trace_plan *trace)
+{
+	struct early_menu menu = {
+		.trace = trace,
+		.base = uart_platform_base(CONFIG_UART_FOR_CONSOLE),
+	};
+
+	if (!menu.base)
+		die("EARLY DIAG console unavailable");
+	help();
+	status(&menu);
+	printk(BIOS_INFO, "EARLY-DIAG>\n");
+
+	for (;;) {
+		enum hswep_early_diag_command command;
+		const uint8_t us = inb(menu.base + UART8250_LSR);
+		if (us == 0xff)
+			die("EARLY DIAG lost console");
+		if (us & UART_RX_ERRORS) {
+			if (us & UART8250_LSR_DR)
+				(void)inb(menu.base);
+			menu.input.invalid = true;
+		} else if (us & UART8250_LSR_DR) {
+			if (hswep_early_diag_line_byte(&menu.input, inb(menu.base), &command)) {
+				dispatch(&menu, command);
+				printk(BIOS_INFO, "EARLY-DIAG>\n");
+			}
+		} else {
+			udelay(10);
+		}
+	}
+}

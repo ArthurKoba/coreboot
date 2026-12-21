@@ -1,0 +1,46 @@
+# X99Z-V500 early boot diagnostic menu
+
+`CONFIG_X99Z_V500_EARLY_DIAG_MENU` is off by default. In a test build, the
+existing one-second **pre-memory** UART request window advertises
+`EARLY DIAG READY: !DRS:diag followed by LF`. Send that complete token
+followed by LF (CRLF is also accepted). With no token the normal boot
+decision is unchanged. This choice is per boot: nothing is persisted in
+CMOS or an EFI variable, and EFI cannot change a stage already executed.
+
+The restricted `EARLY-DIAG>` prompt takes one plain command per line:
+
+| Command | Effect |
+|---|---|
+| `help`, `status` | Show available commands and the last confirmed state. |
+| `step` | Run one required stage: normal memory initialization including MAP_DONE, mandatory ECC clear, then CBMEM initialization. |
+| `continue`, `exit` | Finish all remaining required stages and enter the normal PostCAR path. Does not repeat completed stages or exit into the unrestricted legacy LAB. |
+| `trace`, `trace-on`, `trace-off` | Show or toggle the menu's before/after-stage messages. Also report whether the finer CBMEM instrumentation was compiled in; the command does not change it. |
+| `udr`, `mark-on`, `mark-off` | Read the user-defined byte of the configured COMA UART, or change just its diagnostic bit 0. No user-supplied address, mask or value. |
+| `pcu`, `imc`, `ddr-plan`, `ddr-trace-on`, `ddr-trace-off` | Optional DDR inspection commands, gated by the existing DDR research option and the read-only helper's trained-map checks. |
+
+`cbmem-ready` is reported only after `cbmem_online()` confirms return from
+the hooks. A missing map, failed clear, failed CBMEM initialization, or
+failed handoff is reported as blocked, not complete. After an attempted
+stage fails, do not replay it; a new boot is required. A failed
+diagnostic UDR restore is reported before leaving the menu. The operator
+can retry that exit without repeating memory, ECC or CBMEM.
+
+COMA is deliberately qualified at the board's normal 0x3f8 decode and
+its existing bootblock Super I/O identity check. Nuvoton's UART UDR is
+a temporary byte (standard UART scratch offset +7, documented as UDR
+in Nuvoton's UART register map and §10.9). The firmware changes only
+mask 0x01, reads back the result, and restores the original bit on
+exit while preserving the other bits. The prompt does not expose
+arbitrary port or MMIO access, UART mode changes, SPD programming, or
+sPPR execution.
+
+With the separately default-off sPPR preview option, `P` prints syntax
+and `Pcsrbbrrrrdd` previews a plan after confirmed memory using cached
+SPD. The existing preview receives no hardware transport; it cannot
+issue a repair, write the DIMM, or continue boot. It returns to the
+same prompt.
+
+A real `postcar starting` banner proves PostCAR entry; the preceding
+`IMC leaving CAR for postcar` alone does not. Do not mix messages
+from different starts or treat a missing line in a lossy UART stream
+as proof of a stalled processor.

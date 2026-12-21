@@ -18,6 +18,9 @@
 #include <device/pnp_ops.h>
 #include <superio/nuvoton/common/nuvoton.h>
 #include <superio/nuvoton/nct6779d/nct6779d.h>
+#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
+#include <northbridge/intel/haswell_ep/early_diag.h>
+#endif
 #include <northbridge/intel/haswell_ep/early_fabric.h>
 #include <northbridge/intel/haswell_ep/imc_smbus.h>
 #include <northbridge/intel/haswell_ep/training_debug.h>
@@ -702,10 +705,20 @@ static void lab_trace_read(const char args[HSWEP_TRACE_ARG_LEN])
  */
 static struct hswep_trace_plan boot_trace;
 
+#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
+static bool early_diag_requested;
+
+bool mainboard_early_diag_requested(void)
+{
+	return early_diag_requested;
+}
+#endif
+
 struct hswep_trace_plan *mainboard_trace_prepare(void)
 {
 	static const char prefix[] = "!DRS:";
 	bool debug = false;
+	bool diagnostic = false;
 	const uintptr_t base = uart_platform_base(CONFIG_UART_FOR_CONSOLE);
 	char args[HSWEP_TRACE_PLAN_MAX_LEN];
 	unsigned int pos = 0, len = 0;
@@ -715,6 +728,8 @@ struct hswep_trace_plan *mainboard_trace_prepare(void)
 	if (!base || !CONFIG(HAVE_MONOTONIC_TIMER))
 		return &boot_trace;
 	printk(BIOS_INFO, "TRACE READY %u\n", HSWEP_TRACE_PLAN_MAX);
+	if (CONFIG(X99Z_V500_EARLY_DIAG_MENU))
+		printk(BIOS_INFO, "EARLY DIAG READY: !DRS:diag followed by LF\n");
 	stopwatch_init_msecs_expire(&sw, 1000);
 	while (!stopwatch_expired(&sw)) {
 		uint8_t status = inb(base + 5);
@@ -742,10 +757,22 @@ struct hswep_trace_plan *mainboard_trace_prepare(void)
 		}
 		if (pos == sizeof(prefix) - 1) {
 			debug = c == 'x';
-			pos = debug || c == 'a' ? pos + 1 : 0;
+			diagnostic = CONFIG(X99Z_V500_EARLY_DIAG_MENU) && c == 'd';
+			pos = debug || diagnostic || c == 'a' ? pos + 1 : 0;
 			continue;
 		}
 		if (c == '\n') {
+#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
+			if (diagnostic) {
+				if (hswep_early_diag_entry_suffix(args, len)) {
+					early_diag_requested = true;
+					break;
+				}
+				printk(BIOS_INFO, "EARLY DIAG ERR entry token\n");
+				pos = len = 0;
+				continue;
+			}
+#endif
 			if (debug && training_debug_parse(args, len)) {
 				printk(BIOS_INFO, "DBG ARMED\n");
 				break;
@@ -811,6 +838,13 @@ static void lab_sppr_preview(const char *args, unsigned int count)
 		printk(BIOS_INFO, " %s", hswep_sppr_step_name(step));
 	printk(BIOS_INFO, "\n");
 }
+
+#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
+void mainboard_early_diag_sppr_preview(const char *args, unsigned int length)
+{
+	lab_sppr_preview(args, length);
+}
+#endif
 #endif
 
 void mainboard_romstage_entry(void)

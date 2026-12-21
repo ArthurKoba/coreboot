@@ -36,6 +36,15 @@ config X99Z_V500_CBMEM_HANDOFF_TRACE
 	  Add serial observation markers to the existing CBFS cache migration
 	  and romstage handoff. Do not change the boot policy.
 
+config X99Z_V500_EARLY_DIAG_MENU
+	bool "Enable an opt-in early serial boot diagnostic menu"
+	default n
+	help
+	  Accept !DRS:diag in the existing pre-memory UART request window.
+	  Walk the standard memory, ECC and CBMEM stages, or continue through
+	  all remaining stages. An unsupported or failed stage blocks the
+	  diagnostic handoff. No request leaves the usual boot path unchanged.
+
 config X99Z_V500_SPPR_LAB
 	bool "Report the DDR4 sPPR laboratory plan (no hardware execution)"
 	default n

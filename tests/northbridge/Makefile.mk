@@ -43,3 +43,8 @@ haswell-ep-sppr-pipeline-test-srcs += src/device/dram/ddr_common.c src/device/dr
 haswell-ep-sppr-pipeline-test-srcs += tests/stubs/console.c tests/stubs/die.c
 haswell-ep-sppr-pipeline-test-syssrcs += tests/northbridge/haswell-ep-sppr-pipeline-input.c
 haswell-ep-sppr-pipeline-test-stage := romstage
+
+tests-y += haswell-ep-early-diag-test
+haswell-ep-early-diag-test-srcs += tests/northbridge/haswell-ep-early-diag-test.c
+haswell-ep-early-diag-test-srcs += src/northbridge/intel/haswell_ep/early_diag.c
+haswell-ep-early-diag-test-stage := romstage

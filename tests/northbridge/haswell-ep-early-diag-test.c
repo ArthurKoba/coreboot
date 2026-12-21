@@ -1,0 +1,130 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+#include <northbridge/intel/haswell_ep/early_diag.h>
+#include <tests/test.h>
+
+static unsigned int feed(struct hswep_early_diag_line *line, const char *input,
+			 enum hswep_early_diag_command *command)
+{
+	unsigned int commands = 0;
+	for (; *input; input++)
+		commands += hswep_early_diag_line_byte(line, *input, command);
+	return commands;
+}
+
+static void test_commands(void **state)
+{
+	(void)state;
+	struct hswep_early_diag_line line = { 0 };
+	enum hswep_early_diag_command command = HSWEP_DIAG_INVALID;
+	assert_int_equal(feed(&line, "step", &command), 0);
+	assert_int_equal(feed(&line, "\r\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_STEP);
+	assert_int_equal(feed(&line, "continue\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_CONTINUE);
+	assert_int_equal(feed(&line, "exit\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_CONTINUE);
+}
+
+static void test_invalid_commands(void **state)
+{
+	(void)state;
+	struct hswep_early_diag_line line = { 0 };
+	enum hswep_early_diag_command command;
+	assert_int_equal(feed(&line, "udr 0x3ff\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+	assert_int_equal(feed(&line, "xmark-on\x1b\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+	assert_int_equal(feed(&line, "0123456789012345678901234continue\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+	assert_int_equal(feed(&line, "mark-on\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_MARK_ON);
+}
+
+static void test_required_stages(void **state)
+{
+	(void)state;
+	enum hswep_early_diag_stage next = HSWEP_DIAG_MEMORY;
+	next = hswep_early_diag_next(next, true);
+	assert_int_equal(next, HSWEP_DIAG_ECC);
+	next = hswep_early_diag_next(next, true);
+	assert_int_equal(next, HSWEP_DIAG_CBMEM);
+	next = hswep_early_diag_next(next, true);
+	assert_int_equal(next, HSWEP_DIAG_HANDOFF);
+	assert_int_equal(hswep_early_diag_next(next, true), HSWEP_DIAG_HANDOFF);
+}
+
+static void test_handoff_requires_all_stages(void **state)
+{
+	(void)state;
+	for (enum hswep_early_diag_stage s = HSWEP_DIAG_MEMORY; s <= HSWEP_DIAG_FAILED; s++) {
+		for (unsigned int map = 0; map < 2; map++)
+			for (unsigned int cbmem = 0; cbmem < 2; cbmem++)
+				assert_int_equal(hswep_early_diag_can_handoff(s, map, cbmem),
+						 s == HSWEP_DIAG_HANDOFF && map && cbmem);
+	}
+}
+
+static void test_failure_latches(void **state)
+{
+	(void)state;
+	for (enum hswep_early_diag_stage s = HSWEP_DIAG_MEMORY; s < HSWEP_DIAG_HANDOFF; s++)
+		assert_int_equal(hswep_early_diag_next(s, false), HSWEP_DIAG_FAILED);
+	assert_int_equal(hswep_early_diag_next(HSWEP_DIAG_FAILED, true), HSWEP_DIAG_FAILED);
+}
+
+static void test_udr_mask(void **state)
+{
+	(void)state;
+	for (unsigned int raw = 0; raw < 256; raw++) {
+		uint8_t marked = hswep_early_diag_udr(raw, true);
+		uint8_t plain = hswep_early_diag_udr(raw, false);
+		assert_int_equal(marked, raw | 1);
+		assert_int_equal(plain, raw & ~1u);
+		assert_int_equal(hswep_early_diag_udr(marked, raw & 1), raw);
+		assert_int_equal(hswep_early_diag_udr(plain, raw & 1), raw);
+	}
+}
+
+static void test_entry_token(void **state)
+{
+	(void)state;
+	assert_true(hswep_early_diag_entry_suffix("iag", 3));
+	assert_true(hswep_early_diag_entry_suffix("iag\r", 4));
+	assert_false(hswep_early_diag_entry_suffix("ia", 2));
+	assert_false(hswep_early_diag_entry_suffix("iagx", 4));
+	assert_false(hswep_early_diag_entry_suffix("IAG", 3));
+}
+
+static void test_sppr_preview_syntax(void **state)
+{
+	(void)state;
+	struct hswep_early_diag_line line = { 0 };
+	enum hswep_early_diag_command command;
+	assert_int_equal(feed(&line, "P\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_SPPR_PLAN);
+	assert_int_equal(feed(&line, "P300030150Af\r\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_SPPR_PLAN);
+	assert_string_equal(line.data + 1, "300030150Af");
+	assert_int_equal(feed(&line, "P3000\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+	assert_int_equal(feed(&line, "P300030150Afx\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+	assert_int_equal(feed(&line, "P300030150Ag\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+}
+
+int main(void)
+{
+	const struct CMUnitTest tests[] = {
+		cmocka_unit_test(test_entry_token),
+		cmocka_unit_test(test_sppr_preview_syntax),
+		cmocka_unit_test(test_commands),
+		cmocka_unit_test(test_invalid_commands),
+		cmocka_unit_test(test_required_stages),
+		cmocka_unit_test(test_handoff_requires_all_stages),
+		cmocka_unit_test(test_failure_latches),
+		cmocka_unit_test(test_udr_mask),
+	};
+	return cmocka_run_group_tests(tests, NULL, NULL);
+}
