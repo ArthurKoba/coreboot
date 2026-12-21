@@ -837,10 +837,14 @@ void __noreturn romstage_main(void)
 	       pci_io_read_config32(IIO_DEV, IIO_MMCFG_LIMIT));
 
 	struct hswep_trace_plan *trace = mainboard_trace_prepare();
+	const bool diagnostic_hold = training_debug_armed() || (trace && trace->count);
 	if (!hswep_collect_spd())
 		printk(BIOS_ERR, "Haswell-EP SPD inventory incomplete\n");
 	else if (!initialize_memory(trace))
 		printk(BIOS_ERR, "Haswell-EP RAM initialization incomplete\n");
+	else if (!diagnostic_hold && map_state == MAP_DONE)
+		boot_from_dram(false);
+	/* A requested diagnostic hold or a failed boot returns to the monitor. */
 	mainboard_romstage_entry();
 	die("End of CAR monitor\n");
 }
