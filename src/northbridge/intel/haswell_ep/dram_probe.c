@@ -15,6 +15,7 @@
 #define WINDOW_SIZE (1u << 20)
 #define TEST_BASE (16u * WINDOW_SIZE)
 #define LINE_BYTES 64u
+#define DRAM_CLEAR_FENCE_LINES 16u
 #define ROW_STEP 8192u
 #define PATTERN 0x96a55a69u
 
@@ -111,6 +112,7 @@ static __attribute__((target("sse4.1"))) bool walk_lines(uintptr_t start, uintpt
 		uint32_t tag, enum hswep_walk mode, bool verify, uint64_t phys)
 {
 	unsigned int step = mode == DRAM_SAMPLE ? ROW_STEP : LINE_BYTES;
+	unsigned int pending = 0;
 	for (uintptr_t line = start; line < end; line += step, tag += step / LINE_BYTES) {
 		uint32_t value = mode == DRAM_CLEAR ? 0 : PATTERN ^ tag;
 		if (!verify) {
@@ -119,8 +121,12 @@ static __attribute__((target("sse4.1"))) bool walk_lines(uintptr_t start, uintpt
 				"pshufd $0, %%xmm0, %%xmm0\n"
 				".irp off,0,16,32,48\n"
 				"movntdq %%xmm0, \\off(%0)\n"
-				".endr\n"
-				"mfence" :: "r"(line), "r"(value) : "xmm0", "memory");
+				".endr\n" :: "r"(line), "r"(value) : "xmm0", "memory");
+			/* The page fence drains any short batch before the PAE remap. */
+			if (mode != DRAM_CLEAR || ++pending == DRAM_CLEAR_FENCE_LINES) {
+				asm volatile ("mfence" ::: "memory");
+				pending = 0;
+			}
 			continue;
 		}
 		unsigned int different;
