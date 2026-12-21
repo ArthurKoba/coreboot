@@ -165,6 +165,7 @@ struct lab_run {
 	const struct hswep_sppr_transport *transport;
 	struct hswep_sppr_lab_report *report;
 	struct hswep_sppr_dq_beat selection_beat;
+	struct hswep_sppr_mr_snapshot snapshot;
 };
 
 static enum hswep_sppr_dq_drive step_dq_drive(enum hswep_sppr_step step)
@@ -185,9 +186,24 @@ static struct hswep_sppr_dq_beat step_beat(const struct lab_run *run, enum hswep
 	return (struct hswep_sppr_dq_beat){ 0 };
 }
 
+static bool qualify_mr_snapshot(struct lab_run *run)
+{
+	const struct hswep_sppr_mr_snapshot *s = run->transport->mr_snapshot;
+	const struct hswep_sppr_dimm_row *target = &run->request->address;
+	struct hswep_sppr_mrs enter;
+
+	if (!s || s->training_epoch != run->transport->training_epoch ||
+	    s->rank.channel != target->channel || s->rank.slot != target->slot ||
+	    s->rank.dimm_rank != target->dimm_rank ||
+	    !hswep_sppr_lab_mrs(s->profile, s->normal_mr4, SPPR_ENTER, &enter))
+		return false;
+	run->snapshot = *s;
+	return true;
+}
+
 static enum hswep_sppr_step_result perform(const struct lab_run *run, enum hswep_sppr_step step)
 {
-	const struct hswep_sppr_event event = {
+	struct hswep_sppr_event event = {
 		.step = step,
 		.wait_ck = wait_clocks(step, run->timing),
 		.deadline_us = run->timing->deadline_us,
@@ -196,6 +212,8 @@ static enum hswep_sppr_step_result perform(const struct lab_run *run, enum hswep
 		.selection_beat = step_beat(run, step),
 	};
 
+	event.mrs_valid = hswep_sppr_lab_mrs(run->snapshot.profile, run->snapshot.normal_mr4,
+		step, &event.mrs);
 	run->report->attempted |= 1u << step;
 	enum hswep_sppr_step_result rc =
 		run->transport->perform(run->transport->ctx, run->request, &event);
@@ -298,6 +316,11 @@ struct hswep_sppr_lab_report hswep_sppr_lab_run(const struct hswep_spd_inventory
 	for (enum hswep_sppr_step step = SPPR_CLAIM; step <= SPPR_RELEASE; step++) {
 		enum hswep_sppr_step_result rc = perform(&run, step);
 
+		if (rc == SPPR_STEP_CONFIRMED && step == SPPR_SNAPSHOT && !qualify_mr_snapshot(&run)) {
+			report.confirmed &= ~(1u << SPPR_SNAPSHOT);
+			report.mr_snapshot_unqualified = true;
+			rc = SPPR_STEP_REFUSED_UNCHANGED;
+		}
 		if (rc == SPPR_STEP_CONFIRMED)
 			continue;
 		report.failed_step = step;

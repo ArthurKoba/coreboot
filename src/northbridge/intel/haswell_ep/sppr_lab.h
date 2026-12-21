@@ -42,6 +42,13 @@ struct hswep_sppr_mrs {
 	uint32_t address; /* Logical DRAM address, not a controller FIFO word. */
 };
 
+struct hswep_sppr_mr_snapshot {
+	enum hswep_sppr_mr_profile profile;
+	struct hswep_sppr_dimm_row rank; /* Only channel, slot and dimm_rank are used. */
+	uint64_t training_epoch;
+	uint32_t normal_mr4;
+};
+
 struct hswep_sppr_lab_timing {
 	uint32_t tck_ps;	/* Qualified operating clock, not the SPD minimum. */
 	uint16_t trcd_ck, wl_ck, twr_ck;
@@ -59,6 +66,8 @@ struct hswep_sppr_event {
 	uint32_t wait_ck;
 	uint32_t deadline_us;
 	uint64_t training_epoch;
+	bool mrs_valid;
+	struct hswep_sppr_mrs mrs;
 	enum hswep_sppr_dq_drive dq_drive;
 	struct hswep_sppr_dq_beat selection_beat; /* Valid when dq_drive is not NOT_SPECIFIED. */
 };
@@ -66,7 +75,7 @@ struct hswep_sppr_event {
 struct hswep_sppr_lab_report {
 	uint32_t planned, attempted, confirmed;
 	unsigned int admission_blockers;
-	bool transport_unavailable, timing_unqualified;
+	bool transport_unavailable, timing_unqualified, mr_snapshot_unqualified;
 	enum hswep_sppr_dq_status dq_status;
 	enum hswep_sppr_lab_outcome outcome;
 	enum hswep_sppr_step failed_step, cleanup_failed_step;
@@ -94,6 +103,8 @@ struct hswep_sppr_transport {
 	/* Backend owns the real training epoch and direct on-wire coverage.
 	 * Reconfirm both under ownership before issuing any DRAM command. */
 	const struct hswep_sppr_dq_map *dq_map;
+	/* Populated by backend during a confirmed read-only SNAPSHOT under CLAIM. */
+	const struct hswep_sppr_mr_snapshot *mr_snapshot;
 	uint64_t training_epoch;
 	struct hswep_sppr_dq_beat covered;
 	enum hswep_sppr_step_result (*perform)(void *ctx,

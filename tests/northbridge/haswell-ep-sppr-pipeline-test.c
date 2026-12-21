@@ -214,13 +214,23 @@ static struct hswep_sppr_dq_map lab_dq_map(void)
 	return map;
 }
 
+static struct hswep_sppr_mr_snapshot lab_mr_snapshot(void)
+{
+	return (struct hswep_sppr_mr_snapshot) {
+		.profile = SPPR_MR_PROFILE_MICRON_8GB_REV_T,
+		.rank = ch3_rank1.address, .training_epoch = 1, .normal_mr4 = 0x882,
+	};
+}
+
 static struct hswep_sppr_lab_report lab_run(struct lab_mock *mock,
 	const struct hswep_sppr_evidence *evidence, const struct hswep_sppr_lab_timing *timing)
 {
 	const struct hswep_sppr_dq_map map = lab_dq_map();
+	const struct hswep_sppr_mr_snapshot snapshot = lab_mr_snapshot();
 	const struct hswep_sppr_transport transport = {
 		.ctx = mock, .perform = lab_mock_step,
 		.dq_map = &map, .training_epoch = map.training_epoch,
+		.mr_snapshot = &snapshot,
 		.covered = { .data = UINT64_MAX, .ecc = UINT8_MAX },
 	};
 
@@ -317,6 +327,29 @@ static void test_lab_no_ecc_coverage_means_no_claim(void **state)
 	assert_int_equal(mock.count, 0);
 }
 
+static void test_lab_bad_mr_snapshot_does_not_prepare(void **state)
+{
+	const struct hswep_sppr_evidence evidence = lab_fixture();
+	struct lab_mock mock = { 0 };
+	const struct hswep_sppr_dq_map map = lab_dq_map();
+	struct hswep_sppr_mr_snapshot snapshot = lab_mr_snapshot();
+	const struct hswep_sppr_transport transport = {
+		.ctx = &mock, .perform = lab_mock_step,
+		.dq_map = &map, .training_epoch = map.training_epoch,
+		.mr_snapshot = &snapshot, .covered = { .data = UINT64_MAX, .ecc = UINT8_MAX },
+	};
+
+	snapshot.training_epoch++;
+	const struct hswep_sppr_lab_report report =
+		hswep_sppr_lab_run(&inventory, &ch3_rank1, &evidence, &lab_timing, &transport);
+
+	assert_true(report.mr_snapshot_unqualified);
+	assert_int_equal(report.failed_step, SPPR_SNAPSHOT);
+	assert_int_equal(mock.count, 3);
+	assert_int_equal(mock.event[2].step, SPPR_RELEASE);
+	assert_true(hswep_sppr_lab_allows_boot(&report));
+}
+
 static void test_lab_guards_waits_and_exit_order(void **state)
 {
 	const struct hswep_sppr_evidence evidence = lab_fixture();
@@ -350,6 +383,15 @@ static void test_lab_guards_waits_and_exit_order(void **state)
 			    "sequence-confirmed-effect-unverified");
 	assert_int_equal(report.confirmed, report.planned);
 	assert_int_equal(report.dq_status, HSWEP_SPPR_DQ_OK);
+	assert_true(mock.event[SPPR_ENTER].mrs_valid);
+	assert_int_equal(mock.event[SPPR_ENTER].mrs.mr, 4);
+	assert_int_equal(mock.event[SPPR_ENTER].mrs.address, 0x8a2);
+	assert_true(mock.event[SPPR_GUARD_3].mrs_valid);
+	assert_int_equal(mock.event[SPPR_GUARD_3].mrs.mr, 0);
+	assert_int_equal(mock.event[SPPR_GUARD_3].mrs.address, 0x3ff);
+	assert_true(mock.event[SPPR_EXIT].mrs_valid);
+	assert_int_equal(mock.event[SPPR_EXIT].mrs.address, 0x882);
+	assert_false(mock.event[SPPR_SELECT_WR].mrs_valid);
 	assert_int_equal(mock.event[SPPR_ENTER].dq_drive, SPPR_DQ_ALL_HIGH);
 	assert_int_equal(mock.event[SPPR_ENTER].selection_beat.data, UINT64_MAX);
 	assert_int_equal(mock.event[SPPR_ENTER].selection_beat.ecc, UINT8_MAX);
@@ -476,6 +518,7 @@ int main(void)
 		cmocka_unit_test(test_lab_parse_is_strict),
 		cmocka_unit_test(test_lab_no_transport_or_proof_means_zero_steps),
 		cmocka_unit_test(test_lab_no_ecc_coverage_means_no_claim),
+		cmocka_unit_test(test_lab_bad_mr_snapshot_does_not_prepare),
 		cmocka_unit_test(test_lab_guards_waits_and_exit_order),
 		cmocka_unit_test(test_lab_selection_evidence_survives_cleanup),
 		cmocka_unit_test(test_lab_unqualified_timing_refused_early),
