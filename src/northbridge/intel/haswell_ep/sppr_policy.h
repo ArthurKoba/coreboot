@@ -45,4 +45,41 @@ struct hswep_sppr_evidence {
 unsigned int hswep_sppr_plan_blockers(const struct hswep_spd_inventory *inventory,
 	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence);
 
+#define HSWEP_SPPR_X4_GROUPS 18
+#define HSWEP_SPPR_DQ_PER_GROUP 4
+
+/* Verified transport pin order for one trained DIMM rank, not SPD order.
+ * Pin indices 0..63 address the backend data bitmap; 64..71 its ECC byte.
+ * The caller must pass the live training epoch and discard this map on
+ * retraining, topology change, or reset. No current backend supplies it.
+ */
+struct hswep_sppr_dq_map {
+	uint64_t training_epoch;
+	struct hswep_sppr_dimm_row rank; /* Only channel, slot and dimm_rank are used. */
+	uint8_t pin[HSWEP_SPPR_X4_GROUPS][HSWEP_SPPR_DQ_PER_GROUP];
+};
+
+struct hswep_sppr_dq_beat {
+	uint64_t data;
+	uint8_t ecc;
+};
+
+enum hswep_sppr_dq_status {
+	HSWEP_SPPR_DQ_OK,
+	HSWEP_SPPR_DQ_NO_PROOF,
+	HSWEP_SPPR_DQ_BAD_MAP,
+	HSWEP_SPPR_DQ_PARTIAL_BACKEND,
+};
+
+/* Pattern for each of the 8 sPPR WRITE beats: selected x4 low, all else high.
+ * covered names independently controllable on-wire pins after controller data
+ * transformations; ordinary ECC generation is not direct control.
+ * This only composes a pattern; ACT and command execution are separate gates.
+ * The output stays unchanged on any error.
+ */
+enum hswep_sppr_dq_status hswep_sppr_select_dq(const struct hswep_spd_inventory *inventory,
+	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence,
+	const struct hswep_sppr_dq_map *map, uint64_t live_training_epoch,
+	struct hswep_sppr_dq_beat covered, struct hswep_sppr_dq_beat *out);
+
 #endif

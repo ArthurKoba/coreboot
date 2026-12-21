@@ -186,6 +186,80 @@ static void test_evidence_is_tied_to_snapshot_and_exact_target(void **state)
 			 ALL_EVIDENCE_BLOCKERS);
 }
 
+static struct hswep_sppr_dq_map synthetic_dq_map(void)
+{
+	struct hswep_sppr_dq_map map = { .training_epoch = 17, .rank = request.address };
+
+	for (unsigned int group = 0; group < HSWEP_SPPR_X4_GROUPS; group++)
+		for (unsigned int bit = 0; bit < HSWEP_SPPR_DQ_PER_GROUP; bit++)
+			map.pin[group][bit] = group * HSWEP_SPPR_DQ_PER_GROUP + bit;
+	return map;
+}
+
+static const struct hswep_sppr_dq_beat all_pins = { UINT64_MAX, UINT8_MAX };
+
+static void test_dq_beat_uses_map_not_logical_group_index(void **state)
+{
+	fixture(0x11, 0x60, true);
+	struct hswep_sppr_evidence evidence = complete_evidence();
+	struct hswep_sppr_dq_map map = synthetic_dq_map();
+	struct hswep_sppr_dq_beat out = { 0 };
+
+	assert_int_equal(hswep_sppr_select_dq(&inventory, &request, &evidence, &map, 17,
+		all_pins, &out), HSWEP_SPPR_DQ_OK);
+	assert_true(out.data == UINT64_MAX);
+	assert_int_equal(out.ecc, 0x0f);
+	map.pin[15][3] = 71; /* Exercise a non-identity permutation. */
+	map.pin[17][3] = 63;
+	evidence.single_act_verified = false; /* Pattern construction is not ACT. */
+	assert_int_equal(hswep_sppr_select_dq(&inventory, &request, &evidence, &map, 17,
+		all_pins, &out), HSWEP_SPPR_DQ_OK);
+	assert_true(out.data == UINT64_MAX >> 1);
+	assert_int_equal(out.ecc, 0x8f);
+}
+
+static void test_dq_proof_bound_to_rank_epoch_and_spd(void **state)
+{
+	struct hswep_spd_endpoint *ep = fixture(0x11, 0x60, true);
+	struct hswep_sppr_evidence evidence = complete_evidence();
+	struct hswep_sppr_dq_map map = synthetic_dq_map();
+	struct hswep_sppr_dq_beat out = { 1, 2 };
+
+	assert_int_equal(hswep_sppr_select_dq(&inventory, &request, &evidence, NULL, 17,
+		all_pins, &out), HSWEP_SPPR_DQ_NO_PROOF);
+	assert_int_equal(hswep_sppr_select_dq(&inventory, &request, &evidence, &map, 18,
+		all_pins, &out), HSWEP_SPPR_DQ_NO_PROOF);
+	map.rank.slot++;
+	assert_int_equal(hswep_sppr_select_dq(&inventory, &request, &evidence, &map, 17,
+		all_pins, &out), HSWEP_SPPR_DQ_NO_PROOF);
+	map.rank.slot--;
+	ep->raw[400] ^= 1;
+	assert_int_equal(hswep_sppr_select_dq(&inventory, &request, &evidence, &map, 17,
+		all_pins, &out), HSWEP_SPPR_DQ_NO_PROOF);
+	assert_int_equal(out.data, 1);
+	assert_int_equal(out.ecc, 2);
+}
+
+static void test_dq_rejects_bad_map_and_partial_backend(void **state)
+{
+	fixture(0x11, 0x60, true);
+	struct hswep_sppr_evidence evidence = complete_evidence();
+	struct hswep_sppr_dq_map map = synthetic_dq_map();
+	struct hswep_sppr_dq_beat out = { 1, 2 };
+	struct hswep_sppr_dq_beat no_ecc = { UINT64_MAX, 0 };
+
+	assert_int_equal(hswep_sppr_select_dq(&inventory, &request, &evidence, &map, 17,
+		no_ecc, &out), HSWEP_SPPR_DQ_PARTIAL_BACKEND);
+	map.pin[0][0] = 1; /* Reject duplicates among even the non-target devices. */
+	assert_int_equal(hswep_sppr_select_dq(&inventory, &request, &evidence, &map, 17,
+		all_pins, &out), HSWEP_SPPR_DQ_BAD_MAP);
+	map.pin[0][0] = 72;
+	assert_int_equal(hswep_sppr_select_dq(&inventory, &request, &evidence, &map, 17,
+		all_pins, &out), HSWEP_SPPR_DQ_BAD_MAP);
+	assert_int_equal(out.data, 1);
+	assert_int_equal(out.ecc, 2);
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -195,6 +269,9 @@ int main(void)
 		cmocka_unit_test(test_invalid_target),
 		cmocka_unit_test(test_act_and_ecc_dq_are_independent),
 		cmocka_unit_test(test_evidence_is_tied_to_snapshot_and_exact_target),
+		cmocka_unit_test(test_dq_beat_uses_map_not_logical_group_index),
+		cmocka_unit_test(test_dq_proof_bound_to_rank_epoch_and_spd),
+		cmocka_unit_test(test_dq_rejects_bad_map_and_partial_backend),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);
