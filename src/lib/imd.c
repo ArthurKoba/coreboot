@@ -401,6 +401,9 @@ int imd_create_tiered_empty(struct imd *imd,
 	if (imdr_create_empty(imdr, lg_root_size, lg_entry_align) != 0)
 		return -1;
 
+	if (CONFIG(X99Z_V500_CBMEM_HANDOFF_TRACE) && ENV_SEPARATE_ROMSTAGE)
+		printk(BIOS_INFO, "DRS CBMEM large IMD creation returned\n");
+
 	/* Calculate the size of the small region to request. */
 	sm_region_size = root_num_entries(sm_root_size) * sm_entry_align;
 	sm_region_size += sm_root_size;
