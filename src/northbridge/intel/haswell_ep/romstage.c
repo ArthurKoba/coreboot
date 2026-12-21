@@ -170,6 +170,20 @@ static void report_timing_candidate(void)
 	}
 	printk(BIOS_INFO, "Haswell-EP CAPID1=%08x CAPID3=%08x CAPID6=%08x standard limit=%u MT/s\n",
 	       caps.capid1, caps.capid3, caps.capid6, caps.max_mts);
+	if (CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS)) {
+		const int bus = hswep_uncore_bus();
+		uint32_t capid5 = UINT32_MAX;
+		uint32_t clock = UINT32_MAX;
+
+		if (bus >= 0) {
+			capid5 = read_config(PCI_DEV(bus, 30, 3), 0x98);
+			if (read_config(PCI_DEV(bus, 30, 1), 0) == 0x2f998086)
+				clock = read_config(PCI_DEV(bus, 30, 1), 0x98);
+		}
+		printk(BIOS_INFO,
+		       "X99Z DDR research capture: CPUID=%08x CAPID1=%08x CAPID3=%08x CAPID5=%08x PCU1_98=%08x\n",
+		       cpuid_eax(1), caps.capid1, caps.capid3, capid5, clock);
+	}
 	if (!caps.max_mts || !inventory.timing_constraints_valid)
 		return;
 	if (caps.capid3 & (1u << 19))
@@ -427,6 +441,30 @@ void hswep_debug_map(char command)
 	printk(BIOS_INFO, "MAP END %c stage=%u\n", command, map_state);
 }
 
+static int predict_ddrio_column(uint32_t capid)
+{
+	if (capid == UINT32_MAX)
+		return -1;
+	const int code = (capid >> 6) & 3;
+
+	return code < 2 ? 2 - code : 0;
+}
+
+static void report_ddrio_selector_prediction(unsigned int bus, uint32_t capid4,
+					     unsigned int rate, unsigned int mask)
+{
+	const uint32_t capid5 = read_config(PCI_DEV(bus, 30, 3), 0x98);
+
+	/* Stock class 0 discards bit 8, so both offline estimates use [7:6].
+	 * These predictions are not passed into the DDRIO programming path.
+	 */
+	printk(BIOS_INFO,
+	       "X99Z DDR selector prediction only: CPUID=%08x BUS=%02x "
+	       "CAPID4=%08x CAPID5=%08x RATE=%u CH_MASK=%02x PORT_COL=%d STOCK_CLASS0_COL=%d\n",
+	       cpuid_eax(1), bus, capid4, capid5, rate, mask,
+	       predict_ddrio_column(capid4), predict_ddrio_column(capid5));
+}
+
 static bool initialize_memory(struct hswep_trace_plan *trace)
 {
 	struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL];
@@ -458,7 +496,13 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 		printk(BIOS_ERR, "Haswell-EP JEDEC MR plan invalid\n");
 		return false;
 	}
+	if (CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS))
+		printk(BIOS_INFO, "X99Z DDR research plan only: %u MT/s MR2=%04x MR4=%04x\n",
+		       inventory.candidate_mts, mr[2] & 0x3fff, mr[4] & 0x3fff);
 	const uint32_t capid4 = read_config(PCI_DEV(bus, 30, 3), 0x94);
+	if (CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS))
+		report_ddrio_selector_prediction(bus, capid4, inventory.candidate_mts,
+						 plan.channel_mask);
 	if (capid4 == UINT32_MAX || !hswep_configure_imc_geometry(&cfg, &plan))
 		return false;
 	printk(BIOS_INFO, "Haswell-EP IMC geometry programmed: %u MiB channels=%02x ECC-capable=%u\n",

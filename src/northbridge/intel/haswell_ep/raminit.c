@@ -2376,7 +2376,21 @@ static bool rcven_quiesce(volatile uint8_t *ras)
 
 #define RCVEN_MAX_RANKS 2
 
+#if CONFIG(NORTHBRIDGE_INTEL_HASWELL_EP_RCVEN_REPORT)
+#define RCVEN_REPORT(owner, field, value) ((owner)->diag.field = (value))
+#else
+#define RCVEN_REPORT(owner, field, value) do { } while (0)
+#endif
+
 struct rcven_report {
+#if CONFIG(NORTHBRIDGE_INTEL_HASWELL_EP_RCVEN_REPORT)
+	struct {
+		const char *reason;
+		uint32_t windows;
+		uint8_t attempts;
+		uint8_t rt, io, rt_attempt, io_attempt;
+	} diag;
+#endif
 	uint16_t center[HSWEP_MAX_LANES][2];
 	uint16_t peak[HSWEP_MAX_LANES][2];
 	uint16_t width[HSWEP_MAX_LANES][2];
@@ -2401,6 +2415,12 @@ struct rcven_channel {
 };
 
 struct rcven_training {
+#if CONFIG(NORTHBRIDGE_INTEL_HASWELL_EP_RCVEN_REPORT)
+	struct {
+		const char *stage;
+		int8_t ch, rank;
+	} diag;
+#endif
 	volatile uint8_t *global;
 	volatile uint8_t *ras;
 	unsigned int mask;
@@ -2685,22 +2705,34 @@ static bool rcven_centers(struct rcven_channel *c, unsigned int r)
 	for (unsigned int lane = 0; lane < ddrio_lanes(&c->ddrio); lane++)
 		for (unsigned int n = 0; n < 2; n++)
 			if (!hswep_rcven_window(c->pass[lane][n], &report->center[lane][n],
-						&report->width[lane][n]))
+						&report->width[lane][n])) {
 				valid = false;
+			} else {
+				RCVEN_REPORT(report, windows, report->diag.windows |
+					(1u << (2 * lane + n)));
+			}
 	memcpy(c->delay, report->center, sizeof(c->delay));
 	return valid;
 }
 
 enum preamble_status { STEP_ERROR, STEP_MISSED, STEP_ALIGNED, STEP_PENDING };
 
+static inline enum preamble_status rcven_step_done(struct rcven_report *p,
+	enum preamble_status status, const char *reason)
+{
+	RCVEN_REPORT(p, reason, reason);
+	return status;
+}
+
 static enum preamble_status rcven_step(struct rcven_channel *c, unsigned int r, bool first)
 {
+	struct rcven_report *p = &c->report[r];
 	uint16_t count[HSWEP_MAX_LANES][2];
 	const unsigned int lanes = ddrio_lanes(&c->ddrio);
 	unsigned int low = 0, below_threshold = 0;
 
 	if (!rcven_read_counters(&c->ddrio, count))
-		return STEP_ERROR;
+		return rcven_step_done(p, STEP_ERROR, "preamble-counter-error");
 	for (unsigned int lane = 0; lane < lanes; lane++)
 		for (unsigned int n = 0; n < 2; n++) {
 			if (count[lane][n] < RCVEN_THRESHOLD)
@@ -2709,10 +2741,10 @@ static enum preamble_status rcven_step(struct rcven_channel *c, unsigned int r, 
 				low |= 1u << (2 * lane + n);
 		}
 
-	c->report[r].low = low;
-	c->report[r].below_threshold = below_threshold;
+	p->low = low;
+	p->below_threshold = below_threshold;
 	if (first && below_threshold)
-		return STEP_MISSED;
+		return rcven_step_done(p, STEP_MISSED, "first-sample-below");
 
 	if (low == (1u << (2 * lanes)) - 1) {
 		/* The rank limit applies to the earliest coarse delay after the
@@ -2723,13 +2755,15 @@ static enum preamble_status rcven_step(struct rcven_channel *c, unsigned int r, 
 			for (unsigned int n = 0; n < 2; n++) {
 				c->delay[lane][n] += 32;
 				if (c->delay[lane][n] > RCVEN_DELAY_MASK)
-					return STEP_MISSED;
+					return rcven_step_done(p, STEP_MISSED,
+							       "quarter-period-delay-limit");
 				earliest = MIN(earliest, c->delay[lane][n]);
 			}
 		if ((earliest >> 6) > 2)
-			return STEP_MISSED;
-		return rcven_program_delays(&c->ddrio, c->saved[r], c->delay) ?
-			STEP_ALIGNED : STEP_ERROR;
+			return rcven_step_done(p, STEP_MISSED, "earliest-coarse-limit");
+		if (!rcven_program_delays(&c->ddrio, c->saved[r], c->delay))
+			return rcven_step_done(p, STEP_ERROR, "final-delay-write-error");
+		return rcven_step_done(p, STEP_ALIGNED, "aligned");
 	}
 
 	/* No zero counters: move RT earlier. With a partial preamble, move
@@ -2738,26 +2772,33 @@ static enum preamble_status rcven_step(struct rcven_channel *c, unsigned int r, 
 	volatile uint8_t *reg = c->aux + (low ? RCVEN_RANK_IO : RCVEN_RANK_RT);
 	uint32_t value = read32(reg);
 	if (value == UINT32_MAX)
-		return STEP_ERROR;
+		return rcven_step_done(p, STEP_ERROR, low ? "io-read-error" : "rt-read-error");
 	if (!low) {
-		if (((value >> (8 * r)) & 0xff) < 2)
-			return STEP_MISSED;
+		unsigned int rt = (value >> (8 * r)) & 0xff;
+		RCVEN_REPORT(p, rt, rt);
+		RCVEN_REPORT(p, rt_attempt, p->diag.attempts);
+		if (rt < 2)
+			return rcven_step_done(p, STEP_MISSED, "rt-minimum");
 		value -= 2u << (8 * r);
 	} else {
-		if (((value >> (4 * r)) & 0xf) > 13)
-			return STEP_MISSED;
+		unsigned int io = (value >> (4 * r)) & 0xf;
+		RCVEN_REPORT(p, io, io);
+		RCVEN_REPORT(p, io_attempt, p->diag.attempts);
+		if (io > 13)
+			return rcven_step_done(p, STEP_MISSED, "io-maximum");
 		value += 2u << (4 * r);
 		for (unsigned int lane = 0; lane < lanes; lane++)
 			for (unsigned int n = 0; n < 2; n++)
 				if (low & (1u << (2 * lane + n))) {
 					c->delay[lane][n] += RCVEN_PHASES;
 					if (c->delay[lane][n] > RCVEN_DELAY_MASK)
-						return STEP_MISSED;
+						return rcven_step_done(p, STEP_MISSED,
+								       "partial-delay-limit");
 				}
 	}
 	if (!imc_write_checked(reg, value) ||
 	    (low && !rcven_program_delays(&c->ddrio, c->saved[r], c->delay)))
-		return STEP_ERROR;
+		return rcven_step_done(p, STEP_ERROR, "adjust-write-error");
 	return STEP_PENDING;
 }
 
@@ -2770,11 +2811,18 @@ static bool rcven_align(struct rcven_training *t, unsigned int r)
 			continue;
 		struct rcven_channel *c = &t->channel[ch];
 		if (!rcven_centers(c, r)) {
+			RCVEN_REPORT(&c->report[r], reason, "no-window");
 			active &= ~(1u << ch);
-			if (!imc_write_checked(t->ras + IOSAV_CONTROL(ch), 0))
+			if (!imc_write_checked(t->ras + IOSAV_CONTROL(ch), 0)) {
+				RCVEN_REPORT(&c->report[r], reason, "no-window-retire-error");
 				return false;
-		} else if (!rcven_program_delays(&c->ddrio, c->saved[r], c->delay)) {
-			return false;
+			}
+		} else {
+			RCVEN_REPORT(&c->report[r], reason, "windows-selected");
+			if (!rcven_program_delays(&c->ddrio, c->saved[r], c->delay)) {
+				RCVEN_REPORT(&c->report[r], reason, "center-write-error");
+				return false;
+			}
 		}
 	}
 
@@ -2782,12 +2830,20 @@ static bool rcven_align(struct rcven_training *t, unsigned int r)
 	 * completed channel or wait on a route with no measured window.
 	 */
 	for (unsigned int attempt = 0; active && attempt < 48; attempt++) {
-		if (!rcven_run(t->global, t->ras, active, NULL))
+		if (!rcven_run(t->global, t->ras, active, NULL)) {
+#if CONFIG(NORTHBRIDGE_INTEL_HASWELL_EP_RCVEN_REPORT)
+			for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
+				if (active & (1u << ch))
+					RCVEN_REPORT(&t->channel[ch].report[r], reason,
+						     "preamble-run-error");
+#endif
 			return false;
+		}
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 			if (!(active & (1u << ch)))
 				continue;
 			struct rcven_channel *c = &t->channel[ch];
+			RCVEN_REPORT(&c->report[r], attempts, attempt + 1);
 			enum preamble_status step = rcven_step(c, r, attempt == 0);
 			if (step == STEP_ERROR)
 				return false;
@@ -2802,6 +2858,11 @@ static bool rcven_align(struct rcven_training *t, unsigned int r)
 				return false;
 		}
 	}
+#if CONFIG(NORTHBRIDGE_INTEL_HASWELL_EP_RCVEN_REPORT)
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
+		if (active & (1u << ch))
+			RCVEN_REPORT(&t->channel[ch].report[r], reason, "preamble-exhausted");
+#endif
 	return true;
 }
 
@@ -3724,34 +3785,59 @@ enum hswep_wl_status hswep_probe_ranks(const struct hswep_rcven_config *cfg,
 	});
 }
 
+static void rcven_report_stage(struct rcven_training *t, const char *stage, int ch, int rank)
+{
+	RCVEN_REPORT(t, stage, stage);
+	RCVEN_REPORT(t, ch, ch);
+	RCVEN_REPORT(t, rank, rank);
+}
+
 static bool rcven_train_ranks(struct rcven_training *t, const uint32_t mr[7],
 			      uint32_t ubox_b0, struct hswep_trace_plan *trace,
 			      bool *restored)
 {
 	for (unsigned int r = 0; r < t->ranks; r++)
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
-			if ((t->mask & (1u << ch)) && !rcven_enter_mpr(t, ch, r, mr[3]))
+			if ((t->mask & (1u << ch)) && !rcven_enter_mpr(t, ch, r, mr[3])) {
+				rcven_report_stage(t, "mpr-entry", ch, r);
 				return false;
+			}
 
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
-		if ((t->mask & (1u << ch)) && !rcven_seed(&t->channel[ch], ch, t->ranks))
+		if ((t->mask & (1u << ch)) && !rcven_seed(&t->channel[ch], ch, t->ranks)) {
+			rcven_report_stage(t, "seed", ch, -1);
 			return false;
+		}
 
 	for (unsigned int r = 0; r < t->ranks; r++) {
-		bool complete = rcven_prepare_rank(t, r, mr[4], ubox_b0) &&
-				rcven_sweep(t, r, trace) && rcven_align(t, r);
+		rcven_report_stage(t, "rank-prepare", -1, r);
+		bool complete = rcven_prepare_rank(t, r, mr[4], ubox_b0);
+		if (complete) {
+			rcven_report_stage(t, "rank-sweep", -1, r);
+			complete = rcven_sweep(t, r, trace);
+		}
+		if (complete) {
+			rcven_report_stage(t, "rank-align", -1, r);
+			complete = rcven_align(t, r);
+		}
 		*restored = rcven_leave_rank(t, mr[4]);
-		if (!complete || !*restored)
+		if (!complete || !*restored) {
+			if (complete)
+				rcven_report_stage(t, "rank-cleanup", -1, r);
 			return false;
+		}
 
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 			if (!(t->mask & (1u << ch)))
 				continue;
 			struct rcven_channel *c = &t->channel[ch];
-			if (!(c->aligned & (1u << r)) && !rcven_restore_rank(c, r))
+			if (!(c->aligned & (1u << r)) && !rcven_restore_rank(c, r)) {
+				rcven_report_stage(t, "rank-rollback", ch, r);
 				return false;
+			}
 		}
 	}
+	rcven_report_stage(t, "common-cleanup", -1, -1);
 	return true;
 }
 
@@ -3814,6 +3900,42 @@ unsafe:
 	return HSWEP_RCVEN_UNSAFE;
 }
 
+static void rcven_report_finished(const struct rcven_training *t, unsigned int mts,
+	enum hswep_rcven_result result)
+{
+#if CONFIG(NORTHBRIDGE_INTEL_HASWELL_EP_RCVEN_REPORT)
+	printk(BIOS_INFO, "RCVEN-END result=%u stage=%s at_ch=%d at_rank=%d "
+	       "channels=%x ranks=%u request_mts=%u\n", result, t->diag.stage,
+	       t->diag.ch, t->diag.rank, t->mask, t->ranks, mts);
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+		const struct rcven_channel *c = &t->channel[ch];
+
+		if (!(t->mask & (1u << ch)))
+			continue;
+		const unsigned int required = (1u << (2 * ddrio_lanes(&c->ddrio))) - 1;
+		for (unsigned int r = 0; r < t->ranks; r++) {
+			const struct rcven_report *p = &c->report[r];
+
+			printk(BIOS_INFO, "RCVEN-END CH%u rank%u rdimm=%u reason=%s "
+			       "windows=%05x/%05x attempts=%u low=%05x below=%05x "
+			       "rt=%u@%u io=%u@%u accepted=%u\n", ch, r, !!c->ddrio.rcd,
+			       p->diag.reason ? p->diag.reason : "not-run",
+			       p->diag.windows, required, p->diag.attempts, p->low,
+			       p->below_threshold, p->diag.rt, p->diag.rt_attempt,
+			       p->diag.io, p->diag.io_attempt,
+			       result != HSWEP_RCVEN_ERROR && (c->aligned & (1u << r)));
+		}
+	}
+#endif
+}
+
+static enum hswep_rcven_result rcven_report_rejected(const char *stage, int ch)
+{
+	if (CONFIG(NORTHBRIDGE_INTEL_HASWELL_EP_RCVEN_REPORT))
+		printk(BIOS_INFO, "RCVEN-END rejected=%s at_ch=%d\n", stage, ch);
+	return HSWEP_RCVEN_ERROR;
+}
+
 enum hswep_rcven_result hswep_train_receive_enable(
 	const struct hswep_rcven_config *config, const uint32_t mr[7],
 	struct hswep_trace_plan *trace, uint8_t aligned[HSWEP_CHANNELS])
@@ -3828,7 +3950,7 @@ enum hswep_rcven_result hswep_train_receive_enable(
 	     config->mts != 1866 && config->mts != 2133) ||
 	    (mr[3] >> 20) != 3 || (mr[3] & 4) || (mr[4] >> 20) != 4 ||
 	    (mr[4] & (1u << 10)))
-		return HSWEP_RCVEN_ERROR;
+		return rcven_report_rejected("inputs", -1);
 
 	t.global = config->global;
 	t.ras = config->ras;
@@ -3836,25 +3958,31 @@ enum hswep_rcven_result hswep_train_receive_enable(
 	if (read32(t.global) != HSWEP_IMC0_ID || read32(t.ras) != IMC_RAS_ID ||
 	    !training_mode_valid(t.global) ||
 	    read32(t.global + IMC_INIT_STATE) != normal || !iosav_idle(t.ras))
-		return HSWEP_RCVEN_ERROR;
+		return rcven_report_rejected("controller-state", -1);
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 		t.controls[ch] = read32(t.ras + IOSAV_CONTROL(ch));
 		if (t.controls[ch] & 1)
-			return HSWEP_RCVEN_ERROR;
+			return rcven_report_rejected("channel-busy", ch);
 		if ((t.mask & (1u << ch)) && !rcven_snapshot(&t, ch, config, IOSAV_PREAMBLE))
-			return HSWEP_RCVEN_ERROR;
+			return rcven_report_rejected("snapshot", ch);
 	}
 
 	printk(BIOS_INFO, "IMC RCVEN start: channels=%x ranks=%u UBOX_B0=%08x\n",
 	       t.mask, t.ranks, config->ubox_b0);
-	if (!imc_write_checked(t.global + IMC_INIT_STATE, normal & ~IMC_REFRESH_ENABLE))
-		return imc_write_checked(t.global + IMC_INIT_STATE, normal) ?
-			HSWEP_RCVEN_ERROR : HSWEP_RCVEN_UNSAFE;
+	if (!imc_write_checked(t.global + IMC_INIT_STATE, normal & ~IMC_REFRESH_ENABLE)) {
+		if (!imc_write_checked(t.global + IMC_INIT_STATE, normal))
+			return HSWEP_RCVEN_UNSAFE;
+		return rcven_report_rejected("refresh-suspend", -1);
+	}
 
 	bool restored = true;
 	bool complete = rcven_train_ranks(&t, mr, config->ubox_b0, trace, &restored);
 	enum hswep_rcven_result result = rcven_finish(&t, mr[3], normal, complete, restored);
-	if (result == HSWEP_RCVEN_UNSAFE || result == HSWEP_RCVEN_ERROR)
+	if (result == HSWEP_RCVEN_UNSAFE)
+		return result;
+	/* On error, rcven_finish has rolled back every rank; no local result is accepted. */
+	rcven_report_finished(&t, config->mts, result);
+	if (result == HSWEP_RCVEN_ERROR)
 		return result;
 
 	/* Keep verbose reporting outside the refresh-off interval. */

@@ -12,6 +12,14 @@ config BOARD_SPECIFIC_OPTIONS
 	select NO_ECAM_MMCONF_SUPPORT
 	select BOOTBLOCK_PRE_C_BOARD_INIT
 
+config X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS
+	bool "Log DDR4-2400 research inputs without changing memory settings"
+	default n
+	help
+	  Log read-only capability and clock inputs, planned mode words, and
+	  offline CAPID4/CAPID5 DDRIO column predictions for the selected rate.
+	  This does not change settings or verify memory calibration.
+
 # The board's POST display receives port 80h through the LPC route.
 config POST_IO_PORT
 	default 0x80
