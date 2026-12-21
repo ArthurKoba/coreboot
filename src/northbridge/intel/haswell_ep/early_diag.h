@@ -37,12 +37,14 @@ enum hswep_early_diag_command {
 struct hswep_trace_plan;
 
 bool mainboard_early_diag_requested(void);
+bool mainboard_early_diag_extended_window(void);
 void mainboard_early_diag(struct hswep_trace_plan *trace);
 void mainboard_early_diag_sppr_preview(const char *args, unsigned int length);
 enum hswep_early_diag_stage hswep_early_diag_current(void);
 void hswep_early_diag_step(struct hswep_trace_plan *trace);
 bool hswep_early_diag_boot(void);
 
+#define HSWEP_DIAG_DEFAULT_WINDOW_MS 1000u
 #define HSWEP_DIAG_LINE_SIZE 24
 #define HSWEP_DIAG_UDR_MASK 1u
 

@@ -706,11 +706,20 @@ static struct hswep_trace_plan boot_trace;
 
 #if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
 static bool early_diag_requested;
+static bool early_diag_extended_window;
+#define EARLY_DIAG_WINDOW_MS CONFIG_X99Z_V500_EARLY_DIAG_WINDOW_MS
 
 bool mainboard_early_diag_requested(void)
 {
 	return early_diag_requested;
 }
+
+bool mainboard_early_diag_extended_window(void)
+{
+	return early_diag_extended_window;
+}
+#else
+#define EARLY_DIAG_WINDOW_MS HSWEP_DIAG_DEFAULT_WINDOW_MS
 #endif
 
 static void early_diag_rx_report(enum hswep_early_diag_rx_end end,
@@ -751,9 +760,16 @@ struct hswep_trace_plan *mainboard_trace_prepare(void)
 	return &boot_trace;
 #endif
 	printk(BIOS_INFO, "TRACE READY %u\n", HSWEP_TRACE_PLAN_MAX);
-	if (CONFIG(X99Z_V500_EARLY_DIAG_MENU))
+#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
+	if (EARLY_DIAG_WINDOW_MS > HSWEP_DIAG_DEFAULT_WINDOW_MS) {
+		early_diag_extended_window = true;
+		printk(BIOS_INFO, "EARLY DIAG READY: !DRS:diag followed by LF; window-ms=%u\n",
+		       EARLY_DIAG_WINDOW_MS);
+	} else {
 		printk(BIOS_INFO, "EARLY DIAG READY: !DRS:diag followed by LF\n");
-	stopwatch_init_msecs_expire(&sw, 1000);
+	}
+#endif
+	stopwatch_init_msecs_expire(&sw, EARLY_DIAG_WINDOW_MS);
 	while (!stopwatch_expired(&sw)) {
 		uint8_t status = inb(base + 5);
 		if (status == 0xff) {
@@ -800,6 +816,8 @@ struct hswep_trace_plan *mainboard_trace_prepare(void)
 				if (hswep_early_diag_entry_suffix(args, len)) {
 					early_diag_requested = true;
 					end = HSWEP_DIAG_RX_ACCEPTED;
+					if (early_diag_extended_window)
+						printk(BIOS_INFO, "EARLY DIAG ENTRY: accepted source=uart\n");
 					break;
 				}
 				printk(BIOS_INFO, "EARLY DIAG ERR entry token\n");

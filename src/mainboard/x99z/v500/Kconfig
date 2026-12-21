@@ -45,6 +45,17 @@ config X99Z_V500_EARLY_DIAG_MENU
 	  all remaining stages. An unsupported or failed stage blocks the
 	  diagnostic handoff. No request leaves the usual boot path unchanged.
 
+config X99Z_V500_EARLY_DIAG_WINDOW_MS
+	int "Pre-memory early diagnostic request window (milliseconds)"
+	depends on X99Z_V500_EARLY_DIAG_MENU
+	range 1000 10000
+	default 1000
+	help
+	  Keep the one-second request window for the standard profile.
+	  A bench build may select a longer finite window for a slow UART
+	  transport. The enabled menu still requires the full request token.
+	  With no accepted request the normal boot path remains automatic.
+
 config X99Z_V500_EARLY_DIAG_RX_TRACE
 	bool "Summarize the early diagnostic UART receive window"
 	depends on X99Z_V500_EARLY_DIAG_MENU

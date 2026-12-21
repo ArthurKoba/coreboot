@@ -7,6 +7,18 @@ followed by LF (CRLF is also accepted). With no token the normal boot
 decision is unchanged. This choice is per boot: nothing is persisted in
 CMOS or an EFI variable, and EFI cannot change a stage already executed.
 
+For a timed bench test set `CONFIG_X99Z_V500_EARLY_DIAG_WINDOW_MS` from
+1000 (default) to 10000 ms; a 5000 ms profile leaves time for an ordinary
+UART transport without holding boot indefinitely. The opening line ends
+in `window-ms=5000` for that profile. A complete token prints
+`EARLY DIAG ENTRY: accepted source=uart` before the prompt. If no request
+holds boot the firmware prints
+`EARLY DIAG NORMAL: source=no-accepted-request next=SPD` and follows the
+ordinary path. On `continue` or `exit` after the mandatory stages have
+succeeded, `EARLY DIAG NORMAL: source=operator next=PostCAR` records the
+handoff decision; the subsequent PostCAR banner still proves actual entry.
+The direct-entry bench profile does not open this timed window.
+
 For a focused transport investigation, enable the separate, default-off
 `CONFIG_X99Z_V500_EARLY_DIAG_RX_TRACE` option. It adds exactly one
 `EARLY DIAG RX result=... bytes=... lsr-errors=... prefix=.../5 diag-selector=...`
