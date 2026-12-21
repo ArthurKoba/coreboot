@@ -4,8 +4,6 @@
 #include <string.h>
 #include "sppr_policy.h"
 
-#define X4_GROUPS_PER_ECC_RANK 18
-
 static const struct hswep_spd_endpoint *find_endpoint(
 	const struct hswep_spd_inventory *inv, const struct dimm_attr_ddr4_st *dimm)
 {
@@ -94,7 +92,7 @@ unsigned int hswep_sppr_plan_blockers(const struct hswep_spd_inventory *inventor
 
 	if (!request || request->address.channel >= HSWEP_CHANNELS ||
 	    request->address.slot >= HSWEP_SLOTS_PER_CHANNEL ||
-	    request->device >= X4_GROUPS_PER_ECC_RANK)
+	    request->device >= HSWEP_SPPR_X4_GROUPS)
 		return HSWEP_SPPR_PLAN_TARGET_INVALID;
 	if (!inventory || !mainboard_get_dimm_slots(inventory, slots))
 		return HSWEP_SPPR_PLAN_TOPOLOGY_UNKNOWN;
@@ -116,4 +114,73 @@ unsigned int hswep_sppr_plan_blockers(const struct hswep_spd_inventory *inventor
 	if (!hswep_sppr_build_fields(slots, &request->address, &unused_pattern, &unused_fields))
 		return HSWEP_SPPR_PLAN_DIMM_UNSUPPORTED;
 	return evidence_blockers(inventory, ep, request, evidence);
+}
+
+static bool rank_matches(const struct hswep_sppr_dimm_row *a, const struct hswep_sppr_dimm_row *b)
+{
+	return a->channel == b->channel && a->slot == b->slot && a->dimm_rank == b->dimm_rank;
+}
+
+static bool claim_pin(struct hswep_sppr_dq_beat *mask, unsigned int pin)
+{
+	if (pin >= 72)
+		return false;
+	if (pin < 64) {
+		uint64_t bit = 1ull << pin;
+
+		if (mask->data & bit)
+			return false;
+		mask->data |= bit;
+	} else {
+		uint8_t bit = 1u << (pin - 64);
+
+		if (mask->ecc & bit)
+			return false;
+		mask->ecc |= bit;
+	}
+	return true;
+}
+
+static bool collect_dq_map(const struct hswep_sppr_dq_map *map, unsigned int device,
+			   struct hswep_sppr_dq_beat *selected)
+{
+	struct hswep_sppr_dq_beat seen = { 0 };
+
+	for (unsigned int group = 0; group < HSWEP_SPPR_X4_GROUPS; group++) {
+		for (unsigned int i = 0; i < HSWEP_SPPR_DQ_PER_GROUP; i++) {
+			unsigned int pin = map->pin[group][i];
+
+			if (!claim_pin(&seen, pin))
+				return false;
+			if (group == device && !claim_pin(selected, pin))
+				return false;
+		}
+	}
+	return seen.data == UINT64_MAX && seen.ecc == UINT8_MAX;
+}
+
+static bool has_dq_proof(const struct hswep_spd_inventory *inventory,
+	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence,
+	const struct hswep_sppr_dq_map *map, uint64_t live_training_epoch)
+{
+	return request && map && live_training_epoch && map->training_epoch == live_training_epoch &&
+		rank_matches(&map->rank, &request->address) &&
+		!(hswep_sppr_plan_blockers(inventory, request, evidence) & ~HSWEP_SPPR_PLAN_ACT_UNVERIFIED);
+}
+
+enum hswep_sppr_dq_status hswep_sppr_select_dq(const struct hswep_spd_inventory *inventory,
+	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence,
+	const struct hswep_sppr_dq_map *map, uint64_t live_training_epoch,
+	struct hswep_sppr_dq_beat covered, struct hswep_sppr_dq_beat *out)
+{
+	struct hswep_sppr_dq_beat low = { 0 };
+
+	if (!out || !has_dq_proof(inventory, request, evidence, map, live_training_epoch))
+		return HSWEP_SPPR_DQ_NO_PROOF;
+	if (covered.data != UINT64_MAX || covered.ecc != UINT8_MAX)
+		return HSWEP_SPPR_DQ_PARTIAL_BACKEND;
+	if (!collect_dq_map(map, request->device, &low))
+		return HSWEP_SPPR_DQ_BAD_MAP;
+	*out = (struct hswep_sppr_dq_beat) { .data = ~low.data, .ecc = (uint8_t)~low.ecc };
+	return HSWEP_SPPR_DQ_OK;
 }
