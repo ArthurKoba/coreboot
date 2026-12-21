@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <northbridge/intel/haswell_ep/ddr4_profile.h>
+#include <northbridge/intel/haswell_ep/ddr_diag_menu.h>
 #include <northbridge/intel/haswell_ep/imc_smbus.h>
 #include <northbridge/intel/haswell_ep/training_debug.h>
 #include <northbridge/intel/haswell_ep/memory_map.h>
@@ -1962,6 +1963,64 @@ static void test_2400_draft(void **unused)
 	assert_int_equal(plan.ratio, 0x55);
 }
 
+static unsigned int ddr_menu_inspections;
+static enum hswep_ddr_menu_action ddr_menu_last_action;
+static bool ddr_menu_detail;
+
+static bool inspect_ddr_menu(enum hswep_ddr_menu_action action, bool detail)
+{
+	ddr_menu_inspections++;
+	ddr_menu_last_action = action;
+	ddr_menu_detail = detail;
+	return true;
+}
+
+static void test_ddr_menu_actions(void **unused)
+{
+	bool detail = false;
+	ddr_menu_inspections = 0;
+	assert_false(hswep_ddr_menu_dispatch(HSWEP_DDR_MENU_PCU, false, &detail, inspect_ddr_menu));
+	assert_false(hswep_ddr_menu_dispatch(HSWEP_DDR_MENU_IMC, true, &detail, NULL));
+	assert_false(hswep_ddr_menu_dispatch(HSWEP_DDR_MENU_TRACE_ON, false, &detail,
+					     inspect_ddr_menu));
+	assert_false(hswep_ddr_menu_dispatch((enum hswep_ddr_menu_action)99, true, &detail,
+					    inspect_ddr_menu));
+	assert_int_equal(ddr_menu_inspections, 0);
+	assert_false(detail);
+
+	assert_true(hswep_ddr_menu_dispatch(HSWEP_DDR_MENU_TRACE_ON, true, &detail,
+					    inspect_ddr_menu));
+	assert_true(detail);
+	assert_int_equal(ddr_menu_inspections, 0);
+	assert_true(hswep_ddr_menu_dispatch(HSWEP_DDR_MENU_PCU, true, &detail, inspect_ddr_menu));
+	assert_int_equal(ddr_menu_last_action, HSWEP_DDR_MENU_PCU);
+	assert_true(ddr_menu_detail);
+	assert_true(hswep_ddr_menu_dispatch(HSWEP_DDR_MENU_IMC, true, &detail, inspect_ddr_menu));
+	assert_int_equal(ddr_menu_last_action, HSWEP_DDR_MENU_IMC);
+	assert_true(hswep_ddr_menu_dispatch(HSWEP_DDR_MENU_TRACE_OFF, true, &detail,
+					    inspect_ddr_menu));
+	assert_int_equal(ddr_menu_inspections, 2);
+	assert_true(hswep_ddr_menu_dispatch(HSWEP_DDR_MENU_PLAN, true, &detail, inspect_ddr_menu));
+	assert_int_equal(ddr_menu_last_action, HSWEP_DDR_MENU_PLAN);
+	assert_false(ddr_menu_detail);
+	assert_int_equal(ddr_menu_inspections, 3);
+}
+
+static void test_ddr_menu_pcu_readback(void **unused)
+{
+	struct hswep_ddr_menu_pcu fields = { .ratio = 16, .reference = 0 };
+	assert_false(hswep_ddr_menu_decode_pcu(UINT32_MAX, &fields));
+	assert_false(hswep_ddr_menu_decode_pcu(0x10, NULL));
+	assert_int_equal(fields.ratio, 16);
+	assert_int_equal(fields.reference, 0);
+	assert_true(hswep_ddr_menu_decode_pcu(0x80000112, &fields));
+	assert_int_equal(fields.ratio, 18);
+	assert_int_equal(fields.reference, 1);
+	assert_true(hswep_ddr_menu_decode_pcu(0x80000012, &fields));
+	assert_int_equal(fields.ratio, 18);
+	assert_int_equal(fields.reference, 0);
+}
+
 static void test_mem_clock_request(void **unused)
 {
 	static uint32_t pcu[1024] __aligned(4096);
@@ -3378,6 +3437,8 @@ int main(void)
 		cmocka_unit_test(test_profile_timing_pack),
 		cmocka_unit_test(test_2400_draft),
 		cmocka_unit_test(test_mem_clock_request),
+		cmocka_unit_test(test_ddr_menu_actions),
+		cmocka_unit_test(test_ddr_menu_pcu_readback),
 		cmocka_unit_test(test_uncore_ratio),
 		cmocka_unit_test(test_timing_candidate),
 		cmocka_unit_test(test_primary_timings),

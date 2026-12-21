@@ -8,6 +8,7 @@ haswell-ep-imc-smbus-test-srcs += src/mainboard/x99z/v500/memory.c
 haswell-ep-imc-smbus-test-srcs += src/mainboard/x99z/v500/spd_service.c
 haswell-ep-imc-smbus-test-srcs += src/northbridge/intel/haswell_ep/raminit.c
 haswell-ep-imc-smbus-test-srcs += src/northbridge/intel/haswell_ep/ddr4_profile.c
+haswell-ep-imc-smbus-test-srcs += src/northbridge/intel/haswell_ep/ddr_diag_menu.c
 haswell-ep-imc-smbus-test-srcs += src/northbridge/intel/haswell_ep/memory_map.c
 haswell-ep-imc-smbus-test-srcs += src/northbridge/intel/haswell_ep/ddrio_calibration.c
 haswell-ep-imc-smbus-test-srcs += src/northbridge/intel/haswell_ep/training_debug.c

@@ -28,6 +28,13 @@
 #define IMC_DIMM_RESET_N (1u << 1)
 #define IMC_REFRESH_ENABLE (1u << 3)
 
+/* PCU request register as seen in the stock Haswell-EP firmware. */
+#define PCU_CLOCK_RAW 0x98
+#define HSWEP_TC_PRIMARY 0x200
+#define HSWEP_TC_SECONDARY 0x204
+#define HSWEP_TC_REFRESH 0x214
+#define HSWEP_TC_BANK_GROUP 0x2a0
+
 static inline uint32_t iosav_rank_bits(unsigned int ranks)
 {
 	return ranks | (ranks << 15);

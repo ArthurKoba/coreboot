@@ -235,7 +235,6 @@ bool hswep_configure_imc_geometry(const struct hswep_imc_config *config,
  * reference; do not use the vendor's alternate reference/strap sequence.
  * This register is not publicly documented in 330784-003.
  */
-#define PCU_CLOCK_RAW 0x98
 #define PCU_CLOCK_RATIO_MASK 0x3fu
 #define PCU_CLOCK_REFERENCE_MASK 0xf00u
 #define HSWEP_PCU1_ID 0x2f998086u
@@ -400,7 +399,6 @@ static const struct ddr4_bin *ddr4_bin_for_rate(unsigned int mts)
 	return NULL;
 }
 
-#define HSWEP_TC_PRIMARY 0x200
 #define HSWEP_TC_PRIMARY_MASK 0xf9fffe1fu
 
 bool hswep_primary_timing_value(const struct ddr4_cycle_minima *timings,
@@ -447,11 +445,8 @@ bool hswep_primary_timing_value(const struct ddr4_cycle_minima *timings,
  * configuration path. Keep unrelated scheduler/power-policy fields intact.
  * Refresh remains disabled until JEDEC initialization has completed.
  */
-#define HSWEP_TC_SECONDARY 0x204
 #define HSWEP_TC_SECONDARY_MASK 0x1f3ff0f7u
-#define HSWEP_TC_BANK_GROUP 0x2a0
 #define HSWEP_TC_BANK_GROUP_MASK 0x07070f07u
-#define HSWEP_TC_REFRESH 0x214
 
 bool hswep_extended_timing_values(const struct ddr4_cycle_minima *t,
 	unsigned int mts, uint32_t *secondary, uint32_t *bank_group, uint32_t *refresh)

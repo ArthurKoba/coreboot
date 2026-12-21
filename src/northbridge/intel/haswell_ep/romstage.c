@@ -14,6 +14,7 @@
 
 #include <string.h>
 #include "ddr4_profile.h"
+#include "ddr_diag_menu.h"
 #include "early_fabric.h"
 #include "imc_smbus.h"
 #include "training_debug.h"
@@ -378,6 +379,16 @@ static struct hswep_decoders decoders;
 
 static enum { MAP_NONE, MAP_READY, MAP_DONE, MAP_FAILED } map_state;
 
+#if CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS)
+static struct {
+	volatile uint8_t *pcu;
+	struct hswep_memory_caps caps;
+	uint32_t cpu_id, capid4, capid5, uncore;
+	uint8_t channels, ch3_ranks;
+	bool rdimm, detail;
+} ddr_menu_boot;
+#endif
+
 uintptr_t cbmem_top_chipset(void)
 {
 	return (uintptr_t)memory_map.low_mib << 20;
@@ -451,7 +462,7 @@ static int predict_ddrio_column(uint32_t capid)
 	return code < 2 ? 2 - code : 0;
 }
 
-static void report_ddrio_selector_prediction(unsigned int bus, uint32_t capid4,
+static uint32_t report_ddrio_selector_prediction(unsigned int bus, uint32_t capid4,
 					     unsigned int rate, unsigned int mask)
 {
 	const uint32_t capid5 = read_config(PCI_DEV(bus, 30, 3), 0x98);
@@ -464,16 +475,18 @@ static void report_ddrio_selector_prediction(unsigned int bus, uint32_t capid4,
 	       "CAPID4=%08x CAPID5=%08x RATE=%u CH_MASK=%02x PORT_COL=%d STOCK_CLASS0_COL=%d\n",
 	       cpuid_eax(1), bus, capid4, capid5, rate, mask,
 	       predict_ddrio_column(capid4), predict_ddrio_column(capid5));
+	return capid5;
 }
 
-#if CONFIG(X99Z_V500_DDR4_2400_DRAFT)
+#if CONFIG(X99Z_V500_DDR4_2400_DRAFT) || CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS)
 static void report_ddr4_2400_draft(const struct hswep_memory_caps *caps,
-				  const struct hswep_imc_geometry *plan)
+				  uint8_t channels, uint8_t ch3_ranks,
+				  uint32_t cpu_id, uint32_t uncore_lo)
 {
 	/* The board maps endpoint 1:54 to CH3 slot 0. No new SPD access. */
 	const struct hswep_spd_endpoint *ep = &inventory.endpoint[1][4];
-	if (inventory.count != 1 || plan->channel_mask != (1u << 3) ||
-	    plan->slot[3][0].rank_mask != 3 || !ep->valid || !ep->geometry_valid) {
+	if (inventory.count != 1 || channels != (1u << 3) ||
+	    ch3_ranks != 3 || !ep->valid || !ep->geometry_valid) {
 		printk(BIOS_INFO, "DDR4-2400 draft rejected: topology; keeping %u MT/s\n",
 		       inventory.candidate_mts);
 		return;
@@ -481,8 +494,8 @@ static void report_ddr4_2400_draft(const struct hswep_memory_caps *caps,
 
 	struct hswep_ddr4_2400_draft draft;
 	const enum hswep_ddr4_draft_status status = hswep_ddr4_2400_calculate(
-		&ep->dimm, ep->raw, &ep->timings, cpuid_eax(1), caps->capid1, caps->capid3,
-		rdmsr(HSWEP_UNCORE_RATIO_LIMIT_MSR).lo, &draft);
+		&ep->dimm, ep->raw, &ep->timings, cpu_id, caps->capid1, caps->capid3,
+		uncore_lo, &draft);
 	if (status != HSWEP_DDR4_DRAFT_ONLY) {
 		printk(BIOS_INFO, "DDR4-2400 draft rejected: reason=%u; keeping %u MT/s\n",
 		       status, inventory.candidate_mts);
@@ -493,6 +506,93 @@ static void report_ddr4_2400_draft(const struct hswep_memory_caps *caps,
 	       "DDR4-2400 draft only (not applied): ratio=%u ref=%u CL=%u CWL=%u 20C=%02x 11C=%08x; keeping %u MT/s\n",
 	       draft.ratio, draft.reference, draft.timings.cas, draft.stock_cwl, draft.timing_20c,
 	       draft.ddrio_11c, inventory.candidate_mts);
+}
+#endif
+
+#if CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS)
+static bool ddr_menu_show_pcu(bool detail)
+{
+	const uint32_t raw = read32(ddr_menu_boot.pcu + PCU_CLOCK_RAW);
+	struct hswep_ddr_menu_pcu pcu;
+	if (!hswep_ddr_menu_decode_pcu(raw, &pcu)) {
+		printk(BIOS_INFO, "DDR MENU PCU unavailable; echo=not_sampled ck=unmeasured\n");
+		return false;
+	}
+	printk(BIOS_INFO, "DDR MENU PCU raw=%08x ratio=%u ref=%u selected_mts=%u "
+	       "echo=not_sampled ck=unmeasured\n", raw, pcu.ratio, pcu.reference,
+	       inventory.candidate_mts);
+	if (detail)
+		printk(BIOS_INFO, "DDR MENU CAPID snapshot: 1=%08x 3=%08x 4=%08x 5=%08x\n",
+		       ddr_menu_boot.caps.capid1, ddr_menu_boot.caps.capid3,
+		       ddr_menu_boot.capid4, ddr_menu_boot.capid5);
+	return true;
+}
+
+static bool ddr_menu_show_channel(unsigned int ch, bool detail)
+{
+	const volatile uint8_t *csr = decoders.csr[ch];
+	if (!csr)
+		return false;
+	const uint32_t primary = read32(csr + HSWEP_TC_PRIMARY);
+	const uint32_t refresh = read32(csr + HSWEP_TC_REFRESH);
+	if (primary == UINT32_MAX || refresh == UINT32_MAX)
+		return false;
+	printk(BIOS_INFO, "DDR MENU IMC CH%u TC_PRIMARY=%08x TC_REFRESH=%08x ck=unmeasured\n",
+	       ch, primary, refresh);
+	if (detail) {
+		const uint32_t secondary = read32(csr + HSWEP_TC_SECONDARY);
+		const uint32_t bank_group = read32(csr + HSWEP_TC_BANK_GROUP);
+		if (secondary == UINT32_MAX || bank_group == UINT32_MAX)
+			return false;
+		printk(BIOS_INFO, "DDR MENU IMC CH%u TC_SECONDARY=%08x TC_BANK_GROUP=%08x\n",
+		       ch, secondary, bank_group);
+	}
+	return true;
+}
+
+static bool ddr_menu_show_imc(bool detail)
+{
+	const uint32_t mode = read32(decoders.imc + IMC_MCMTR);
+	const uint32_t init = read32(decoders.imc + IMC_INIT_STATE);
+	if (mode == UINT32_MAX || init == UINT32_MAX)
+		return false;
+	printk(BIOS_INFO, "DDR MENU IMC selected_mts=%u ch=%02x rdimm=%u "
+	       "MCMTR=%08x INIT=%08x ck=unmeasured\n", inventory.candidate_mts,
+	       ddr_menu_boot.channels, ddr_menu_boot.rdimm, mode, init);
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+		if ((ddr_menu_boot.channels & (1u << ch)) && !ddr_menu_show_channel(ch, detail))
+			return false;
+	}
+	return true;
+}
+
+static bool ddr_menu_inspect(enum hswep_ddr_menu_action action, bool detail)
+{
+	switch (action) {
+	case HSWEP_DDR_MENU_PCU:
+		return ddr_menu_show_pcu(detail);
+	case HSWEP_DDR_MENU_IMC:
+		return ddr_menu_show_imc(detail);
+	case HSWEP_DDR_MENU_PLAN:
+		report_ddr4_2400_draft(&ddr_menu_boot.caps, ddr_menu_boot.channels,
+				      ddr_menu_boot.ch3_ranks, ddr_menu_boot.cpu_id,
+				      ddr_menu_boot.uncore);
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool hswep_ddr_menu_command(enum hswep_ddr_menu_action action)
+{
+	const bool trained = map_state == MAP_DONE && ddr_menu_boot.pcu && decoders.imc;
+	if (!hswep_ddr_menu_dispatch(action, trained, &ddr_menu_boot.detail, ddr_menu_inspect)) {
+		printk(BIOS_INFO, "DDR MENU command unavailable\n");
+		return false;
+	}
+	if (action == HSWEP_DDR_MENU_TRACE_ON || action == HSWEP_DDR_MENU_TRACE_OFF)
+		printk(BIOS_INFO, "DDR MENU detail trace=%s\n", ddr_menu_boot.detail ? "on" : "off");
+	return true;
 }
 #endif
 
@@ -516,13 +616,15 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 	}
 	/* Reject unsupported populations before changing any controller state. */
 	struct hswep_ddr4_policy policy;
-	if (cpuid_eax(1) != 0x306f2 ||
+	const uint32_t cpu_id = cpuid_eax(1);
+	if (cpu_id != 0x306f2 ||
 	    !mainboard_ddr4_policy(slots, &policy)) {
 		printk(BIOS_ERR, "Haswell-EP common DDRIO profile unavailable\n");
 		return false;
 	}
 #if CONFIG(X99Z_V500_DDR4_2400_DRAFT)
-	report_ddr4_2400_draft(&caps, &plan);
+	report_ddr4_2400_draft(&caps, plan.channel_mask, plan.slot[3][0].rank_mask,
+			      cpu_id, rdmsr(HSWEP_UNCORE_RATIO_LIMIT_MSR).lo);
 #endif
 	const bool rdimm = plan.slot[__builtin_ctz(plan.channel_mask)][0].rcd.valid;
 	uint32_t mr[7];
@@ -534,9 +636,10 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 		printk(BIOS_INFO, "X99Z DDR research plan only: %u MT/s MR2=%04x MR4=%04x\n",
 		       inventory.candidate_mts, mr[2] & 0x3fff, mr[4] & 0x3fff);
 	const uint32_t capid4 = read_config(PCI_DEV(bus, 30, 3), 0x94);
+	uint32_t capid5 = UINT32_MAX;
 	if (CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS))
-		report_ddrio_selector_prediction(bus, capid4, inventory.candidate_mts,
-						 plan.channel_mask);
+		capid5 = report_ddrio_selector_prediction(bus, capid4, inventory.candidate_mts,
+							 plan.channel_mask);
 	if (capid4 == UINT32_MAX || !hswep_configure_imc_geometry(&cfg, &plan))
 		return false;
 	printk(BIOS_INFO, "Haswell-EP IMC geometry programmed: %u MiB channels=%02x ECC-capable=%u\n",
@@ -842,6 +945,19 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 			printk(BIOS_ERR, "IMC address decode failed\n");
 			return false;
 		}
+#if CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS)
+		ddr_menu_boot.pcu = (void *)HSWEP_ECAM_FN(bus, 30, 1);
+		ddr_menu_boot.caps = caps;
+		ddr_menu_boot.cpu_id = cpu_id;
+		ddr_menu_boot.capid4 = capid4;
+		ddr_menu_boot.capid5 = capid5;
+		ddr_menu_boot.uncore = uncore.lo;
+		ddr_menu_boot.channels = plan.channel_mask;
+		ddr_menu_boot.ch3_ranks = plan.slot[3][0].rank_mask;
+		ddr_menu_boot.rdimm = rdimm;
+#else
+		(void)capid5;
+#endif
 		map_state = MAP_READY;
 		printk(BIOS_INFO, "IMC DRAM map ready low=%u top=%u MiB\n",
 		       memory_map.low_mib, memory_map.top_mib);
