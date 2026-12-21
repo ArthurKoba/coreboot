@@ -130,6 +130,7 @@ struct lab_run {
 	const struct hswep_sppr_lab_timing *timing;
 	const struct hswep_sppr_transport *transport;
 	struct hswep_sppr_lab_report *report;
+	struct hswep_sppr_dq_beat selection_beat;
 };
 
 static enum hswep_sppr_step_result perform(const struct lab_run *run, enum hswep_sppr_step step)
@@ -138,6 +139,9 @@ static enum hswep_sppr_step_result perform(const struct lab_run *run, enum hswep
 		.step = step,
 		.wait_ck = wait_clocks(step, run->timing),
 		.deadline_us = run->timing->deadline_us,
+		.training_epoch = run->transport->training_epoch,
+		.selection_beat = step == SPPR_SELECT_WR ? run->selection_beat :
+			(struct hswep_sppr_dq_beat){ 0 },
 	};
 
 	run->report->attempted |= 1u << step;
@@ -223,15 +227,21 @@ struct hswep_sppr_lab_report hswep_sppr_lab_run(const struct hswep_spd_inventory
 		.admission_blockers = hswep_sppr_plan_blockers(inventory, request, evidence),
 		.transport_unavailable = !transport || !transport->perform,
 		.timing_unqualified = !timing_valid(timing),
+		.dq_status = HSWEP_SPPR_DQ_NO_PROOF,
 		.outcome = SPPR_LAB_BLOCKED,
 		.failed_step = SPPR_STEP_COUNT,
 		.cleanup_failed_step = SPPR_STEP_COUNT,
 	};
-	const struct lab_run run = {
+	struct lab_run run = {
 		.request = request, .timing = timing, .transport = transport, .report = &report,
 	};
 
 	if (report.admission_blockers || report.transport_unavailable || report.timing_unqualified)
+		return report;
+	report.dq_status = hswep_sppr_select_dq(inventory, request, evidence,
+		transport->dq_map, transport->training_epoch, transport->covered,
+		&run.selection_beat);
+	if (report.dq_status != HSWEP_SPPR_DQ_OK)
 		return report;
 	for (enum hswep_sppr_step step = SPPR_CLAIM; step <= SPPR_RELEASE; step++) {
 		enum hswep_sppr_step_result rc = perform(&run, step);

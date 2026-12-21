@@ -42,12 +42,15 @@ struct hswep_sppr_event {
 	enum hswep_sppr_step step;
 	uint32_t wait_ck;
 	uint32_t deadline_us;
+	uint64_t training_epoch;
+	struct hswep_sppr_dq_beat selection_beat; /* Valid only for SELECT_WR. */
 };
 
 struct hswep_sppr_lab_report {
 	uint32_t planned, attempted, confirmed;
 	unsigned int admission_blockers;
 	bool transport_unavailable, timing_unqualified;
+	enum hswep_sppr_dq_status dq_status;
 	enum hswep_sppr_lab_outcome outcome;
 	enum hswep_sppr_step failed_step, cleanup_failed_step;
 	enum hswep_sppr_step_result failure, cleanup_failure;
@@ -70,6 +73,11 @@ struct hswep_sppr_lab_report {
  */
 struct hswep_sppr_transport {
 	void *ctx;
+	/* Backend owns the real training epoch and direct on-wire coverage.
+	 * Reconfirm both under ownership before issuing any DRAM command. */
+	const struct hswep_sppr_dq_map *dq_map;
+	uint64_t training_epoch;
+	struct hswep_sppr_dq_beat covered;
 	enum hswep_sppr_step_result (*perform)(void *ctx,
 		const struct hswep_sppr_request *request, const struct hswep_sppr_event *event);
 };

@@ -204,11 +204,24 @@ static enum hswep_sppr_step_result lab_mock_step(void *ctx,
 	return mock->result[event->step];
 }
 
+static struct hswep_sppr_dq_map lab_dq_map(void)
+{
+	struct hswep_sppr_dq_map map = { .training_epoch = 1, .rank = ch3_rank1.address };
+
+	for (unsigned int die = 0; die < HSWEP_SPPR_X4_GROUPS; die++)
+		for (unsigned int dq = 0; dq < HSWEP_SPPR_DQ_PER_GROUP; dq++)
+			map.pin[die][dq] = die * HSWEP_SPPR_DQ_PER_GROUP + dq;
+	return map;
+}
+
 static struct hswep_sppr_lab_report lab_run(struct lab_mock *mock,
 	const struct hswep_sppr_evidence *evidence, const struct hswep_sppr_lab_timing *timing)
 {
+	const struct hswep_sppr_dq_map map = lab_dq_map();
 	const struct hswep_sppr_transport transport = {
 		.ctx = mock, .perform = lab_mock_step,
+		.dq_map = &map, .training_epoch = map.training_epoch,
+		.covered = { .data = UINT64_MAX, .ecc = UINT8_MAX },
 	};
 
 	return hswep_sppr_lab_run(&inventory, &ch3_rank1, evidence, timing, &transport);
@@ -253,6 +266,24 @@ static void test_lab_no_transport_or_proof_means_zero_steps(void **state)
 	assert_int_equal(mock.count, 0);
 }
 
+static void test_lab_no_ecc_coverage_means_no_claim(void **state)
+{
+	const struct hswep_sppr_evidence evidence = lab_fixture();
+	struct lab_mock mock = { 0 };
+	const struct hswep_sppr_dq_map map = lab_dq_map();
+	const struct hswep_sppr_transport transport = {
+		.ctx = &mock, .perform = lab_mock_step,
+		.dq_map = &map, .training_epoch = map.training_epoch,
+		.covered = { .data = UINT64_MAX, .ecc = 0 },
+	};
+	const struct hswep_sppr_lab_report report =
+		hswep_sppr_lab_run(&inventory, &ch3_rank1, &evidence, &lab_timing, &transport);
+
+	assert_int_equal(report.outcome, SPPR_LAB_BLOCKED);
+	assert_int_equal(report.dq_status, HSWEP_SPPR_DQ_PARTIAL_BACKEND);
+	assert_int_equal(mock.count, 0);
+}
+
 static void test_lab_guards_waits_and_exit_order(void **state)
 {
 	const struct hswep_sppr_evidence evidence = lab_fixture();
@@ -285,6 +316,11 @@ static void test_lab_guards_waits_and_exit_order(void **state)
 	assert_string_equal(hswep_sppr_lab_outcome_name(report.outcome),
 			    "sequence-confirmed-effect-unverified");
 	assert_int_equal(report.confirmed, report.planned);
+	assert_int_equal(report.dq_status, HSWEP_SPPR_DQ_OK);
+	assert_int_equal(mock.event[SPPR_SELECT_WR].selection_beat.data, UINT64_MAX);
+	assert_int_equal(mock.event[SPPR_SELECT_WR].selection_beat.ecc, 0x0f);
+	assert_int_equal(mock.event[SPPR_SELECT_WR].training_epoch, 1);
+	assert_int_equal(mock.event[SPPR_ACT_ONE].selection_beat.ecc, 0);
 	assert_int_equal(report.failed_step, SPPR_STEP_COUNT);
 }
 
@@ -400,6 +436,7 @@ int main(void)
 		cmocka_unit_test(test_synthetic_act_and_ecc_dq_remain_independent),
 		cmocka_unit_test(test_lab_parse_is_strict),
 		cmocka_unit_test(test_lab_no_transport_or_proof_means_zero_steps),
+		cmocka_unit_test(test_lab_no_ecc_coverage_means_no_claim),
 		cmocka_unit_test(test_lab_guards_waits_and_exit_order),
 		cmocka_unit_test(test_lab_selection_evidence_survives_cleanup),
 		cmocka_unit_test(test_lab_unqualified_timing_refused_early),
