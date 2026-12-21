@@ -43,4 +43,38 @@ static inline bool hswep_sppr_iosav_pack_fifo(unsigned int cs, uint32_t address1
 	return true;
 }
 
+/* Map an externally qualified odd-rank mirror to pins. Source: AAX99018
+ * FFE2AC6F and FFE2ACC0. Rank number is intentionally not an argument:
+ * the caller must first resolve both the mirror condition and physical CS.
+ */
+static inline uint32_t hswep_sppr_mirror_mrs_address(uint32_t address)
+{
+	const uint32_t pairs = 0xa8u;
+
+	return (address & 0xd607u) | ((address >> 1) & pairs) |
+		((address & pairs) << 1) | ((address >> 2) & 0x800u) |
+		((address & 0x800u) << 2);
+}
+
+/* Model the ordinary MR0/MR4 records from FFE2BC5F. This does not select
+ * RDIMM side policy, write an MR shadow, launch IOSAV, or validate PPR mode.
+ */
+static inline bool hswep_sppr_iosav_pack_mrs(unsigned int cs, uint32_t address,
+					     unsigned int mr, bool mirror, bool side_b,
+					     unsigned int cke6,
+					     struct hswep_sppr_iosav_fifo *out)
+{
+	if ((mr != 0 && mr != 4) || address > 0xffff)
+		return false;
+	if (mirror) {
+		address = hswep_sppr_mirror_mrs_address(address);
+		mr = ((mr & 5u) << 1) | ((mr >> 1) & 5u);
+	}
+	if (side_b) {
+		address ^= 0x2bf8u;
+		mr ^= 0xfu;
+	}
+	return hswep_sppr_iosav_pack_fifo(cs, address, mr, 8, cke6, out);
+}
+
 #endif

@@ -50,11 +50,42 @@ static void test_guard_payloads(void **state)
 	assert_false(encode_test_mrs(0, SPPR_SELECT_WR, &fifo));
 }
 
+static void test_rdimm_mrs_pin_records(void **state)
+{
+	struct hswep_sppr_iosav_fifo fifo;
+
+	assert_true(hswep_sppr_iosav_pack_mrs(6, 0x420, 4, false, false, 63, &fifo));
+	assert_int_equal(fifo.word0, 0x04000420);
+	assert_int_equal(fifo.word1, 0x3f0083bf);
+	assert_true(hswep_sppr_iosav_pack_mrs(6, 0x420, 4, false, true, 63, &fifo));
+	assert_int_equal(fifo.word0, 0x0b002fd8);
+	assert_int_equal(fifo.word1, 0xbf0083bf);
+	assert_true(hswep_sppr_iosav_pack_mrs(6, 0x420, 4, true, false, 63, &fifo));
+	assert_int_equal(fifo.word0, 0x08000440);
+	assert_int_equal(fifo.word1, 0x3f0083bf);
+	assert_true(hswep_sppr_iosav_pack_mrs(6, 0x420, 4, true, true, 63, &fifo));
+	assert_int_equal(fifo.word0, 0x07002fb8);
+	assert_int_equal(fifo.word1, 0xbf0083bf);
+	assert_false(hswep_sppr_iosav_pack_mrs(6, 0x10000, 4, true, false, 63, &fifo));
+}
+
+static void test_rdimm_guard_pin_record(void **state)
+{
+	struct hswep_sppr_iosav_fifo fifo;
+
+	assert_true(hswep_sppr_iosav_pack_mrs(0, 0xcff, 0, false, true, 63, &fifo));
+	assert_int_equal(fifo.word0, 0x0f002707);
+	assert_int_equal(fifo.word1, 0x3f0083fe);
+	assert_false(hswep_sppr_iosav_pack_mrs(0, 0, 6, false, true, 63, &fifo));
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_soft_entry_exit),
 		cmocka_unit_test(test_guard_payloads),
+		cmocka_unit_test(test_rdimm_mrs_pin_records),
+		cmocka_unit_test(test_rdimm_guard_pin_record),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);
