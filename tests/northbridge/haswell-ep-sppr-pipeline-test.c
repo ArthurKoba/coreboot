@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <commonlib/helpers.h>
+#include <northbridge/intel/haswell_ep/sppr_iosav_mrs_event.h>
 #include <northbridge/intel/haswell_ep/sppr_lab.h>
 #include <string.h>
 #include <tests/test.h>
@@ -406,6 +407,52 @@ static void test_lab_guards_waits_and_exit_order(void **state)
 	assert_int_equal(report.failed_step, SPPR_STEP_COUNT);
 }
 
+static void test_lab_qualified_mrs_events_stage_for_the_same_rank(void **state)
+{
+	const struct hswep_sppr_evidence evidence = lab_fixture();
+	struct lab_mock mock = { 0 };
+	struct hswep_sppr_mrs_route route = {
+		.rank = ch3_rank1.address, .training_epoch = 1, .cs = 6, .cke6 = 0x3f,
+		.dimm_mirrored = true, .rdimm_side_b = true,
+	};
+	const struct hswep_sppr_lab_report report = lab_run(&mock, &evidence, &lab_timing);
+	struct hswep_sppr_mrs_records records;
+	const struct hswep_sppr_event *enter = &mock.event[SPPR_ENTER];
+
+	assert_int_equal(report.outcome, SPPR_LAB_SEQUENCE_CONFIRMED);
+	assert_true(hswep_sppr_pack_mrs_event(&route, &ch3_rank1.address, enter, &records));
+	assert_int_equal(records.count, 2);
+	assert_int_equal(records.side[0].word1 & 0x3ff, 0x3bf);
+	assert_int_equal(records.side[1].word1 & 0x3ff, 0x3bf);
+	assert_int_equal(records.dq_drive, SPPR_DQ_ALL_HIGH);
+	assert_int_equal(records.dq_beat.ecc, UINT8_MAX);
+	const uint32_t previous = records.side[0].word1;
+	route.training_epoch++;
+	assert_false(hswep_sppr_pack_mrs_event(&route, &ch3_rank1.address, enter, &records));
+	assert_int_equal(records.side[0].word1, previous);
+}
+
+static void test_lab_mrs_event_packer_never_stages_act_or_wr(void **state)
+{
+	const struct hswep_sppr_evidence evidence = lab_fixture();
+	struct lab_mock mock = { 0 };
+	const struct hswep_sppr_mrs_route route = {
+		.rank = ch3_rank1.address, .training_epoch = 1, .cs = 6, .cke6 = 0x3f,
+	};
+	(void)lab_run(&mock, &evidence, &lab_timing);
+	struct hswep_sppr_mrs_records records = { 0 };
+	struct hswep_sppr_event wrong = mock.event[SPPR_ENTER];
+
+	wrong.step = SPPR_ACT_ONE; /* A logical MRS tuple is not a valid ACT. */
+	assert_false(hswep_sppr_pack_mrs_event(&route, &ch3_rank1.address, &wrong, &records));
+	assert_false(hswep_sppr_pack_mrs_event(&route, &ch3_rank1.address,
+		&mock.event[SPPR_SELECT_WR], &records));
+	wrong = mock.event[SPPR_ENTER];
+	wrong.selection_beat.ecc = 0xf0;
+	assert_false(hswep_sppr_pack_mrs_event(&route, &ch3_rank1.address, &wrong, &records));
+	assert_int_equal(records.count, 0);
+}
+
 static void test_lab_selection_evidence_survives_cleanup(void **state)
 {
 	const struct hswep_sppr_evidence evidence = lab_fixture();
@@ -523,6 +570,8 @@ int main(void)
 		cmocka_unit_test(test_lab_no_ecc_coverage_means_no_claim),
 		cmocka_unit_test(test_lab_bad_mr_snapshot_does_not_prepare),
 		cmocka_unit_test(test_lab_guards_waits_and_exit_order),
+		cmocka_unit_test(test_lab_qualified_mrs_events_stage_for_the_same_rank),
+		cmocka_unit_test(test_lab_mrs_event_packer_never_stages_act_or_wr),
 		cmocka_unit_test(test_lab_selection_evidence_survives_cleanup),
 		cmocka_unit_test(test_lab_unqualified_timing_refused_early),
 		cmocka_unit_test(test_lab_claim_and_prepare_refusal),
