@@ -32,6 +32,16 @@ enum hswep_sppr_selection {
 	SPPR_SELECT_CONFIRMED,
 };
 
+enum hswep_sppr_mr_profile {
+	SPPR_MR_PROFILE_UNKNOWN,
+	SPPR_MR_PROFILE_MICRON_8GB_REV_T,
+};
+
+struct hswep_sppr_mrs {
+	uint8_t mr;
+	uint32_t address; /* Logical DRAM address, not a controller FIFO word. */
+};
+
 struct hswep_sppr_lab_timing {
 	uint32_t tck_ps;	/* Qualified operating clock, not the SPD minimum. */
 	uint16_t trcd_ck, wl_ck, twr_ck;
@@ -90,6 +100,11 @@ struct hswep_sppr_transport {
 		const struct hswep_sppr_request *request, const struct hswep_sppr_event *event);
 };
 
+/* Only for a DRAM die independently qualified against the named profile.
+ * The baseline is the current per-rank logical MR4, not a reconstructed
+ * default. The result is not remapped for DIMM side, parity or controller. */
+bool hswep_sppr_lab_mrs(enum hswep_sppr_mr_profile profile, uint32_t normal_mr4,
+	enum hswep_sppr_step step, struct hswep_sppr_mrs *out);
 bool hswep_sppr_lab_parse(const char *args, size_t count, struct hswep_sppr_request *out);
 const char *hswep_sppr_step_name(enum hswep_sppr_step step);
 const char *hswep_sppr_lab_outcome_name(enum hswep_sppr_lab_outcome outcome);

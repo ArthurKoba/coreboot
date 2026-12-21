@@ -5,13 +5,47 @@
 
 /* JESD79-4C 3.4.1 and 4.33.1: tMOD, four MR0 guards, ACT/tRCD,
  * WR qualification (WL + 4nCK + tWR), PRE and recognition, soft exit/tMOD.
- * No MR bit encoding, guard values or IOSAV MMIO are supplied here.
+ * Logical Micron Rev. T MRS values are not IOSAV MMIO encodings.
  */
 #define SPPR_TMOD_PS 15000u
 #define SPPR_TMOD_CK 24u
 #define SPPR_RECOGNITION_PS 20000u
 #define SPPR_SELECT_CK 4u
 _Static_assert(SPPR_STEP_COUNT < 32, "sPPR report uses a 32 bit step bitmap");
+
+#define SPPR_MR4_SOFT (1u << 5)
+#define SPPR_MR4_HARD (1u << 13)
+#define SPPR_LOGICAL_ADDRESS_MASK ((1u << 18) - 1)
+
+/* Micron 8Gb DDR4 Rev. T, Table 44, includes A6:0 vendor-specific values. */
+static bool micron_guard_key(enum hswep_sppr_step step, uint32_t *address)
+{
+	switch (step) {
+	case SPPR_GUARD_0: *address = 0xcff; return true;
+	case SPPR_GUARD_1: *address = 0x7ff; return true;
+	case SPPR_GUARD_2: *address = 0xbff; return true;
+	case SPPR_GUARD_3: *address = 0x3ff; return true;
+	default: return false;
+	}
+}
+
+bool hswep_sppr_lab_mrs(enum hswep_sppr_mr_profile profile, uint32_t normal_mr4,
+	enum hswep_sppr_step step, struct hswep_sppr_mrs *out)
+{
+	struct hswep_sppr_mrs mrs = { 0 };
+
+	if (!out || profile != SPPR_MR_PROFILE_MICRON_8GB_REV_T ||
+	    (normal_mr4 & (~SPPR_LOGICAL_ADDRESS_MASK | SPPR_MR4_SOFT | SPPR_MR4_HARD)))
+		return false;
+	if (step == SPPR_ENTER || step == SPPR_EXIT) {
+		mrs.mr = 4;
+		mrs.address = normal_mr4 | (step == SPPR_ENTER ? SPPR_MR4_SOFT : 0);
+	} else if (!micron_guard_key(step, &mrs.address)) {
+		return false;
+	}
+	*out = mrs;
+	return true;
+}
 
 static int hex_nibble(char c)
 {

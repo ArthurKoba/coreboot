@@ -227,6 +227,39 @@ static struct hswep_sppr_lab_report lab_run(struct lab_mock *mock,
 	return hswep_sppr_lab_run(&inventory, &ch3_rank1, evidence, timing, &transport);
 }
 
+static void test_lab_logical_mrs_preserves_current_mr4(void **state)
+{
+	const uint32_t baseline = 0x882;
+	const enum hswep_sppr_mr_profile profile = SPPR_MR_PROFILE_MICRON_8GB_REV_T;
+	struct hswep_sppr_mrs mrs = { 0 };
+
+	assert_true(hswep_sppr_lab_mrs(profile, baseline, SPPR_ENTER, &mrs));
+	assert_int_equal(mrs.mr, 4);
+	assert_int_equal(mrs.address, baseline | 0x20);
+	assert_true(hswep_sppr_lab_mrs(profile, baseline, SPPR_EXIT, &mrs));
+	assert_int_equal(mrs.address, baseline);
+	assert_false(hswep_sppr_lab_mrs(profile, baseline | (1u << 13), SPPR_ENTER, &mrs));
+	assert_false(hswep_sppr_lab_mrs(profile, baseline | 0x20, SPPR_ENTER, &mrs));
+	assert_false(hswep_sppr_lab_mrs(SPPR_MR_PROFILE_UNKNOWN, baseline, SPPR_ENTER, &mrs));
+	assert_int_equal(mrs.address, baseline);
+}
+
+static void test_lab_logical_mrs_guard_profile_is_explicit(void **state)
+{
+	const enum hswep_sppr_mr_profile profile = SPPR_MR_PROFILE_MICRON_8GB_REV_T;
+	const uint32_t keys[] = { 0xcff, 0x7ff, 0xbff, 0x3ff };
+	struct hswep_sppr_mrs mrs = { 0 };
+
+	for (size_t i = 0; i < ARRAY_SIZE(keys); i++) {
+		assert_true(hswep_sppr_lab_mrs(profile, 0, SPPR_GUARD_0 + 2 * i, &mrs));
+		assert_int_equal(mrs.mr, 0);
+		assert_int_equal(mrs.address, keys[i]);
+	}
+	assert_false(hswep_sppr_lab_mrs(profile, 0, SPPR_WAIT_GUARD_3, &mrs));
+	assert_false(hswep_sppr_lab_mrs(profile, 1u << 20, SPPR_GUARD_0, &mrs));
+	assert_int_equal(mrs.address, keys[3]);
+}
+
 static void test_lab_parse_is_strict(void **state)
 {
 	struct hswep_sppr_request req;
@@ -438,6 +471,8 @@ int main(void)
 		cmocka_unit_test(test_synthetic_unknown_vs_unsupported_spd),
 		cmocka_unit_test(test_synthetic_geometry_and_slot_binding),
 		cmocka_unit_test(test_synthetic_act_and_ecc_dq_remain_independent),
+		cmocka_unit_test(test_lab_logical_mrs_preserves_current_mr4),
+		cmocka_unit_test(test_lab_logical_mrs_guard_profile_is_explicit),
 		cmocka_unit_test(test_lab_parse_is_strict),
 		cmocka_unit_test(test_lab_no_transport_or_proof_means_zero_steps),
 		cmocka_unit_test(test_lab_no_ecc_coverage_means_no_claim),
