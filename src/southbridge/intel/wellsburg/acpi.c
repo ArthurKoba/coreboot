@@ -32,5 +32,6 @@ void acpi_fill_fadt(acpi_fadt_t *fadt)
 	fill_fadt_extended_pm_io(fadt);
 
 	fadt->iapc_boot_arch = ACPI_FADT_LEGACY_DEVICES;
-	fadt->flags |= ACPI_FADT_WBINVD | ACPI_FADT_C1_SUPPORTED;
+	/* Wellsburg has no fixed sleep-button event. */
+	fadt->flags |= ACPI_FADT_WBINVD | ACPI_FADT_C1_SUPPORTED | ACPI_FADT_SLEEP_BUTTON;
 }
