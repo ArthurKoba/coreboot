@@ -397,8 +397,6 @@ static void boot_from_dram(bool checked)
 	}
 	printk(BIOS_INFO, "IMC ECC initialized, CBMEM top=%08lx\n", (unsigned long)cbmem_top());
 	cbmem_initialize_empty();
-	if (CONFIG(X99Z_V500_CBMEM_HANDOFF_TRACE))
-		printk(BIOS_INFO, "DRS CBMEM init hooks returned\n");
 	if (romstage_handoff_init(false) < 0)
 		die("Unable to initialize romstage handoff\n");
 	printk(BIOS_INFO, "IMC leaving CAR for postcar\n");
