@@ -4,5 +4,6 @@ bootblock-$(CONFIG_NORTHBRIDGE_INTEL_HASWELL_EP) += early_fabric.S
 romstage-$(CONFIG_NORTHBRIDGE_INTEL_HASWELL_EP) += imc_snapshot.c imc_smbus.c raminit.c memory_map.c dram_probe.c ddrio_calibration.c training_debug.c romstage.c
 romstage-$(CONFIG_NORTHBRIDGE_INTEL_HASWELL_EP) += ../haswell/native_raminit/ranges.c
 romstage-$(CONFIG_NORTHBRIDGE_INTEL_HASWELL_EP) += sppr_fields.c
+romstage-$(CONFIG_NORTHBRIDGE_INTEL_HASWELL_EP) += sppr_policy.c
 romstage-$(CONFIG_X99Z_V500_DDR4_2400_DRAFT) += ddr4_profile.c
 ramstage-$(CONFIG_NORTHBRIDGE_INTEL_HASWELL_EP) += northbridge.c pci_root.c
