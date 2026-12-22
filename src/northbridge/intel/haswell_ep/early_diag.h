@@ -34,9 +34,13 @@ enum hswep_early_diag_command {
 	HSWEP_DIAG_SPPR_PLAN,
 	HSWEP_DIAG_SPPR_DRY,
 	HSWEP_DIAG_SPD_CACHED,
+	HSWEP_DIAG_RAW,
+	HSWEP_DIAG_RAW_STATUS,
 };
 
 struct hswep_trace_plan;
+struct hswep_raw_diag_request;
+bool hswep_early_diag_raw_request(const char *text, struct hswep_raw_diag_request *request);
 
 bool mainboard_early_diag_requested(void);
 bool mainboard_early_diag_extended_window(void);

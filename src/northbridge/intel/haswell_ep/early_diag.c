@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <northbridge/intel/haswell_ep/early_diag.h>
+#include <northbridge/intel/haswell_ep/raw_diag.h>
 #include <commonlib/bsd/helpers.h>
 #include <drivers/uart/uart8250reg.h>
 #include <string.h>
@@ -50,6 +51,49 @@ bool hswep_early_diag_dry_request(const char *text, unsigned int *scenario)
 	return true;
 }
 
+static int raw_hex(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+bool hswep_early_diag_raw_request(const char *text, struct hswep_raw_diag_request *request)
+{
+	struct hswep_raw_diag_request r = { 0 };
+	if (!text || !request || strlen(text) != 14 || strncmp(text, "raw ", 4) ||
+	    text[5] != ' ')
+		return false;
+	switch (text[4]) {
+	case 'Z': r.op = HSWEP_RAW_DIAG_ZQCL; break;
+	case 'A': r.op = HSWEP_RAW_DIAG_ACT; break;
+	case 'P': r.op = HSWEP_RAW_DIAG_PRE; break;
+	case 'R': r.op = HSWEP_RAW_DIAG_RD; break;
+	case 'W': r.op = HSWEP_RAW_DIAG_WR; break;
+	default: return false;
+	}
+	int v[8];
+	for (unsigned int i = 0; i < ARRAY_SIZE(v); i++) {
+		v[i] = raw_hex(text[6 + i]);
+		if (v[i] < 0)
+			return false;
+	}
+	r.ch = v[0];
+	r.rank = v[1];
+	r.bg = v[2];
+	r.ba = v[3];
+	for (unsigned int i = 4; i < ARRAY_SIZE(v); i++)
+		r.row = (r.row << 4) | v[i];
+	if (r.ch >= 4 || r.rank >= 2 || r.bg > 3 || r.ba > 3 || r.row > 0x3fff)
+		return false;
+	*request = r;
+	return true;
+}
+
 static enum hswep_early_diag_command parse_command(const char *text)
 {
 	static const struct {
@@ -58,6 +102,7 @@ static enum hswep_early_diag_command parse_command(const char *text)
 	} commands[] = {
 		{ "help", HSWEP_DIAG_HELP },
 		{ "status", HSWEP_DIAG_STATUS },
+		{ "raw-status", HSWEP_DIAG_RAW_STATUS },
 		{ "step", HSWEP_DIAG_STEP },
 		{ "continue", HSWEP_DIAG_CONTINUE },
 		{ "exit", HSWEP_DIAG_CONTINUE },
@@ -73,6 +118,8 @@ static enum hswep_early_diag_command parse_command(const char *text)
 		{ "ddr-trace-on", HSWEP_DIAG_DDR_TRACE_ON },
 		{ "ddr-trace-off", HSWEP_DIAG_DDR_TRACE_OFF },
 	};
+	if (!strncmp(text, "raw ", 4))
+		return HSWEP_DIAG_RAW;
 	if (text[0] == 'P')
 		return sppr_preview_token(text) ? HSWEP_DIAG_SPPR_PLAN : HSWEP_DIAG_INVALID;
 	unsigned int scenario, ch, slot;

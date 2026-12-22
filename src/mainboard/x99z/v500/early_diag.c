@@ -7,6 +7,7 @@
 #include <drivers/uart/uart8250reg.h>
 #include <halt.h>
 #include <northbridge/intel/haswell_ep/early_diag.h>
+#include <northbridge/intel/haswell_ep/raw_diag.h>
 #if CONFIG(X99Z_V500_SPPR_DRY_RUN)
 #include <northbridge/intel/haswell_ep/sppr_lab.h>
 #endif
@@ -40,6 +41,8 @@ static void help(void)
 		printk(BIOS_INFO, "EARLY DIAG sppr-dry csrbbrrrrdd [0-2]: simulation only\n");
 		printk(BIOS_INFO, "EARLY DIAG spd-cached CS: read-only cached SPD, channel and slot\n");
 	}
+	printk(BIOS_INFO, "RAW commands: raw <Z|A|P|R|W> CRGBrrrr; raw-status\n");
+	printk(BIOS_INFO, "RAW capability mask=%x; Z is ZQCL, no row/bank address; queue before memory\n", HSWEP_RAW_DIAG_CAPS);
 	printk(BIOS_INFO, "step: memory, ECC, then CBMEM; continue/exit: finish and boot\n");
 }
 
@@ -215,6 +218,44 @@ static void spd_cached(const struct early_menu *menu)
 #endif
 }
 
+static void raw_request(const struct early_menu *menu)
+{
+	struct hswep_raw_diag_request req;
+	struct hswep_sppr_iosav_fifo fifo;
+	if (!hswep_early_diag_raw_request(menu->input.data, &req)) {
+		printk(BIOS_INFO, "RAW invalid request; use raw <Z|A|P|R|W> CRGBrrrr\n");
+		return;
+	}
+	printk(BIOS_INFO, "RAW op=%u ch=%u rank=%u bg=%u ba=%u row=%04x caps=%x\n",
+	       req.op, req.ch, req.rank, req.bg, req.ba, req.row, HSWEP_RAW_DIAG_CAPS);
+	if (!(HSWEP_RAW_DIAG_CAPS & (1u << req.op)) ||
+	    !hswep_raw_diag_pack(&req, &fifo)) {
+		printk(BIOS_INFO, "RAW unsupported command or address; no hardware action\n");
+		return;
+	}
+	if (hswep_early_diag_current() != HSWEP_DIAG_MEMORY ||
+	    !hswep_raw_diag_queue(&req)) {
+		printk(BIOS_INFO, "RAW not queued; requires unused pre-memory request\n");
+		return;
+	}
+	printk(BIOS_INFO, "RAW queued; step memory, then raw-status; not yet executed\n");
+}
+
+static void raw_status(void)
+{
+	struct hswep_raw_diag_result r;
+	if (!hswep_raw_diag_get_result(&r)) {
+		printk(BIOS_INFO, "RAW no execution result; not evidence of delivery\n");
+		return;
+	}
+	printk(BIOS_INFO, "RAW admitted=%u arm=%u start-attempt=%u start=%u accepted=%u done=%u restore=%u held=%u\n",
+	       r.admitted, r.transport.arm_ack, r.transport.start_attempted,
+	       r.transport.start_written, r.transport.engine_accepted,
+	       r.transport.engine_completed, r.transport.restored, r.transport.held);
+	printk(BIOS_INFO, "RAW global=%08x->%08x channels=%08x->%08x bus-verified=0\n",
+	       r.initial_global, r.last_global, r.initial_channels, r.last_channels);
+}
+
 static void dispatch(struct early_menu *menu, enum hswep_early_diag_command command)
 {
 	switch (command) {
@@ -254,6 +295,12 @@ static void dispatch(struct early_menu *menu, enum hswep_early_diag_command comm
 		break;
 	case HSWEP_DIAG_SPD_CACHED:
 		spd_cached(menu);
+		break;
+	case HSWEP_DIAG_RAW:
+		raw_request(menu);
+		break;
+	case HSWEP_DIAG_RAW_STATUS:
+		raw_status();
 		break;
 	case HSWEP_DIAG_PCU:
 	case HSWEP_DIAG_IMC:

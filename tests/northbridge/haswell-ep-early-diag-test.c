@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <northbridge/intel/haswell_ep/early_diag.h>
+#include <northbridge/intel/haswell_ep/raw_diag.h>
 #include <tests/test.h>
 
 static unsigned int feed(struct hswep_early_diag_line *line, const char *input,
@@ -187,10 +188,50 @@ static void test_uart_rx_result_names(void **state)
 			    "timer-unavailable");
 }
 
+static void test_raw_request(void **state)
+{
+	(void)state;
+	struct hswep_raw_diag_request req;
+	struct hswep_sppr_iosav_fifo fifo;
+	assert_true(hswep_early_diag_raw_request("raw A 31333fff", &req));
+	assert_int_equal(req.op, HSWEP_RAW_DIAG_ACT);
+	assert_int_equal(req.ch, 3);
+	assert_int_equal(req.rank, 1);
+	assert_int_equal(req.bg, 3);
+	assert_int_equal(req.ba, 3);
+	assert_int_equal(req.row, 0x3fff);
+	assert_false(hswep_raw_diag_pack(&req, &fifo));
+	assert_false(hswep_early_diag_raw_request("raw A 31334000", &req));
+	assert_false(hswep_early_diag_raw_request("raw Z 32000000", &req));
+	assert_false(hswep_early_diag_raw_request("raw Z 3000000", &req));
+	assert_false(hswep_early_diag_raw_request("raw Z 30000000x", &req));
+	assert_false(hswep_early_diag_raw_request("raw 9 30000000", &req));
+	assert_true(hswep_early_diag_raw_request("raw Z 30000000", &req));
+	assert_true(hswep_raw_diag_pack(&req, &fifo));
+	assert_true(hswep_early_diag_raw_request("raw Z 30000001", &req));
+	assert_false(hswep_raw_diag_pack(&req, &fifo));
+}
+
+static void test_raw_command_line(void **state)
+{
+	(void)state;
+	struct hswep_early_diag_line line = { 0 };
+	enum hswep_early_diag_command command;
+	assert_int_equal(feed(&line, "raw Z 30000000\r\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_RAW);
+	assert_string_equal(line.data, "raw Z 30000000");
+	assert_int_equal(feed(&line, "raw-status\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_RAW_STATUS);
+	assert_int_equal(feed(&line, "raw Z 30000000\x1b\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_entry_token),
+		cmocka_unit_test(test_raw_request),
+		cmocka_unit_test(test_raw_command_line),
 		cmocka_unit_test(test_cached_spd_uses_one_channel_and_slot),
 		cmocka_unit_test(test_sppr_preview_syntax),
 		cmocka_unit_test(test_sppr_window_before_ecc),
