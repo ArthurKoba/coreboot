@@ -9,6 +9,7 @@
 #include "imc_snapshot.h"
 #include "ddr4_profile.h"
 #include "raminit_internal.h"
+#include "raw_diag.h"
 #include "training_debug.h"
 
 /* Inverse of the documented Haswell-EP DIMMMTR geometry decoding.
@@ -1271,6 +1272,10 @@ bool hswep_jedec_init(const struct hswep_imc_config *config, volatile void *ras,
 			    !iosav_issue(ras, base, ch, words, zq, 6))
 				return false;
 			udelay(2);
+#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
+			if (!hswep_raw_diag_pending(global, ras, base, ch, r))
+				return false;
+#endif
 		}
 		printk(BIOS_INFO, "IMC CH%u MR shadows: MR0=%08x MR2=%08x MR5=%08x\n",
 		       ch, read32(base + 0x22c), read32(base + 0x21c), read32(base + 0x230));

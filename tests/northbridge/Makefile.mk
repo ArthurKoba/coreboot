@@ -58,3 +58,7 @@ tests-y += haswell-ep-sppr-iosav-transaction-test
 haswell-ep-sppr-iosav-transaction-test-srcs += tests/northbridge/haswell-ep-sppr-iosav-transaction-test.c
 haswell-ep-sppr-iosav-transaction-test-srcs += src/northbridge/intel/haswell_ep/sppr_iosav_transaction.c
 haswell-ep-sppr-iosav-transaction-test-stage := romstage
+
+tests-y += haswell-ep-raw-diag-test
+haswell-ep-raw-diag-test-srcs += tests/northbridge/haswell-ep-raw-diag-test.c
+haswell-ep-raw-diag-test-stage := romstage
