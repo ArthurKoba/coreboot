@@ -25,6 +25,12 @@ static void test_commands(void **state)
 	assert_int_equal(command, HSWEP_DIAG_CONTINUE);
 	assert_int_equal(feed(&line, "exit\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_CONTINUE);
+	assert_int_equal(feed(&line, "ping\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_PING);
+	assert_int_equal(feed(&line, "identity\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_IDENTITY);
+	assert_int_equal(feed(&line, "next\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_STEP);
 }
 
 static void test_invalid_commands(void **state)

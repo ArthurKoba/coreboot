@@ -30,7 +30,7 @@ struct early_menu {
 
 static void help(void)
 {
-	printk(BIOS_INFO, "EARLY DIAG commands: help status step continue exit trace "
+	printk(BIOS_INFO, "EARLY DIAG commands: help ping identity status next step continue exit trace "
 	       "trace-on trace-off udr mark-on mark-off\n");
 	if (CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS))
 		printk(BIOS_INFO, "EARLY DIAG DDR commands: pcu imc ddr-plan "
@@ -261,6 +261,13 @@ static void dispatch(struct early_menu *menu, enum hswep_early_diag_command comm
 	switch (command) {
 	case HSWEP_DIAG_HELP:
 		help();
+		break;
+	case HSWEP_DIAG_PING:
+		printk(BIOS_INFO, "EARLY DIAG PONG (CAR, no DRAM required)\n");
+		break;
+	case HSWEP_DIAG_IDENTITY:
+		printk(BIOS_INFO, "EARLY DIAG board=X99Z-V500 stage=pre-memory\n");
+		status(menu);
 		break;
 	case HSWEP_DIAG_STATUS:
 		status(menu);

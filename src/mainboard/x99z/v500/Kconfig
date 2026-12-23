@@ -75,6 +75,9 @@ config X99Z_V500_EARLY_DIAG_BOOT_TO_MENU
 	  without waiting for a timed UART request. The standard firmware
 	  should leave this off. No memory stage or repair runs on entry.
 	  The operator must choose to step or continue the required stages.
+	  The menu has no timeout and supports ping, identity/status and next.
+	  Unlike the obsolete pre-SPD gate, next runs a validated stage, not
+	  an unconditional jump into automatic memory training.
 
 config X99Z_V500_SPPR_LAB
 	bool "Report the DDR4 sPPR laboratory plan (no hardware execution)"

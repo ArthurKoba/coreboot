@@ -17,6 +17,8 @@ enum hswep_early_diag_stage {
 enum hswep_early_diag_command {
 	HSWEP_DIAG_INVALID,
 	HSWEP_DIAG_HELP,
+	HSWEP_DIAG_PING,
+	HSWEP_DIAG_IDENTITY,
 	HSWEP_DIAG_STATUS,
 	HSWEP_DIAG_STEP,
 	HSWEP_DIAG_CONTINUE,

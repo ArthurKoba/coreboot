@@ -101,9 +101,12 @@ static enum hswep_early_diag_command parse_command(const char *text)
 		enum hswep_early_diag_command command;
 	} commands[] = {
 		{ "help", HSWEP_DIAG_HELP },
+		{ "ping", HSWEP_DIAG_PING },
+		{ "identity", HSWEP_DIAG_IDENTITY },
 		{ "status", HSWEP_DIAG_STATUS },
 		{ "raw-status", HSWEP_DIAG_RAW_STATUS },
 		{ "step", HSWEP_DIAG_STEP },
+		{ "next", HSWEP_DIAG_STEP },
 		{ "continue", HSWEP_DIAG_CONTINUE },
 		{ "exit", HSWEP_DIAG_CONTINUE },
 		{ "trace", HSWEP_DIAG_TRACE },
