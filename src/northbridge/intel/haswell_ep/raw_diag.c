@@ -122,7 +122,7 @@ static uint64_t now_us(void *context)
 	return mono_time_diff_microseconds(&zero, &now);
 }
 
-static void delay(void *context)
+static void raw_diag_delay(void *context)
 {
 	(void)context;
 	udelay(1);
@@ -139,7 +139,7 @@ static struct hswep_sppr_iosav_result run_one(struct raw_diag_io *ctx,
 		.write_control = write_control,
 		.restore = restore,
 		.now_us = now_us,
-		.delay = delay,
+		.delay = raw_diag_delay,
 	};
 
 	return hswep_sppr_iosav_run_one(&io, ctx->channel, fifo, now_us(ctx) + 64, 64);
