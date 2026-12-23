@@ -577,6 +577,79 @@ static void test_lab_no_release_after_unknown_recovery_or_restore(void **state)
 	}
 }
 
+static void test_lab_scripted_transport_fault_sweep(void **state)
+{
+	(void)state;
+	const struct hswep_sppr_evidence evidence = lab_fixture();
+	const enum hswep_sppr_step additional[] = {
+		SPPR_SNAPSHOT, SPPR_WAIT_ENTRY, SPPR_GUARD_0, SPPR_WAIT_GUARD_0,
+		SPPR_GUARD_1, SPPR_WAIT_GUARD_1, SPPR_GUARD_2, SPPR_WAIT_GUARD_2,
+		SPPR_GUARD_3, SPPR_WAIT_GUARD_3, SPPR_WAIT_RCD, SPPR_WAIT_WR,
+		SPPR_PRE, SPPR_WAIT_PRE, SPPR_EXIT, SPPR_RELEASE,
+	};
+	const enum hswep_sppr_step_result fault[] = {
+		SPPR_STEP_REFUSED_UNCHANGED, SPPR_STEP_TIMEOUT,
+	};
+	unsigned int vectors = 0;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(additional); ++i) {
+		for (unsigned int j = 0; j < ARRAY_SIZE(fault); ++j) {
+			struct lab_mock mock = { 0 };
+			const enum hswep_sppr_step step = additional[i];
+			mock.result[step] = fault[j];
+			const struct hswep_sppr_lab_report r = lab_run(&mock, &evidence, &lab_timing);
+			assert_int_equal(r.failed_step, step);
+			assert_int_equal(r.failure, fault[j]);
+			assert_false(r.confirmed & (1u << step));
+			assert_int_equal(r.outcome, step == SPPR_RELEASE ?
+				SPPR_LAB_HELD : SPPR_LAB_FAILED_RESTORED);
+			assert_int_equal(hswep_sppr_lab_allows_boot(&r), step != SPPR_RELEASE);
+			assert_int_equal(hswep_sppr_lab_selection(&r), step > SPPR_SELECT_WR ?
+				SPPR_SELECT_CONFIRMED : SPPR_SELECT_NOT_ISSUED);
+
+			uint32_t seen = 0;
+			for (unsigned int k = 0; k < mock.count; ++k) {
+				const enum hswep_sppr_step actual = mock.event[k].step;
+				assert_false(seen & (1u << actual));
+				if (actual == SPPR_RELEASE && step != SPPR_SNAPSHOT)
+					assert_true(seen & (1u << SPPR_RESTORE));
+				if (k > (unsigned int)step)
+					assert_true(actual == SPPR_RECOVER_IDLE || actual == SPPR_RESTORE ||
+						actual == SPPR_RELEASE);
+				seen |= 1u << actual;
+			}
+			assert_int_equal(seen, r.attempted);
+			vectors++;
+		}
+	}
+
+	const enum hswep_sppr_step primaries[] = { SPPR_WAIT_GUARD_3, SPPR_PRE };
+	const enum hswep_sppr_step cleanup_steps[] = { SPPR_RECOVER_IDLE, SPPR_RESTORE, SPPR_RELEASE };
+	for (unsigned int i = 0; i < ARRAY_SIZE(primaries); ++i) {
+		for (unsigned int j = 0; j < ARRAY_SIZE(cleanup_steps); ++j) {
+			for (unsigned int k = 0; k < ARRAY_SIZE(fault); ++k) {
+				struct lab_mock mock = { 0 };
+				mock.result[primaries[i]] = SPPR_STEP_TIMEOUT;
+				mock.result[cleanup_steps[j]] = fault[k];
+				const struct hswep_sppr_lab_report r = lab_run(&mock, &evidence, &lab_timing);
+				assert_int_equal(r.failed_step, primaries[i]);
+				assert_int_equal(r.cleanup_failed_step, cleanup_steps[j]);
+				assert_int_equal(r.cleanup_failure, fault[k]);
+				assert_int_equal(r.outcome, SPPR_LAB_HELD);
+				assert_false(hswep_sppr_lab_allows_boot(&r));
+				assert_false(r.confirmed & (1u << SPPR_RELEASE));
+				if (cleanup_steps[j] != SPPR_RELEASE)
+					assert_false(r.attempted & (1u << SPPR_RELEASE));
+				assert_int_equal(hswep_sppr_lab_selection(&r),
+					primaries[i] > SPPR_SELECT_WR ? SPPR_SELECT_CONFIRMED :
+					SPPR_SELECT_NOT_ISSUED);
+				vectors++;
+			}
+		}
+	}
+	print_message("Native scripted transport fault vectors: %u PASS\n", vectors);
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
@@ -599,6 +672,7 @@ int main(void)
 		cmocka_unit_test(test_lab_claim_and_prepare_refusal),
 		cmocka_unit_test(test_lab_timeout_recovery_precedes_restore),
 		cmocka_unit_test(test_lab_no_release_after_unknown_recovery_or_restore),
+		cmocka_unit_test(test_lab_scripted_transport_fault_sweep),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);
