@@ -207,7 +207,7 @@ static enum tx_case tx_case;
 static unsigned int tx_options;
 static bool eye_testing;
 static unsigned int eye_phase, eye_fault;
-static bool eye_asymmetric;
+static bool eye_asymmetric, eye_constant_pass;
 static uint32_t eye_flat, eye_verify_error;
 static uint32_t rdimm_fifo[4][64][2];
 static uint32_t other_aux[1024] __aligned(4096);
@@ -365,7 +365,8 @@ static void rdimm_delay(void)
 			}
 		if (eye_phase == 72)
 			errors |= eye_verify_error;
-		seq_csr[3][0x56c / 4] = eye_phase == eye_fault ? UINT32_MAX : errors | eye_flat;
+		uint32_t measured = eye_constant_pass ? 0 : errors | eye_flat;
+		seq_csr[3][0x56c / 4] = eye_phase == eye_fault ? UINT32_MAX : measured;
 		eye_phase++;
 		seq_ras[0x200 / 4] = 0;
 		seq_ras[0x204 / 4] = 1u << 19;
@@ -2604,6 +2605,60 @@ static void test_rcven_window(void **unused)
 	assert_false(hswep_rcven_window(pass, &center, &width));
 }
 
+static void test_mpr_read_window_width(void **unused)
+{
+	const struct ddr4_rcd rcd = { .valid = true, .mirrored = true };
+	const struct hswep_rcven_config training = {
+		.global = config, .ras = seq_ras, .channel_mask = 8, .mts = 2133,
+		.channel[3] = { .csr = seq_csr[3], .aux = seq_aux,
+			.ddrio = { .group = { feedback_regs[0], feedback_regs[1] }, .rcd = &rcd } },
+	};
+	const unsigned int all = 0x3ffff;
+	const unsigned int flat[] = { all, 0, 1u << 17, 0 };
+	const unsigned int valid[] = { 0, 0, 0x1ffff, all };
+	for (unsigned int i = 0; i < ARRAY_SIZE(flat); i++) {
+		init_jedec_fixture();
+		config[0x7c / 4] = 0x4404;
+		config[0xb4 / 4] = 0x1e0e;
+		seq_csr[3][0x544 / 4] = 0x18003;
+		seq_csr[3][0x554 / 4] = 0xff;
+		memset(seq_aux, 0, sizeof(seq_aux));
+		seq_aux[0] = 0x2fb78086;
+		memset(feedback_regs, 0, sizeof(feedback_regs));
+		feedback_regs[0][0] = 0x2fba8086;
+		feedback_regs[1][0] = 0x2fbb8086;
+		for (unsigned int bit = 0; bit < 18; bit++) {
+			unsigned int l = bit / 2, n = bit % 2;
+			unsigned int off = (0x200 + (l % 7) * 0x200 + 0x100 * n) / 4;
+			feedback_regs[l >= 7][off] = feedback_regs[l >= 7][off + 1] = 72;
+		}
+		eye_phase = eye_verify_error = rdimm_commands[3] = 0;
+		eye_fault = UINT32_MAX;
+		eye_flat = flat[i];
+		eye_constant_pass = i == 1;
+		eye_asymmetric = eye_testing = rdimm_testing = true;
+		struct hswep_mpr_result read;
+		const bool complete = valid[i] == all;
+		assert_int_equal(hswep_train_read_mpr(&training, 3, 1, 0x300000, &read),
+				 complete ? MPR_COMPLETE : MPR_MISSED);
+		eye_constant_pass = eye_asymmetric = eye_testing = rdimm_testing = false;
+		assert_int_equal(eye_phase, HSWEP_MPR_STEPS + complete);
+		assert_int_equal(read.valid, valid[i]);
+		assert_int_equal(read.min_width, valid[i] ? 16 : 0);
+		assert_int_equal(config[0xb4 / 4], 0x1e0e);
+		assert_int_equal(rdimm_commands[3], 8);
+		assert_int_equal(seq_ras[0x214 / 4], 0);
+		for (unsigned int bit = 0; bit < 18; bit++) {
+			unsigned int l = bit / 2, n = bit % 2;
+			unsigned int off = (0x200 + (l % 7) * 0x200 + 0x100 * n) / 4;
+			unsigned int center = complete ? (68 + bit) % 72 : 0;
+			assert_int_equal(feedback_regs[l >= 7][off], 72);
+			assert_int_equal(feedback_regs[l >= 7][off + 1],
+					 72 | (center << 10) | (center << 17));
+		}
+	}
+}
+
 static void test_dual_rank_rdimm(void **unused)
 {
 	const struct hswep_imc_config cfg = { .global = config };
@@ -3453,6 +3508,7 @@ int main(void)
 		cmocka_unit_test(test_rcven_window),
 		cmocka_unit_test(test_rcven_train),
 		cmocka_unit_test(test_dual_rank_rdimm),
+		cmocka_unit_test(test_mpr_read_window_width),
 	};
 
 	return cb_run_group_tests(tests, NULL, NULL);

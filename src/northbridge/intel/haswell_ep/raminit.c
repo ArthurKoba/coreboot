@@ -3014,7 +3014,6 @@ static bool mpr_compare(struct rcven_training *t, struct rcven_channel *c,
 static bool mpr_centers(const struct mpr_measurement *scan, unsigned int bits,
 			struct hswep_mpr_result *result)
 {
-	result->min_width = HSWEP_MPR_STEPS;
 	for (unsigned int bit = 0; bit < bits; bit++) {
 		uint32_t pass[(HSWEP_MPR_STEPS + 31) / 32] = { 0 };
 		for (unsigned int p = 0; p < HSWEP_MPR_STEPS; p++)
@@ -3023,9 +3022,11 @@ static bool mpr_centers(const struct mpr_measurement *scan, unsigned int bits,
 		uint16_t start, width;
 		if (!circular_window(pass, HSWEP_MPR_STEPS, &start, &width))
 			continue;
+		/* No qualified window leaves min_width at zero. */
+		if (!result->valid || width < result->min_width)
+			result->min_width = width;
 		result->valid |= 1u << bit;
 		result->center[bit] = (start + (width - 1) / 2) % HSWEP_MPR_STEPS;
-		result->min_width = MIN(result->min_width, width);
 	}
 	return result->valid == (1u << bits) - 1;
 }
