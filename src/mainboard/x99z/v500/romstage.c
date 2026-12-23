@@ -376,7 +376,7 @@ static bool lab_pm_policy(void)
 	const uint32_t saved = inl(PCI_IO_CONFIG_INDEX);
 	const uintptr_t rcba = CONFIG_FIXED_RCBA_MMIO_BASE;
 	uint32_t cfg, prsts, pmsts;
-	uint16_t pmcon1;
+	uint16_t pmcon1, pmcon3;
 	bool ready = false;
 
 	if (pci_io_read_config32(lpc, 0) != 0x8d448086 ||
@@ -384,9 +384,10 @@ static bool lab_pm_policy(void)
 		goto out;
 
 	pmcon1 = pci_io_read_config16(lpc, 0xa0);
+	pmcon3 = pci_io_read_config16(lpc, 0xa4);
 	printk(BIOS_INFO, "LAB PMCON1=%04x PMCON2=%04x PMCON3=%04x LOCK=%02x\n",
 	       pmcon1, pci_io_read_config16(lpc, 0xa2),
-	       pci_io_read_config16(lpc, 0xa4), pci_io_read_config8(lpc, 0xa6));
+	       pmcon3, pci_io_read_config8(lpc, 0xa6));
 	prsts = read32((void *)(rcba + 0x3310));
 	cfg = read32((void *)(rcba + 0x3318));
 	pmsts = read32((void *)(rcba + 0x331c));
@@ -395,6 +396,21 @@ static bool lab_pm_policy(void)
 	if (pmcon1 == UINT16_MAX || prsts == UINT32_MAX || cfg == UINT32_MAX ||
 	    pmsts == UINT32_MAX)
 		goto out;
+
+	/*
+	 * Intel 330788-003 sections 10.1.50 and 12.9.1.3: AG3_LS_EN
+	 * only selects last-state recovery when AFTERG3_EN is clear.
+	 * This is the PCH policy after AC returns, not S5 or CF9.
+	 */
+	if (pmcon3 != UINT16_MAX) {
+		const bool stay_sx = pmcon3 & BIT(0);
+		const bool last_state = cfg & BIT(20);
+
+		printk(BIOS_INFO,
+		       "LAB G3 PCH AFTERG3_EN=%u AG3_LS_EN=%u PWR_FLR=%u policy=%s\n",
+		       stay_sx, last_state, !!(pmcon3 & BIT(1)),
+		       stay_sx ? "stay-sx" : last_state ? "last-state" : "power-up");
+	}
 
 	/* Read-only evidence for the S5 transition. Do not initialize devices
 	   merely because the vendor SMM sleep handler references them.
