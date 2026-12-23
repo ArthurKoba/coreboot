@@ -899,8 +899,11 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 			enum hswep_wl_status status = hswep_train_write_read(&training, ch, &tx);
 			if (status == WL_UNSAFE)
 				die("IMC write/read cleanup failed; reinitialize IMC\n");
-			printk(BIOS_INFO, "IMC CH%u TX cycle=%d valid=%05x/%05x "
-			       "errors=%05x/%05x samples=%u/%u status=%u\n", ch, tx.cycle,
+			/* A selected candidate is not necessarily verified or retained. */
+			static const char *const cycles[] = { "-1", "0", "1", "2", "3" };
+			const char *cycle = tx.cycle_selected ? cycles[tx.cycle + 1] : "unselected";
+			printk(BIOS_INFO, "IMC CH%u TX cycle=%s valid=%05x/%05x "
+			       "errors=%05x/%05x samples=%u/%u status=%u\n", ch, cycle,
 			       tx.valid[0], tx.valid[1], tx.errors[0], tx.errors[1],
 			       tx.samples[0], tx.samples[1], status);
 			if (status == WL_ERROR)

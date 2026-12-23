@@ -3523,6 +3523,7 @@ static enum hswep_wl_status tx_align(struct rcven_training *t, unsigned int ch,
 	    !tx_common_cycle(ranks, &result->cycle))
 		return WL_MISSED;
 
+	result->cycle_selected = true;
 	unsigned int code = result->cycle < 0 ? 4 : result->cycle;
 	if (!imc_write_checked(c->csr + 0x20c, (timing & ~0x700u) | (code << 8)))
 		return WL_ERROR;

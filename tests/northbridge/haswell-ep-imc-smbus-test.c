@@ -202,7 +202,7 @@ static unsigned int wl_samples, wl_fail, wl_rank;
 static bool tx_testing, tx_extended, tx_training, tx_eye_testing;
 static unsigned int tx_phase, tx_eye_case, probe_step;
 static bool probe_testing, probe_alias;
-enum tx_case { TX_MISSING, TX_SPREAD, TX_ECC, TX_PASS };
+enum tx_case { TX_NO_HITS, TX_MISSING, TX_SPREAD, TX_ECC, TX_PASS };
 static enum tx_case tx_case;
 static unsigned int tx_options;
 static bool eye_testing;
@@ -297,7 +297,12 @@ static void rdimm_delay(void)
 			assert_int_equal(feedback_regs[0][0x2a0 / 4] & 0xff, 0);
 		}
 		uint32_t common = final || code == group ? 0 : UINT32_MAX;
-		seq_csr[3][0x558 / 4] = (common & ~15u) | (final || code == 3 ? 0 : 15);
+		uint32_t lo_error = final || code == 3 ? 0 : 15;
+		if (tx_case == TX_NO_HITS) {
+			common = UINT32_MAX;
+			lo_error = 15;
+		}
+		seq_csr[3][0x558 / 4] = (common & ~15u) | lo_error;
 		seq_csr[3][0x55c / 4] = common;
 		seq_csr[3][0x560 / 4] = seq_csr[3][0x564 / 4] = 0;
 		uint32_t ecc = common & 0xff;
@@ -2659,6 +2664,52 @@ static void test_mpr_read_window_width(void **unused)
 	}
 }
 
+static void test_write_read_cycle_selection(void **unused)
+{
+	const struct ddr4_rcd rcd = { .valid = true, .mirrored = true };
+	const struct hswep_rcven_config training = {
+		.global = config, .ras = seq_ras, .channel_mask = 8, .mts = 2133,
+		.channel[3] = { .csr = seq_csr[3], .aux = seq_aux,
+			.ddrio = { .group = { feedback_regs[0], feedback_regs[1] }, .rcd = &rcd } },
+	};
+	for (tx_case = TX_NO_HITS; tx_case <= TX_PASS; tx_case++) {
+		init_jedec_fixture();
+		config[0x7c / 4] = 0x4404;
+		config[0xb4 / 4] = 0x1e0e;
+		seq_csr[3][0x544 / 4] = 0x18003;
+		seq_csr[3][0x20c / 4] = 0x1134;
+		memset(seq_aux, 0, sizeof(seq_aux));
+		seq_aux[0] = 0x2fb78086;
+		memset(feedback_regs, 0, sizeof(feedback_regs));
+		feedback_regs[0][0] = 0x2fba8086;
+		feedback_regs[1][0] = 0x2fbb8086;
+		for (unsigned int bit = 0; bit < 18; bit++) {
+			unsigned int l = bit / 2;
+			unsigned int off = (0x240 + (l % 7) * 0x200 + 0x100 * (bit % 2)) / 4;
+			feedback_regs[l >= 7][off] = feedback_regs[l >= 7][off + 1] = 64 << 9;
+		}
+		tx_training = rdimm_testing = true;
+		struct hswep_tx_result result;
+		assert_int_equal(hswep_train_write_read(&training, 3, &result),
+				 tx_case == TX_PASS ? WL_COMPLETE : WL_MISSED);
+		tx_training = rdimm_testing = false;
+		assert_int_equal(result.valid[0], tx_case == TX_NO_HITS ? 0 : 0x3ffff);
+		assert_int_equal(result.valid[1],
+				 tx_case == TX_NO_HITS ? 0 : tx_case == TX_MISSING ? 0x1ffff : 0x3ffff);
+		assert_int_equal(result.cycle_selected, tx_case == TX_ECC || tx_case == TX_PASS);
+		if (result.cycle_selected)
+			assert_int_equal(result.cycle, 2);
+		assert_int_equal(result.errors[1], tx_case == TX_ECC ? 0x20000 : 0);
+		assert_int_equal(seq_csr[3][0x20c / 4], tx_case == TX_PASS ? 0x1234 : 0x1134);
+		if (tx_case == TX_PASS)
+			assert_int_equal((feedback_regs[0][0x240 / 4] >> 9) & 511, 192);
+		else
+			assert_int_equal(feedback_regs[0][0x240 / 4], 64 << 9);
+		assert_int_equal(seq_ras[0x214 / 4], 0);
+		assert_int_equal(config[0xb4 / 4], 0x1e0e);
+	}
+}
+
 static void test_dual_rank_rdimm(void **unused)
 {
 	const struct hswep_imc_config cfg = { .global = config };
@@ -3509,6 +3560,7 @@ int main(void)
 		cmocka_unit_test(test_rcven_train),
 		cmocka_unit_test(test_dual_rank_rdimm),
 		cmocka_unit_test(test_mpr_read_window_width),
+		cmocka_unit_test(test_write_read_cycle_selection),
 	};
 
 	return cb_run_group_tests(tests, NULL, NULL);

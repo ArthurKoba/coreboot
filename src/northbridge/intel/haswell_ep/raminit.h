@@ -279,6 +279,8 @@ struct hswep_tx_result {
 	uint32_t valid[HSWEP_TX_RANKS], errors[HSWEP_TX_RANKS];
 	unsigned int samples[HSWEP_TX_RANKS];
 	int cycle;
+	/* A candidate was selected, not necessarily verified or retained. */
+	bool cycle_selected;
 };
 
 enum hswep_wl_status hswep_train_write_read(const struct hswep_rcven_config *cfg,
