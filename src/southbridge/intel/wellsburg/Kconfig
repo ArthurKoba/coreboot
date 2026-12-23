@@ -39,3 +39,10 @@ config WELLSBURG_PM_WAKE_TRACE
 	  For a diagnostic build, log the early PM1/GPE and power context,
 	  and sample PM1 again before FADT SCI setup. No wake masks or sleep
 	  policy are changed. Leave disabled on normal builds.
+
+config WELLSBURG_USB_ROUTE_TRACE
+	bool "Log USB port routing before starting the payload"
+	depends on SOUTHBRIDGE_INTEL_WELLSBURG
+	help
+	  Log the Wellsburg USB PCI resources and xHCI routing at handoff.
+	  This option is for diagnostics and does not change the routing policy.
