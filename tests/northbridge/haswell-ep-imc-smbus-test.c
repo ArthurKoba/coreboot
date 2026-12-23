@@ -9,6 +9,8 @@
 #include <string.h>
 #include <tests/test.h>
 
+#include "haswell-ep-spd-manufacturer-data.h"
+
 static uint32_t config[1024] __aligned(4096);
 static unsigned int rcomp_polls;
 static bool rcomp_stalled;
@@ -2025,6 +2027,248 @@ static void test_ddr_menu_pcu_readback(void **unused)
 	assert_true(hswep_ddr_menu_decode_pcu(0x80000012, &fields));
 	assert_int_equal(fields.ratio, 18);
 	assert_int_equal(fields.reference, 0);
+struct draft_fixture {
+	uint8_t raw[SPD_SIZE_MAX_DDR4];
+	struct dimm_attr_ddr4_st dimm;
+	struct ddr4_spd_timings timing;
+};
+
+static struct hswep_ddr4_draft_module decode_draft_fixture(struct draft_fixture *fixture,
+							  const uint8_t *raw)
+{
+	memcpy(fixture->raw, raw, sizeof(fixture->raw));
+	assert_int_equal(spd_decode_ddr4(&fixture->dimm, fixture->raw), SPD_STATUS_OK);
+	assert_int_equal(spd_decode_ddr4_timings(&fixture->timing, fixture->raw), SPD_STATUS_OK);
+	return (struct hswep_ddr4_draft_module) { &fixture->dimm, fixture->raw, &fixture->timing };
+}
+
+static void test_ddr4_common_draft(void **unused)
+{
+	struct draft_fixture f[3];
+	struct hswep_ddr4_draft_module modules[] = {
+		decode_draft_fixture(&f[0], mta36asf2g72pz_2g6f1),
+		decode_draft_fixture(&f[1], m393a4k40bb1_crc40),
+		decode_draft_fixture(&f[2], mta36asf2g72pz_2g3a3),
+	};
+	struct hswep_ddr4_draft_limits limits = {
+		.ceiling_mts = 2666, .max_cl = 24, .rank_mask = 1u << 2, .device_width_mask = 1,
+	};
+	struct hswep_ddr4_draft plan;
+	assert_int_equal(f[0].dimm.size_mb, 16384);
+	assert_int_equal(f[1].dimm.size_mb, 32768);
+	assert_int_equal(hswep_ddr4_calculate_draft(&limits, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_ONLY);
+	assert_int_equal(plan.mts, 2666);
+	assert_int_equal(plan.ratio, 20);
+	assert_int_equal(plan.reference, 0);
+	assert_int_equal(plan.timings.tck_ps, 750);
+	assert_int_equal(plan.timings.cas, 19);
+	assert_int_equal(plan.timing_20c, 0xff);
+	assert_int_equal(plan.rcd_adder, 1);
+	assert_int_equal(plan.rcd_policy_required, HSWEP_DDR4_RCD_B304_NEEDS_VENDOR_PRE);
+
+	assert_int_equal(hswep_ddr4_calculate_draft(&limits, modules, 3, &plan),
+			 HSWEP_DDR4_DRAFT_ONLY);
+	assert_int_equal(plan.mts, 2400);
+	assert_int_equal(plan.ratio, 18);
+	assert_int_equal(plan.timings.tck_ps, 833);
+	assert_int_equal(plan.timings.cas, 17);
+	assert_int_equal(plan.timing_20c, 0xfd);
+	assert_int_equal(plan.stock_cwl, 16);
+	assert_int_equal(plan.stock_mr2_cwl, 0x28);
+	assert_int_equal(plan.rcd_adder, 0);
+	assert_int_equal(plan.rcd_policy_required,
+			 HSWEP_DDR4_RCD_B304_NEEDS_VENDOR_PRE | HSWEP_DDR4_RCD_OTHER_NEEDS_POLICY);
+
+	/* Lower controller ceiling applies even with the faster DIMM alone. */
+	limits.ceiling_mts = 2400;
+	assert_int_equal(hswep_ddr4_calculate_draft(&limits, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_ONLY);
+	assert_int_equal(plan.mts, 2400);
+	limits.ceiling_mts = 2133;
+	assert_int_equal(hswep_ddr4_calculate_draft(&limits, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_PLATFORM);
+	assert_int_equal(plan.mts, 2400);
+}
+
+static void test_ddr4_3200_manufacturer_jedec(void **unused)
+{
+	static const uint8_t *const raw[] = {
+		mta36asf4g72pz_3g2j3, mta36asf4g72pz_3g2j1,
+		mta36asf4g72pbz_3g2e1, mta18asf2g72pdz_3g2j3,
+	};
+	const struct {
+		unsigned int mts, ratio, tck_ps, cas;
+	} bins[] = {
+		{ 2133, 16, 938, 15 }, { 2400, 18, 833, 17 }, { 2666, 20, 750, 19 },
+		{ 2933, 22, 682, 21 }, { 3200, 24, 625, 22 },
+	};
+
+	for (size_t i = 0; i < ARRAY_SIZE(raw); i++) {
+		struct draft_fixture f;
+		decode_draft_fixture(&f, raw[i]);
+		assert_int_equal(ddr_crc16(f.raw, 126), f.raw[126] | (f.raw[127] << 8));
+		assert_int_equal(ddr_crc16(f.raw + 128, 126), f.raw[254] | (f.raw[255] << 8));
+		assert_int_equal(f.timing.tck_min_ps, 625);
+		assert_int_equal(f.dimm.ranks, 2);
+		assert_int_equal(f.dimm.sdram_width, i == ARRAY_SIZE(raw) - 1 ? 1 : 0);
+		for (size_t j = 0; j < ARRAY_SIZE(bins); j++) {
+			struct hswep_ddr4_jedec_timing timing;
+			assert_true(hswep_ddr4_jedec_timing(&f.timing, bins[j].mts, 24, &timing));
+			assert_int_equal(timing.mts, bins[j].mts);
+			assert_int_equal(timing.ratio_133, bins[j].ratio);
+			assert_int_equal(timing.timings.tck_ps, bins[j].tck_ps);
+			assert_int_equal(timing.timings.cas, bins[j].cas);
+		}
+	}
+}
+
+static void test_ddr4_jedec_policy_not_hardware_rate(void **unused)
+{
+	struct draft_fixture f[2];
+	const struct hswep_ddr4_draft_module a = decode_draft_fixture(&f[0], mta36asf4g72pz_3g2j3);
+	const struct hswep_ddr4_draft_module b = decode_draft_fixture(&f[1], mta36asf2g72pz_2g6f1);
+	struct ddr4_spd_timings common = *a.timings;
+	struct hswep_ddr4_jedec_timing timing = { .mts = 2133 };
+
+	assert_true(ddr4_merge_timings(&common, b.timings));
+	assert_false(hswep_ddr4_jedec_timing(&common, 3200, 24, &timing));
+	assert_false(hswep_ddr4_jedec_timing(&common, 2933, 24, &timing));
+	assert_false(hswep_ddr4_jedec_timing(a.timings, 3200, 21, &timing));
+	assert_false(hswep_ddr4_jedec_timing(a.timings, 2800, 24, &timing));
+	assert_false(hswep_ddr4_jedec_timing(a.timings, 3000, 24, &timing));
+	assert_false(hswep_ddr4_jedec_timing(a.timings, 3066, 24, &timing));
+	assert_int_equal(timing.mts, 2133);
+	assert_true(hswep_ddr4_jedec_timing(&common, 2666, 24, &timing));
+	assert_int_equal(timing.timings.cas, 19);
+}
+
+static const uint32_t dry_evidence_2400 = HSWEP_DDR4_PROOF_PLATFORM |
+	HSWEP_DDR4_PROOF_TOPOLOGY | HSWEP_DDR4_PROOF_PCU_TRANSITION |
+	HSWEP_DDR4_PROOF_TIMING_AND_MRS | HSWEP_DDR4_PROOF_DDRIO_TABLES |
+	HSWEP_DDR4_PROOF_RCD_SEQUENCE | HSWEP_DDR4_PROOF_TRAINING_PROFILE |
+	HSWEP_DDR4_PROOF_COLD_RECOVERY;
+
+static void test_ddr4_application_order(void **unused)
+{
+	static const enum hswep_ddr4_apply_phase order[] = {
+		HSWEP_DDR4_PHASE_CHECK_WINDOWS_AND_TOPOLOGY,
+		HSWEP_DDR4_PHASE_PREPARE_TIMING_IMAGES,
+		HSWEP_DDR4_PHASE_ARM_SINGLE_RESTART_RECOVERY,
+		HSWEP_DDR4_PHASE_PROGRAM_IMC_GEOMETRY,
+		HSWEP_DDR4_PHASE_PCU_MATCH_OR_REQUEST_AND_RESET,
+		HSWEP_DDR4_PHASE_REVALIDATE_CLOCK_AND_POPULATION,
+		HSWEP_DDR4_PHASE_PROGRAM_IMC_TIMINGS,
+		HSWEP_DDR4_PHASE_CHECK_UNCORE_CLOCK_FLOOR,
+		HSWEP_DDR4_PHASE_DDRIO_CLOCK_RCOMP_AND_PHASES,
+		HSWEP_DDR4_PHASE_IMC_RANK_WIDTH_AND_IOSAV,
+		HSWEP_DDR4_PHASE_DIMM_RESET_WITH_CKE_LOW,
+		HSWEP_DDR4_PHASE_RCD_BEFORE_CKE,
+		HSWEP_DDR4_PHASE_CKE_AND_RCD_FINISH,
+		HSWEP_DDR4_PHASE_DRAM_MRS_AND_ZQ,
+		HSWEP_DDR4_PHASE_RX_CALIBRATION_AND_POST_PHY,
+		HSWEP_DDR4_PHASE_RCVEN_START,
+	};
+	struct hswep_ddr4_apply_plan out;
+
+	assert_int_equal(hswep_ddr4_build_dry_plan(2400, dry_evidence_2400, &out),
+			 HSWEP_DDR4_APPLY_DRY_ONLY);
+	assert_int_equal(out.missing, 0);
+	assert_int_equal(out.step_count, ARRAY_SIZE(order));
+	assert_int_equal(out.first_mutation, 3);
+	assert_memory_equal(out.steps, order, sizeof(order));
+}
+
+static void test_ddr4_application_missing_preconditions(void **unused)
+{
+	struct hswep_ddr4_apply_plan out;
+	for (uint32_t flag = 1; flag <= HSWEP_DDR4_PROOF_COLD_RECOVERY; flag <<= 1) {
+		assert_int_equal(hswep_ddr4_build_dry_plan(2400, dry_evidence_2400, &out),
+				 HSWEP_DDR4_APPLY_DRY_ONLY);
+		assert_int_equal(hswep_ddr4_build_dry_plan(2400, dry_evidence_2400 & ~flag, &out),
+				 HSWEP_DDR4_APPLY_INCOMPLETE);
+		assert_int_equal(out.missing, flag);
+		assert_int_equal(out.step_count, 0);
+	}
+	assert_int_equal(hswep_ddr4_build_dry_plan(2666, dry_evidence_2400, &out),
+			 HSWEP_DDR4_APPLY_INCOMPLETE);
+	assert_int_equal(out.missing, HSWEP_DDR4_PROOF_RCD_CA_LATENCY);
+	assert_int_equal(out.step_count, 0);
+	assert_int_equal(hswep_ddr4_build_dry_plan(2666, UINT32_MAX, &out),
+			 HSWEP_DDR4_APPLY_DRY_ONLY);
+	assert_int_equal(hswep_ddr4_build_dry_plan(2933, UINT32_MAX, &out),
+			 HSWEP_DDR4_APPLY_INCOMPLETE);
+	assert_int_equal(out.missing, HSWEP_DDR4_MISSING_STOCK_RATE_PROFILE);
+	assert_int_equal(out.step_count, 0);
+	assert_int_equal(hswep_ddr4_build_dry_plan(3200, UINT32_MAX, &out),
+			 HSWEP_DDR4_APPLY_INCOMPLETE);
+	assert_int_equal(out.missing, HSWEP_DDR4_MISSING_STOCK_RATE_PROFILE);
+	assert_int_equal(out.step_count, 0);
+	const unsigned int stock_only[] = { 2800, 3000 };
+	for (size_t i = 0; i < ARRAY_SIZE(stock_only); i++) {
+		assert_int_equal(hswep_ddr4_build_dry_plan(stock_only[i], UINT32_MAX, &out),
+				 HSWEP_DDR4_APPLY_INCOMPLETE);
+		assert_int_equal(out.missing, HSWEP_DDR4_MISSING_STOCK_RATE_PROFILE |
+				 HSWEP_DDR4_NON_JEDEC_STOCK_CANDIDATE);
+		assert_int_equal(out.step_count, 0);
+	}
+	assert_int_equal(hswep_ddr4_build_dry_plan(2133, UINT32_MAX, &out),
+			 HSWEP_DDR4_APPLY_INVALID);
+	assert_int_equal(out.step_count, 0);
+}
+
+static void test_ddr4_draft_rejections(void **unused)
+{
+	const struct hswep_ddr4_draft_limits two_rank = {
+		.ceiling_mts = 2666, .max_cl = 24, .rank_mask = 1u << 2, .device_width_mask = 1,
+	};
+	struct draft_fixture f[2];
+	struct hswep_ddr4_draft_module modules[] = {
+		decode_draft_fixture(&f[0], mta36asf2g72pz_2g3b1),
+		decode_draft_fixture(&f[1], m393a2k40bb1_crc40),
+	};
+	struct hswep_ddr4_draft plan = { .mts = 2133 };
+	assert_int_equal(hswep_ddr4_calculate_draft(&two_rank, modules, 2, &plan),
+			 HSWEP_DDR4_DRAFT_DIMM);
+	assert_int_equal(plan.mts, 2133);
+	struct hswep_ddr4_draft_limits generic = two_rank;
+	generic.rank_mask |= 1u << 1;
+	assert_int_equal(hswep_ddr4_calculate_draft(&generic, modules, 2, &plan),
+			 HSWEP_DDR4_DRAFT_ONLY);
+	assert_int_equal(plan.mts, 2400);
+	assert_int_equal(f[1].dimm.ranks, 1);
+	/* An artificial disjoint mask must not select either DIMM's CAS. */
+	const uint64_t cas0 = f[0].timing.cas_supported;
+	const uint64_t cas1 = f[1].timing.cas_supported;
+	f[0].timing.cas_supported = 1ull << 17;
+	f[1].timing.cas_supported = 1ull << 18;
+	assert_int_equal(hswep_ddr4_calculate_draft(&generic, modules, 2, &plan),
+			 HSWEP_DDR4_DRAFT_TIMING);
+	assert_int_equal(plan.mts, 2400);
+	f[0].timing.cas_supported = cas0;
+	f[1].timing.cas_supported = cas1;
+
+	f[0].raw[135] = 0;
+	assert_int_equal(hswep_ddr4_calculate_draft(&generic, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_SPD_CRC);
+	profile_test_set_crc(f[0].raw, 128);
+	assert_int_equal(hswep_ddr4_calculate_draft(&generic, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_RCD_REV_ZERO);
+	f[0].raw[135] = 0xff;
+	profile_test_set_crc(f[0].raw, 128);
+	assert_int_equal(hswep_ddr4_calculate_draft(&generic, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_RCD);
+	assert_int_equal(plan.mts, 2400);
+
+	modules[0] = decode_draft_fixture(&f[0], mta36asf2g72pz_2g3b1);
+	f[0].timing.tck_min_ps = 938;
+	assert_int_equal(hswep_ddr4_calculate_draft(&generic, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_TIMING);
+	modules[0] = decode_draft_fixture(&f[0], mta36asf2g72pz_2g3b1);
+	generic.max_cl = 14;
+	assert_int_equal(hswep_ddr4_calculate_draft(&generic, modules, 1, &plan),
+			 HSWEP_DDR4_DRAFT_TIMING);
+	assert_int_equal(plan.mts, 2400);
 }
 
 static void test_mem_clock_request(void **unused)
@@ -2036,6 +2280,15 @@ static void test_mem_clock_request(void **unused)
 	pcu[0x98 / 4] = 0x80000000;
 	config[0xb4 / 4] = 0x20;
 	config[0x7c / 4] = 0x4000;
+	assert_int_equal(hswep_request_mem_clock(pcu, config, 3200, 3200),
+			 HSWEP_CLOCK_UNAVAILABLE);
+	assert_int_equal(pcu[0x98 / 4], 0x80000000);
+	assert_int_equal(hswep_request_mem_clock(pcu, config, 2933, 2933),
+			 HSWEP_CLOCK_UNAVAILABLE);
+	assert_int_equal(pcu[0x98 / 4], 0x80000000);
+	assert_int_equal(hswep_request_mem_clock(pcu, config, 2666, 2666),
+			 HSWEP_CLOCK_UNAVAILABLE);
+	assert_int_equal(pcu[0x98 / 4], 0x80000000);
 	assert_int_equal(hswep_request_mem_clock(pcu, config, 2400, 2400),
 			 HSWEP_CLOCK_UNAVAILABLE);
 	assert_int_equal(pcu[0x98 / 4], 0x80000000);
@@ -3542,6 +3795,12 @@ int main(void)
 		cmocka_unit_test(test_program_imc_geometry),
 		cmocka_unit_test(test_profile_timing_pack),
 		cmocka_unit_test(test_2400_draft),
+		cmocka_unit_test(test_ddr4_common_draft),
+		cmocka_unit_test(test_ddr4_draft_rejections),
+		cmocka_unit_test(test_ddr4_3200_manufacturer_jedec),
+		cmocka_unit_test(test_ddr4_jedec_policy_not_hardware_rate),
+		cmocka_unit_test(test_ddr4_application_order),
+		cmocka_unit_test(test_ddr4_application_missing_preconditions),
 		cmocka_unit_test(test_mem_clock_request),
 		cmocka_unit_test(test_ddr_menu_actions),
 		cmocka_unit_test(test_ddr_menu_pcu_readback),
