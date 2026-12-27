@@ -9,19 +9,16 @@
 #include <commonlib/helpers.h>
 #include <cpu/x86/msr.h>
 #include <halt.h>
+#include <reset.h>
 #include <romstage_common.h>
 #include <romstage_handoff.h>
+#include <southbridge/intel/wellsburg/pm.h>
 
 #include <string.h>
-#include "ddr4_profile.h"
-#include "ddr_diag_menu.h"
 #include "early_fabric.h"
-#include "imc_smbus.h"
+#include "romstage.h"
 #include "training_debug.h"
-#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
-#include "early_diag.h"
-#endif
-#include "memory_map.h"
+#include "diagnostics/hooks.h"
 #include "raminit_internal.h"
 
 #define IIO_DEV		PCI_DEV(HSWEP_IIO_BUS, 5, 0)
@@ -175,7 +172,7 @@ static void report_timing_candidate(void)
 	}
 	printk(BIOS_INFO, "Haswell-EP CAPID1=%08x CAPID3=%08x CAPID6=%08x standard limit=%u MT/s\n",
 	       caps.capid1, caps.capid3, caps.capid6, caps.max_mts);
-	if (CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS)) {
+	if (CONFIG(HASWELL_EP_DDR4_2400_RESEARCH_DIAGNOSTICS)) {
 		const int bus = hswep_uncore_bus();
 		uint32_t capid5 = UINT32_MAX;
 		uint32_t clock = UINT32_MAX;
@@ -186,7 +183,7 @@ static void report_timing_candidate(void)
 				clock = read_config(PCI_DEV(bus, 30, 1), 0x98);
 		}
 		printk(BIOS_INFO,
-		       "X99Z DDR research capture: CPUID=%08x CAPID1=%08x CAPID3=%08x CAPID5=%08x PCU1_98=%08x\n",
+		       "Haswell-EP DDR research capture: CPUID=%08x CAPID1=%08x CAPID3=%08x CAPID5=%08x PCU1_98=%08x\n",
 		       cpuid_eax(1), caps.capid1, caps.capid3, capid5, clock);
 	}
 	if (!caps.max_mts || !inventory.timing_constraints_valid)
@@ -238,7 +235,7 @@ static void report_timing_candidate(void)
  * platform transport, then use the common JEDEC DDR4 decoder.
  * An endpoint is not a DIMM/channel mapping until board topology is known.
  */
-bool hswep_spd_service_io(struct hswep_smbus_io *io)
+bool hswep_spd_io(struct hswep_smbus_io *io)
 {
 	*io = (struct hswep_smbus_io) {
 		.ctx = hswep_imc0_config(),
@@ -268,7 +265,7 @@ bool hswep_collect_spd(void)
 	struct hswep_smbus_io io;
 	bool timing_error = false;
 
-	if (!hswep_spd_service_io(&io))
+	if (!hswep_spd_io(&io))
 		return false;
 	memset(&inventory, 0, sizeof(inventory));
 	uint32_t init = spd_read_config(io.ctx, 0xb4);
@@ -363,7 +360,7 @@ static void capture_phy(struct hswep_trace_plan *trace, enum hswep_trace_stage s
 	const struct hswep_imc_config *cfg, int bus, volatile void *const csr[HSWEP_CHANNELS],
 	const struct hswep_ddrio_feedback_config feedback[HSWEP_CHANNELS])
 {
-	if (!trace || !trace->count)
+	if (!CONFIG(HASWELL_EP_DIAGNOSTICS) || !trace || !trace->count)
 		return;
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 		const struct hswep_training_windows w = {
@@ -380,17 +377,27 @@ static void capture_phy(struct hswep_trace_plan *trace, enum hswep_trace_stage s
 static struct hswep_memory_map memory_map;
 static struct hswep_decoders decoders;
 
-static enum { MAP_NONE, MAP_READY, MAP_DONE, MAP_FAILED } map_state;
+static enum hswep_map_phase map_state;
 
-#if CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS)
-static struct {
-	volatile uint8_t *pcu;
-	struct hswep_memory_caps caps;
-	uint32_t cpu_id, capid4, capid5, uncore;
-	uint8_t channels, ch3_ranks;
-	bool rdimm, detail;
-} ddr_menu_boot;
-#endif
+enum hswep_map_phase hswep_map_phase(void)
+{
+	return map_state;
+}
+
+const struct hswep_memory_map *hswep_current_map(void)
+{
+	return &memory_map;
+}
+
+const struct hswep_decoders *hswep_current_decoders(void)
+{
+	return &decoders;
+}
+
+void hswep_abort_memory(void)
+{
+	map_state = MAP_FAILED;
+}
 
 uintptr_t cbmem_top_chipset(void)
 {
@@ -403,7 +410,7 @@ void fill_postcar_frame(struct postcar_frame *pcf)
 	postcar_frame_add_mtrr(pcf, cbmem_top() - 16 * MiB, 16 * MiB, MTRR_TYPE_WRBACK);
 }
 
-static bool boot_ecc(bool checked)
+bool hswep_boot_ecc(bool checked)
 {
 	printk(BIOS_INFO, "IMC initializing DRAM ECC\n");
 	if (!hswep_walk_dram(&memory_map, checked ? DRAM_TEST : DRAM_CLEAR)) {
@@ -414,20 +421,36 @@ static bool boot_ecc(bool checked)
 	return true;
 }
 
-static void boot_from_dram(bool checked)
+bool hswep_init_cbmem(void)
 {
-	if (!boot_ecc(checked))
-		return;
 	cbmem_initialize_empty();
-	if (romstage_handoff_init(false) < 0)
-		die("Unable to initialize romstage handoff\n");
+	return cbmem_online();
+}
+
+bool hswep_prepare_handoff(void)
+{
+	return cbmem_online() && romstage_handoff_init(false) >= 0;
+}
+
+void __noreturn hswep_run_postcar(void)
+{
 	printk(BIOS_INFO, "IMC leaving CAR for postcar\n");
 	prepare_and_run_postcar();
 }
 
-static bool finish_memory(void)
+void hswep_boot_from_dram(bool checked)
 {
-	training_debug_release();
+	if (!hswep_boot_ecc(checked))
+		return;
+	if (!hswep_init_cbmem() || !hswep_prepare_handoff())
+		die("Unable to initialize romstage handoff\n");
+	hswep_run_postcar();
+}
+
+bool hswep_finish_memory(void)
+{
+	if (CONFIG(HASWELL_EP_DIAGNOSTICS))
+		training_debug_release();
 	map_state = MAP_FAILED;
 	if (!hswep_enter_normal(&decoders, &memory_map) ||
 	    !hswep_complete_handoff(&decoders)) {
@@ -436,244 +459,14 @@ static bool finish_memory(void)
 	}
 	printk(BIOS_INFO, "IMC NORMAL MRC_DONE MCMTR=%08x INIT=%08x\n",
 	       read32(decoders.imc + IMC_MCMTR), read32(decoders.imc + IMC_INIT_STATE));
-	bool ok = hswep_probe_dram('T', memory_map.low_mib);
+	bool ok = hswep_test_dram(memory_map.low_mib);
 	if (ok)
 		map_state = MAP_DONE;
 	printk(BIOS_INFO, "MAP CPU test %s\n", ok ? "passed" : "failed");
 	return ok;
 }
 
-void hswep_debug_map(char command)
-{
-	if (command == 'a' && map_state != MAP_NONE)
-		hswep_report_decoders(&decoders, &memory_map);
-	else if (command == 'N' && map_state == MAP_READY)
-		finish_memory();
-	else if (map_state == MAP_DONE && (command == 'G' || command == 'K'))
-		boot_from_dram(command == 'K');
-	else if (map_state == MAP_DONE && (command == 'H' || command == 'A'))
-		printk(BIOS_INFO, "MAP CPU %c %s\n", command,
-		       hswep_walk_dram(&memory_map, command == 'A' ? DRAM_TEST : DRAM_SAMPLE) ?
-		       "passed" : "failed");
-	else if (map_state == MAP_DONE && command != 'N')
-		printk(BIOS_INFO, "MAP CPU %c %s\n", command,
-		       hswep_probe_dram(command, memory_map.low_mib) ? "passed" : "failed");
-	else
-		printk(BIOS_INFO, "MAP command unavailable\n");
-	printk(BIOS_INFO, "MAP END %c stage=%u\n", command, map_state);
-}
-
-#if CONFIG(X99Z_V500_DDR4_2400_DRAFT)
-static unsigned int ddr4_draft_ceiling(const struct hswep_memory_caps *caps)
-{
-	const uint32_t limit = rdmsr(HSWEP_UNCORE_RATIO_LIMIT_MSR).lo;
-	const unsigned int min = (limit >> 8) & 0x7f;
-	const unsigned int max = limit & 0x7f;
-
-	/* Board/IMC research policy, never a request to change the uncore. */
-	if (((caps->capid1 >> 26) & 0xf) != 8 || (caps->capid3 & (1u << 13)) ||
-	    limit == UINT32_MAX || min > max || min < 12)
-		return 0;
-	return min >= 14 ? 2666 : 2400;
-}
-
-static unsigned int collect_draft_modules(const struct hswep_imc_geometry *plan,
-					  struct hswep_ddr4_draft_module modules[2])
-{
-	unsigned int n = 0;
-	/* The board maps endpoint 0:54 and 1:54 to CH1 and CH3 slot 0.
-	 * Reuse the validated inventory; this draft performs no SPD access.
-	 */
-	if (plan->channel_mask & ~((1u << 1) | (1u << 3)))
-		return 0;
-	for (unsigned int seg = 0; seg < 2; seg++) {
-		const unsigned int ch = 2 * seg + 1;
-		const struct hswep_spd_endpoint *ep = &inventory.endpoint[seg][4];
-		if (!(plan->channel_mask & (1u << ch)))
-			continue;
-		if (plan->slot[ch][0].rank_mask != 3 || !ep->valid || !ep->geometry_valid)
-			return 0;
-		modules[n++] = (struct hswep_ddr4_draft_module) { &ep->dimm, ep->raw, &ep->timings };
-	}
-	return n == inventory.count ? n : 0;
-}
-
-static void report_ddr4_rate_draft(const struct hswep_memory_caps *caps,
-				  const struct hswep_imc_geometry *plan)
-{
-	/* Native board policy currently supports x4, 2R RDIMMs at 1DPC.
-	 * The common calculator does not impose that topology on other callers.
-	 */
-	const struct hswep_ddr4_draft_limits limits = {
-		.ceiling_mts = ddr4_draft_ceiling(caps),
-		.max_cl = (caps->capid3 & (1u << 19)) ? 14 : 24,
-		.rank_mask = 1u << 2,
-		.device_width_mask = 1u << 0,
-	};
-	struct hswep_ddr4_draft_module modules[2];
-	const unsigned int n = collect_draft_modules(plan, modules);
-	struct hswep_ddr4_draft draft;
-	const enum hswep_ddr4_draft_status status =
-		hswep_ddr4_calculate_draft(&limits, modules, n, &draft);
-
-	if (status != HSWEP_DDR4_DRAFT_ONLY) {
-		printk(BIOS_INFO, "DDR4 high-rate draft rejected: reason=%u; keeping %u MT/s\n",
-		       status, inventory.candidate_mts);
-		return;
-	}
-
-	printk(BIOS_INFO,
-	       "DDR4-%u draft only (not applied): ratio=%u ref=%u CL=%u CWL=%u 20C=%02x "
-	       "11C=%08x RCD-pending=%x; keeping %u MT/s\n",
-	       draft.mts, draft.ratio, draft.reference, draft.timings.cas, draft.stock_cwl,
-	       draft.timing_20c, draft.ddrio_11c, draft.rcd_policy_required, inventory.candidate_mts);
-}
-#endif
-
-static int predict_ddrio_column(uint32_t capid)
-{
-	if (capid == UINT32_MAX)
-		return -1;
-	const int code = (capid >> 6) & 3;
-
-	return code < 2 ? 2 - code : 0;
-}
-
-static uint32_t report_ddrio_selector_prediction(unsigned int bus, uint32_t capid4,
-					     unsigned int rate, unsigned int mask)
-{
-	const uint32_t capid5 = read_config(PCI_DEV(bus, 30, 3), 0x98);
-
-	/* Stock class 0 discards bit 8, so both offline estimates use [7:6].
-	 * These predictions are not passed into the DDRIO programming path.
-	 */
-	printk(BIOS_INFO,
-	       "X99Z DDR selector prediction only: CPUID=%08x BUS=%02x "
-	       "CAPID4=%08x CAPID5=%08x RATE=%u CH_MASK=%02x PORT_COL=%d STOCK_CLASS0_COL=%d\n",
-	       cpuid_eax(1), bus, capid4, capid5, rate, mask,
-	       predict_ddrio_column(capid4), predict_ddrio_column(capid5));
-	return capid5;
-}
-
-#if CONFIG(X99Z_V500_DDR4_2400_DRAFT) || CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS)
-static void report_ddr4_2400_draft(const struct hswep_memory_caps *caps,
-				  uint8_t channels, uint8_t ch3_ranks,
-				  uint32_t cpu_id, uint32_t uncore_lo)
-{
-	/* The board maps endpoint 1:54 to CH3 slot 0. No new SPD access. */
-	const struct hswep_spd_endpoint *ep = &inventory.endpoint[1][4];
-	if (inventory.count != 1 || channels != (1u << 3) ||
-	    ch3_ranks != 3 || !ep->valid || !ep->geometry_valid) {
-		printk(BIOS_INFO, "DDR4-2400 draft rejected: topology; keeping %u MT/s\n",
-		       inventory.candidate_mts);
-		return;
-	}
-
-	struct hswep_ddr4_2400_draft draft;
-	const enum hswep_ddr4_draft_status status = hswep_ddr4_2400_calculate(
-		&ep->dimm, ep->raw, &ep->timings, cpu_id, caps->capid1, caps->capid3,
-		uncore_lo, &draft);
-	if (status != HSWEP_DDR4_DRAFT_ONLY) {
-		printk(BIOS_INFO, "DDR4-2400 draft rejected: reason=%u; keeping %u MT/s\n",
-		       status, inventory.candidate_mts);
-		return;
-	}
-
-	printk(BIOS_INFO,
-	       "DDR4-2400 draft only (not applied): ratio=%u ref=%u CL=%u CWL=%u 20C=%02x 11C=%08x; keeping %u MT/s\n",
-	       draft.ratio, draft.reference, draft.timings.cas, draft.stock_cwl, draft.timing_20c,
-	       draft.ddrio_11c, inventory.candidate_mts);
-}
-#endif
-
-#if CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS)
-static bool ddr_menu_show_pcu(bool detail)
-{
-	const uint32_t raw = read32(ddr_menu_boot.pcu + PCU_CLOCK_RAW);
-	struct hswep_ddr_menu_pcu pcu;
-	if (!hswep_ddr_menu_decode_pcu(raw, &pcu)) {
-		printk(BIOS_INFO, "DDR MENU PCU unavailable; echo=not_sampled ck=unmeasured\n");
-		return false;
-	}
-	printk(BIOS_INFO, "DDR MENU PCU raw=%08x ratio=%u ref=%u selected_mts=%u "
-	       "echo=not_sampled ck=unmeasured\n", raw, pcu.ratio, pcu.reference,
-	       inventory.candidate_mts);
-	if (detail)
-		printk(BIOS_INFO, "DDR MENU CAPID snapshot: 1=%08x 3=%08x 4=%08x 5=%08x\n",
-		       ddr_menu_boot.caps.capid1, ddr_menu_boot.caps.capid3,
-		       ddr_menu_boot.capid4, ddr_menu_boot.capid5);
-	return true;
-}
-
-static bool ddr_menu_show_channel(unsigned int ch, bool detail)
-{
-	const volatile uint8_t *csr = decoders.csr[ch];
-	if (!csr)
-		return false;
-	const uint32_t primary = read32(csr + HSWEP_TC_PRIMARY);
-	const uint32_t refresh = read32(csr + HSWEP_TC_REFRESH);
-	if (primary == UINT32_MAX || refresh == UINT32_MAX)
-		return false;
-	printk(BIOS_INFO, "DDR MENU IMC CH%u TC_PRIMARY=%08x TC_REFRESH=%08x ck=unmeasured\n",
-	       ch, primary, refresh);
-	if (detail) {
-		const uint32_t secondary = read32(csr + HSWEP_TC_SECONDARY);
-		const uint32_t bank_group = read32(csr + HSWEP_TC_BANK_GROUP);
-		if (secondary == UINT32_MAX || bank_group == UINT32_MAX)
-			return false;
-		printk(BIOS_INFO, "DDR MENU IMC CH%u TC_SECONDARY=%08x TC_BANK_GROUP=%08x\n",
-		       ch, secondary, bank_group);
-	}
-	return true;
-}
-
-static bool ddr_menu_show_imc(bool detail)
-{
-	const uint32_t mode = read32(decoders.imc + IMC_MCMTR);
-	const uint32_t init = read32(decoders.imc + IMC_INIT_STATE);
-	if (mode == UINT32_MAX || init == UINT32_MAX)
-		return false;
-	printk(BIOS_INFO, "DDR MENU IMC selected_mts=%u ch=%02x rdimm=%u "
-	       "MCMTR=%08x INIT=%08x ck=unmeasured\n", inventory.candidate_mts,
-	       ddr_menu_boot.channels, ddr_menu_boot.rdimm, mode, init);
-	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
-		if ((ddr_menu_boot.channels & (1u << ch)) && !ddr_menu_show_channel(ch, detail))
-			return false;
-	}
-	return true;
-}
-
-static bool ddr_menu_inspect(enum hswep_ddr_menu_action action, bool detail)
-{
-	switch (action) {
-	case HSWEP_DDR_MENU_PCU:
-		return ddr_menu_show_pcu(detail);
-	case HSWEP_DDR_MENU_IMC:
-		return ddr_menu_show_imc(detail);
-	case HSWEP_DDR_MENU_PLAN:
-		report_ddr4_2400_draft(&ddr_menu_boot.caps, ddr_menu_boot.channels,
-				      ddr_menu_boot.ch3_ranks, ddr_menu_boot.cpu_id,
-				      ddr_menu_boot.uncore);
-		return true;
-	default:
-		return false;
-	}
-}
-
-bool hswep_ddr_menu_command(enum hswep_ddr_menu_action action)
-{
-	const bool trained = map_state == MAP_DONE && ddr_menu_boot.pcu && decoders.imc;
-	if (!hswep_ddr_menu_dispatch(action, trained, &ddr_menu_boot.detail, ddr_menu_inspect)) {
-		printk(BIOS_INFO, "DDR MENU command unavailable\n");
-		return false;
-	}
-	if (action == HSWEP_DDR_MENU_TRACE_ON || action == HSWEP_DDR_MENU_TRACE_OFF)
-		printk(BIOS_INFO, "DDR MENU detail trace=%s\n", ddr_menu_boot.detail ? "on" : "off");
-	return true;
-}
-#endif
-
-static bool initialize_memory(struct hswep_trace_plan *trace)
+bool hswep_initialize_memory(struct hswep_trace_plan *trace)
 {
 	struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL];
 	struct hswep_imc_geometry plan;
@@ -694,30 +487,28 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 	/* Reject unsupported populations before changing any controller state. */
 	struct hswep_ddr4_policy policy;
 	const uint32_t cpu_id = cpuid_eax(1);
-	if (cpu_id != 0x306f2 ||
-	    !mainboard_ddr4_policy(slots, &policy)) {
+	/* Single-rank x8 has read-path diagnostics only. NORMAL requires the
+	 * trained dual-rank x4 RDIMM path and its ECC lane. */
+	if (!plan.ecc && !CONFIG(HASWELL_EP_DIAGNOSTICS)) {
+		printk(BIOS_ERR, "Haswell-EP native boot requires a supported ECC RDIMM\n");
+		return false;
+	}
+	if (cpu_id != 0x306f2 || !mainboard_ddr4_policy(slots, &policy)) {
 		printk(BIOS_ERR, "Haswell-EP common DDRIO profile unavailable\n");
 		return false;
 	}
-#if CONFIG(X99Z_V500_DDR4_2400_DRAFT)
-	report_ddr4_2400_draft(&caps, plan.channel_mask, plan.slot[3][0].rank_mask,
-			      cpu_id, rdmsr(HSWEP_UNCORE_RATIO_LIMIT_MSR).lo);
-	report_ddr4_rate_draft(&caps, &plan);
-#endif
+	if (CONFIG(HASWELL_EP_DDR4_2400_DRAFT))
+		hswep_diag_draft(&caps, &plan);
 	const bool rdimm = plan.slot[__builtin_ctz(plan.channel_mask)][0].rcd.valid;
 	uint32_t mr[7];
 	if (!hswep_plan_mrs(&inventory.candidate, inventory.candidate_mts, &policy, mr)) {
 		printk(BIOS_ERR, "Haswell-EP JEDEC MR plan invalid\n");
 		return false;
 	}
-	if (CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS))
-		printk(BIOS_INFO, "X99Z DDR research plan only: %u MT/s MR2=%04x MR4=%04x\n",
-		       inventory.candidate_mts, mr[2] & 0x3fff, mr[4] & 0x3fff);
 	const uint32_t capid4 = read_config(PCI_DEV(bus, 30, 3), 0x94);
-	uint32_t capid5 = UINT32_MAX;
-	if (CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS))
-		capid5 = report_ddrio_selector_prediction(bus, capid4, inventory.candidate_mts,
-							 plan.channel_mask);
+	if (CONFIG(HASWELL_EP_DDR4_2400_RESEARCH_DIAGNOSTICS))
+		hswep_diag_ddr_plan(bus, capid4, read_config(PCI_DEV(bus, 30, 3), 0x98),
+				    &plan, mr);
 	if (capid4 == UINT32_MAX || !hswep_configure_imc_geometry(&cfg, &plan))
 		return false;
 	printk(BIOS_INFO, "Haswell-EP IMC geometry programmed: %u MiB channels=%02x ECC-capable=%u\n",
@@ -730,9 +521,10 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 	const enum hswep_clock_request_result clock = hswep_request_mem_clock(
 		(void *)HSWEP_ECAM_FN(bus, 30, 1), cfg.global,
 		inventory.candidate_mts, caps.max_mts);
-	if (clock == HSWEP_CLOCK_RESET_REQUIRED)
-		printk(BIOS_INFO, "PCU clock request accepted; reset validation required\n");
-	else if (clock == HSWEP_CLOCK_MATCH) {
+	if (clock == HSWEP_CLOCK_RESET_REQUIRED) {
+		map_state = MAP_RESET_REQUIRED;
+		return true;
+	} else if (clock == HSWEP_CLOCK_MATCH) {
 		printk(BIOS_INFO, "PCU clock ratio matches selected request (PLL unverified)\n");
 		static const uint32_t ids[] = { 0x2fb08086, 0x2fb18086, 0x2fb48086, 0x2fb58086 };
 		volatile void *csr[HSWEP_CHANNELS] = { 0 };
@@ -816,7 +608,8 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 			return false;
 		}
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
-			training_debug_apply(DBG_LANES, ch, &feedback[ch], csr[ch], NULL);
+			if (CONFIG(HASWELL_EP_DIAGNOSTICS))
+				training_debug_apply(DBG_LANES, ch, &feedback[ch], csr[ch], NULL);
 		if (!hswep_prepare_ddrio(cfg.global)) {
 			printk(BIOS_ERR, "Haswell-EP initial DDRIO calibration failed\n");
 			return false;
@@ -853,9 +646,10 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 			printk(BIOS_ERR, "IMC x4 slot configuration failed\n");
 			return false;
 		}
-		training_debug_mrs(mr);
+		if (CONFIG(HASWELL_EP_DIAGNOSTICS))
+			training_debug_mrs(mr);
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
-			if (plan.channel_mask & (1u << ch))
+			if (CONFIG(HASWELL_EP_DIAGNOSTICS) && (plan.channel_mask & (1u << ch)))
 				training_debug_apply(DBG_JEDEC, ch, &feedback[ch], csr[ch],
 						     training.channel[ch].aux);
 		if (!hswep_jedec_init(&cfg, ras, csr, &plan,
@@ -867,7 +661,7 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 		unsigned int aligned = 0, centered = 0, leveled = 0;
 		uint8_t read_ranks[HSWEP_CHANNELS] = { 0 };
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
-			if (plan.channel_mask & (1u << ch))
+			if (CONFIG(HASWELL_EP_DIAGNOSTICS) && (plan.channel_mask & (1u << ch)))
 				training_debug_apply(DBG_RX, ch, &feedback[ch], csr[ch], NULL);
 		unsigned int rx_channels;
 		if (!hswep_ddrio_calibrate_rx(&training, mr[5], &rx_channels))
@@ -882,7 +676,7 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 			return false;
 		}
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
-			if (plan.channel_mask & (1u << ch))
+			if (CONFIG(HASWELL_EP_DIAGNOSTICS) && (plan.channel_mask & (1u << ch)))
 				training_debug_apply(DBG_POST_RX, ch, &feedback[ch], csr[ch], NULL);
 		capture_phy(trace, HSWEP_TRACE_PHY_AFTER, &cfg, bus, csr, feedback);
 		printk(BIOS_INFO, "Haswell-EP RX channels present=%x calibrated=%x\n",
@@ -910,7 +704,8 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 					&training, ch, rank, mr[3], &read);
 				if (status == MPR_UNSAFE)
 					die("IMC MPR cleanup failed; reinitialize IMC\n");
-				training_debug_center(ch, rank, &read);
+				if (CONFIG(HASWELL_EP_DIAGNOSTICS))
+					training_debug_center(ch, rank, &read);
 				printk(BIOS_INFO, "IMC CH%u rank%u MPR valid=%05x errors=%05x "
 				       "min=%u status=%u\n", ch, rank, read.valid,
 				       read.errors, read.min_width, status);
@@ -941,7 +736,8 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 					&training, ch, rank, mr, &wl);
 				if (status == WL_UNSAFE)
 					die("IMC write leveling cleanup failed; reinitialize IMC\n");
-				training_debug_wl(ch, rank, &wl);
+				if (CONFIG(HASWELL_EP_DIAGNOSTICS))
+					training_debug_wl(ch, rank, &wl);
 				printk(BIOS_INFO, "IMC CH%u rank%u WL valid=%05x min=%u "
 				       "TxDQS0=%u/%u status=%u\n", ch, rank, wl.valid,
 				       wl.min_width, wl.delay[0], wl.delay[1], status);
@@ -953,7 +749,8 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 			if (passed == plan.slot[ch][0].rank_mask)
 				leveled |= 1u << ch;
 		}
-		training_debug_bind(&training, mr, trained);
+		if (CONFIG(HASWELL_EP_DIAGNOSTICS))
+			training_debug_bind(&training, mr, trained);
 		printk(BIOS_INFO, "IMC channels present=%x aligned=%x MPR centered=%x WL=%x\n",
 		       plan.channel_mask, aligned, centered, leveled);
 		if (rx_channels != plan.channel_mask || aligned != plan.channel_mask ||
@@ -1026,24 +823,20 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 			printk(BIOS_ERR, "IMC address decode failed\n");
 			return false;
 		}
-#if CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS)
-		ddr_menu_boot.pcu = (void *)HSWEP_ECAM_FN(bus, 30, 1);
-		ddr_menu_boot.caps = caps;
-		ddr_menu_boot.cpu_id = cpu_id;
-		ddr_menu_boot.capid4 = capid4;
-		ddr_menu_boot.capid5 = capid5;
-		ddr_menu_boot.uncore = uncore.lo;
-		ddr_menu_boot.channels = plan.channel_mask;
-		ddr_menu_boot.ch3_ranks = plan.slot[3][0].rank_mask;
-		ddr_menu_boot.rdimm = rdimm;
-#else
-		(void)capid5;
-#endif
+		if (CONFIG(HASWELL_EP_DDR4_2400_RESEARCH_DIAGNOSTICS))
+			hswep_diag_ddr_trained((void *)HSWEP_ECAM_FN(bus, 30, 1),
+						&caps, uncore.lo, rdimm);
 		map_state = MAP_READY;
 		printk(BIOS_INFO, "IMC DRAM map ready low=%u top=%u MiB\n",
 		       memory_map.low_mib, memory_map.top_mib);
-		if (!training_debug_armed())
-			return finish_memory();
+		if (CONFIG(HASWELL_EP_SPPR_NATIVE) && hswep_diag_rows_requested()) {
+			if (!rdimm || !plan.ecc || (caps.capid6 & (1u << 29)))
+				return false;
+			hswep_diag_save_rows(&training, mr);
+			return true;
+		}
+		if (!CONFIG(HASWELL_EP_DIAGNOSTICS) || !training_debug_armed())
+			return hswep_finish_memory();
 		printk(BIOS_INFO, "IMC debug hold before NORMAL\n");
 	} else {
 		printk(BIOS_ERR, "PCU clock request unavailable\n");
@@ -1052,131 +845,31 @@ static bool initialize_memory(struct hswep_trace_plan *trace)
 	return true;
 }
 
-#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
-static enum hswep_early_diag_stage early_stage;
-
-enum hswep_early_diag_stage hswep_early_diag_current(void)
+/* Use the same reset policy for unattended boot and every menu entry.
+ * Only an accepted change of the PCU ratio may request a warm reset.
+ * Recompute the target from SPD on the next boot, never replay a command.
+ */
+bool hswep_start_memory(struct hswep_trace_plan *trace)
 {
-	return early_stage;
-}
+	const bool inventory_ok = hswep_collect_spd();
+	const bool initialized = inventory_ok && hswep_initialize_memory(trace);
+	const bool retry = initialized && map_state == MAP_RESET_REQUIRED;
 
-#if CONFIG(X99Z_V500_SPPR_DRY_RUN)
-static const struct hswep_spd_endpoint *cached_spd_slot(unsigned int ch, unsigned int slot,
-	unsigned int *segment, unsigned int *address)
-{
-	struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL];
-
-	if (ch >= HSWEP_CHANNELS || slot >= HSWEP_SLOTS_PER_CHANNEL ||
-	    !mainboard_get_dimm_slots(&inventory, slots) || slots[ch][slot].state != HSWEP_SLOT_POPULATED ||
-	    !slots[ch][slot].dimm)
-		return NULL;
-	for (unsigned int seg = 0; seg < ARRAY_SIZE(inventory.endpoint); seg++)
-		for (unsigned int sa = 0; sa < ARRAY_SIZE(inventory.endpoint[seg]); sa++) {
-			const struct hswep_spd_endpoint *ep = &inventory.endpoint[seg][sa];
-			if (&ep->dimm == slots[ch][slot].dimm && ep->result == HSWEP_SMBUS_OK &&
-			    ep->valid && ep->geometry_valid && ep->timing_status == SPD_STATUS_OK) {
-				*segment = seg;
-				*address = 0x50 + sa;
-				return ep;
-			}
-		}
-	return NULL;
-}
-
-static void report_cached_geometry(const struct hswep_spd_endpoint *ep,
-	unsigned int seg, unsigned int addr, uint16_t crc)
-{
-	printk(BIOS_INFO,
-	       "DDR4 geometry %u:%02x rows=%u columns=%u BA=%u BG=%u DIMMMTR candidate=%08x rankmask=%02x\n",
-	       seg, addr, ep->dimm.row_bits, ep->dimm.column_bits, ep->dimm.bank_address_bits,
-	       ep->dimm.bank_group_bits, ep->geometry.mtr, ep->geometry.rank_mask);
-	printk(BIOS_INFO, "DDR4 SPD %u:%02x type=%02x size=%u MiB ranks=%u ECC=%u part=%.20s\n",
-	       seg, addr, ep->dimm.dimm_type, ep->dimm.size_mb, ep->dimm.ranks,
-	       ep->dimm.ecc_extension, ep->dimm.part_number);
-	printk(BIOS_INFO, "DDR4 SPD 512-byte CRC16=%04x\n", crc);
-}
-
-static void report_cached_spd(const struct hswep_spd_endpoint *ep, uint16_t crc)
-{
-	static const char hex[] = "0123456789abcdef";
-	enum { CHUNK = 32 };
-	char line[2 * CHUNK + 1] = { 0 };
-
-	_Static_assert(sizeof(ep->raw) == 512, "cached DDR4 SPD reports exactly 512 bytes");
-	for (unsigned int off = 0; off < sizeof(ep->raw); off += CHUNK) {
-		for (unsigned int i = 0; i < CHUNK; i++) {
-			const uint8_t byte = ep->raw[off + i];
-			line[2 * i] = hex[byte >> 4];
-			line[2 * i + 1] = hex[byte & 0xf];
-		}
-		printk(BIOS_INFO, "SPD-CACHED off=%03x data=%s\n", off, line);
+	if (wellsburg_arm_dram_reset(retry)) {
+		printk(BIOS_INFO, "PCU clock ratio changed, resetting to apply it\n");
+		board_reset();
 	}
-	printk(BIOS_INFO, "SPD-CACHED END crc16=%04x\n", crc);
-}
-
-bool hswep_early_diag_spd_cached(unsigned int ch, unsigned int slot)
-{
-	unsigned int seg, addr;
-
-	/* MAP_DONE requires the verified, complete current boot SPD scan and training. */
-	if (map_state != MAP_DONE || early_stage < HSWEP_DIAG_ECC || early_stage >= HSWEP_DIAG_FAILED)
-		return false;
-	const struct hswep_spd_endpoint *ep = cached_spd_slot(ch, slot, &seg, &addr);
-	if (!ep)
-		return false;
-	const uint16_t crc = ddr_crc16(ep->raw, sizeof(ep->raw));
-	report_cached_geometry(ep, seg, addr, crc);
-	printk(BIOS_INFO, "SPD-CACHED CH%u slot=%u endpoint=%u:%02x bytes=%zu crc16=%04x\n",
-	       ch, slot, seg, addr, sizeof(ep->raw), crc);
-	report_cached_spd(ep, crc);
-	return true;
-}
-#endif
-
-bool hswep_early_diag_sppr_window_open(void)
-{
-	return hswep_early_diag_sppr_in_window(early_stage, map_state == MAP_DONE, cbmem_online());
-}
-
-void hswep_early_diag_step(struct hswep_trace_plan *trace)
-{
-	bool ok;
-
-	switch (early_stage) {
-	case HSWEP_DIAG_MEMORY:
-		ok = hswep_collect_spd() && initialize_memory(trace) && map_state == MAP_DONE;
-		break;
-	case HSWEP_DIAG_ECC:
-		ok = map_state == MAP_DONE && boot_ecc(false);
-		break;
-	case HSWEP_DIAG_CBMEM:
-		if (map_state != MAP_DONE) {
-			ok = false;
-			break;
-		}
-		cbmem_initialize_empty();
-		ok = cbmem_online();
-		break;
-	default:
-		return;
-	}
-	early_stage = hswep_early_diag_next(early_stage, ok);
-}
-
-bool hswep_early_diag_boot(void)
-{
-	if (!hswep_early_diag_can_handoff(early_stage, map_state == MAP_DONE, cbmem_online()) ||
-	    romstage_handoff_init(false) < 0) {
-		early_stage = HSWEP_DIAG_FAILED;
-		printk(BIOS_ERR, "EARLY DIAG PostCAR handoff blocked\n");
+	if (retry) {
+		printk(BIOS_ERR, "PCU ratio still requires reset or reset marker unavailable\n");
+		map_state = MAP_FAILED;
 		return false;
 	}
-	if (mainboard_early_diag_extended_window())
-		printk(BIOS_INFO, "EARLY DIAG NORMAL: source=operator next=PostCAR\n");
-	printk(BIOS_INFO, "IMC leaving CAR for postcar\n");
-	prepare_and_run_postcar();
+	if (!inventory_ok)
+		printk(BIOS_ERR, "Haswell-EP SPD inventory incomplete\n");
+	else if (!initialized)
+		printk(BIOS_ERR, "Haswell-EP RAM initialization incomplete\n");
+	return initialized;
 }
-#endif
 
 void __noreturn romstage_main(void)
 {
@@ -1193,25 +886,12 @@ void __noreturn romstage_main(void)
 	printk(BIOS_INFO, "IIO MMCFG limit: %08x\n",
 	       pci_io_read_config32(IIO_DEV, IIO_MMCFG_LIMIT));
 
-	struct hswep_trace_plan *trace = mainboard_trace_prepare();
-#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
-	if (mainboard_early_diag_requested()) {
-		mainboard_early_diag(trace);
-		die("EARLY DIAG unexpected return");
-	}
-#endif
-	const bool diagnostic_hold = training_debug_armed() || (trace && trace->count);
-#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
-	if (mainboard_early_diag_extended_window() && !diagnostic_hold)
-		printk(BIOS_INFO, "EARLY DIAG NORMAL: source=no-accepted-request next=SPD\n");
-#endif
-	if (!hswep_collect_spd())
-		printk(BIOS_ERR, "Haswell-EP SPD inventory incomplete\n");
-	else if (!initialize_memory(trace))
-		printk(BIOS_ERR, "Haswell-EP RAM initialization incomplete\n");
-	else if (!diagnostic_hold && map_state == MAP_DONE)
-		boot_from_dram(false);
-	/* A requested diagnostic hold or a failed boot returns to the monitor. */
-	mainboard_romstage_entry();
-	die("End of CAR monitor\n");
+	struct hswep_trace_plan *trace = NULL;
+	const bool diagnostic_hold = CONFIG(HASWELL_EP_DIAGNOSTICS) && hswep_diag_prepare(&trace);
+
+	if (hswep_start_memory(trace) && !diagnostic_hold && map_state == MAP_DONE)
+		hswep_boot_from_dram(false);
+	if (CONFIG(HASWELL_EP_DIAGNOSTICS))
+		mainboard_romstage_entry();
+	die("Haswell-EP memory initialization or handoff failed\n");
 }

@@ -12,12 +12,14 @@ enum hswep_early_diag_stage {
 	HSWEP_DIAG_CBMEM,
 	HSWEP_DIAG_HANDOFF,
 	HSWEP_DIAG_FAILED,
+	HSWEP_DIAG_ROWS,
 };
 
 enum hswep_early_diag_command {
 	HSWEP_DIAG_INVALID,
 	HSWEP_DIAG_HELP,
 	HSWEP_DIAG_PING,
+	HSWEP_DIAG_RESET,
 	HSWEP_DIAG_IDENTITY,
 	HSWEP_DIAG_STATUS,
 	HSWEP_DIAG_STEP,
@@ -38,17 +40,26 @@ enum hswep_early_diag_command {
 	HSWEP_DIAG_SPD_CACHED,
 	HSWEP_DIAG_RAW,
 	HSWEP_DIAG_RAW_STATUS,
+	HSWEP_DIAG_MEMTEST,
+	HSWEP_DIAG_ROW_MODE,
+	HSWEP_DIAG_ROW_TEST,
+	HSWEP_DIAG_SOFT_PPR,
 };
 
 struct hswep_trace_plan;
 struct hswep_raw_diag_request;
 bool hswep_early_diag_raw_request(const char *text, struct hswep_raw_diag_request *request);
 
+struct hswep_trace_plan *mainboard_trace_prepare(void);
+void hswep_debug_map(char command);
 bool mainboard_early_diag_requested(void);
 bool mainboard_early_diag_extended_window(void);
 void mainboard_early_diag(struct hswep_trace_plan *trace);
 void mainboard_early_diag_sppr_preview(const char *args, unsigned int length);
 enum hswep_early_diag_stage hswep_early_diag_current(void);
+void hswep_early_diag_memtest(void);
+void hswep_early_diag_rows(struct hswep_trace_plan *trace);
+void hswep_early_diag_row(const char *args, bool repair);
 void hswep_early_diag_step(struct hswep_trace_plan *trace);
 bool hswep_early_diag_spd_cached(unsigned int ch, unsigned int slot);
 bool hswep_early_diag_boot(void);
@@ -93,7 +104,7 @@ enum hswep_early_diag_stage hswep_early_diag_next(enum hswep_early_diag_stage st
 bool hswep_early_diag_can_handoff(enum hswep_early_diag_stage stage,
 				 bool map_done, bool cbmem_ready);
 bool hswep_early_diag_sppr_in_window(enum hswep_early_diag_stage stage,
-				    bool map_done, bool cbmem_ready);
+				    bool map_ready, bool cbmem_ready);
 bool hswep_early_diag_sppr_window_open(void);
 const char *hswep_early_diag_stage_name(enum hswep_early_diag_stage stage);
 uint8_t hswep_early_diag_udr(uint8_t current, bool marked);

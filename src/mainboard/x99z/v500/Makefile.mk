@@ -2,5 +2,5 @@
 
 bootblock-y += bootblock.c early_serial.S
 
-romstage-y += memory.c spd_service.c
-romstage-$(CONFIG_X99Z_V500_EARLY_DIAG_MENU) += early_diag.c
+romstage-y += memory.c
+romstage-$(CONFIG_X99Z_V500_EARLY_DIAG_MENU) += early_diag.c diagnostics/monitor.c spd_service.c

@@ -8,6 +8,7 @@
 #include <mainboard/x99z/v500/spd_service.h>
 #include <string.h>
 #include <tests/test.h>
+#include <timer.h>
 
 #include "haswell-ep-spd-manufacturer-data.h"
 
@@ -594,6 +595,12 @@ static void rx_delay(unsigned int usecs)
 	unsigned int expected = pulse < 195 ? (pulse % 3 == 2 ? 10 : pulse % 3 ? 8 : 2) :
 				((pulse - 195) % 2 ? 8 : 2);
 	assert_int_equal(armed, expected & rx_mask);
+}
+
+void timer_monotonic_get(struct mono_time *now)
+{
+	/* No raw transaction has been queued by the training tests. */
+	fail_msg("Unexpected raw IOSAV transaction during training");
 }
 
 void udelay(unsigned int usecs)
@@ -1725,12 +1732,14 @@ static void test_memory_map(void **unused)
 	dev.phy[3][0] = (void *)phy[0];
 	dev.phy[3][1] = (void *)phy[1];
 	imc[0x7c / 4] = 0x4404;
+	csr[0x4a4 / 4] = 0xa0001234;
 	csr[0x544 / 4] = 0x18003;
 	csr[0x704 / 4] = 0x8821;
 	phy[1][0xe1c / 4] = 0xa1e2018e;
 	ch3[0x80 / 4] = 0x105050;
 	assert_true(hswep_enter_normal(&dev, &map));
 	assert_int_equal(ch3[0x80 / 4], 0x1c5050);
+	assert_int_equal(csr[0x4a4 / 4], 0x20001234);
 	assert_int_equal(csr[0x544 / 4], 0);
 	assert_int_equal(csr[0x704 / 4], 0x8020);
 	assert_int_equal(phy[1][0xe1c / 4], 0x21e2018e);
@@ -2027,6 +2036,8 @@ static void test_ddr_menu_pcu_readback(void **unused)
 	assert_true(hswep_ddr_menu_decode_pcu(0x80000012, &fields));
 	assert_int_equal(fields.ratio, 18);
 	assert_int_equal(fields.reference, 0);
+}
+
 struct draft_fixture {
 	uint8_t raw[SPD_SIZE_MAX_DDR4];
 	struct dimm_attr_ddr4_st dimm;

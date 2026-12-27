@@ -321,6 +321,12 @@ static void test_lab_no_transport_or_proof_means_zero_steps(void **state)
 
 	assert_int_equal(report.outcome, SPPR_LAB_BLOCKED);
 	assert_true(report.transport_unavailable);
+	assert_int_equal(report.fields.ras_23c, 0x09000000);
+	assert_int_equal(report.fields.ras_468, 0xc123);
+	assert_int_equal(report.fields.ras_478, 0x7fff);
+	assert_int_equal(report.fields.aux.word_550, UINT32_MAX);
+	assert_int_equal(report.fields.aux.word_554, UINT32_MAX);
+	assert_int_equal(report.fields.aux.xor_524, 0xf0);
 	assert_int_equal(report.attempted, 0);
 	assert_int_equal(report.confirmed, 0);
 	assert_true(report.planned & (1u << SPPR_SELECT_WR));

@@ -46,7 +46,7 @@ static bool write_window(uintptr_t start, size_t step)
 static bool check_window(uintptr_t start, size_t step)
 {
 	unsigned int errors = 0;
-	uint32_t diff = 0;
+	uint32_t diff[2] = { 0 };
 	for (uintptr_t line = start; line < start + WINDOW_SIZE; line += step) {
 		for (unsigned int i = 0; i < LINE_BYTES; i += 4) {
 			uint32_t actual = read32((void *)(line + i));
@@ -55,12 +55,15 @@ static bool check_window(uintptr_t start, size_t step)
 				printk(BIOS_ERR, "MAP mismatch %08lx decoded=%08x\n",
 				       (unsigned long)(line + i), actual ^ PATTERN);
 			errors += delta != 0;
-			diff |= delta;
+			diff[(i / 4) % 2] |= delta;
 		}
 	}
 	if (step == LINE_BYTES || errors)
 		printk(BIOS_INFO, "MAP window %08lx errors=%u diff=%08x\n",
-		       (unsigned long)start, errors, diff);
+		       (unsigned long)start, errors, diff[0] | diff[1]);
+	if (errors)
+		printk(BIOS_INFO, "MAP xor64 %08lx mask=%08x%08x\n",
+		       (unsigned long)start, diff[1], diff[0]);
 	return !errors;
 }
 
@@ -83,14 +86,25 @@ static bool check_rows(void)
 	return ok;
 }
 
+static bool probe_supported(uint32_t low_mib)
+{
+	return low_mib >= 34 && low_mib <= 2048 && (rdmsr(MTRR_CAP_MSR).lo & MTRR_CAP_WC);
+}
+
+bool hswep_test_dram(uint32_t low_mib)
+{
+	return probe_supported(low_mib) && write_window(TEST_BASE, LINE_BYTES) &&
+	       !ram_check_noprint_nodie(TEST_BASE);
+}
+
 bool hswep_probe_dram(char command, uint32_t low_mib)
 {
-	if (low_mib < 34 || low_mib > 2048 || !(rdmsr(MTRR_CAP_MSR).lo & MTRR_CAP_WC))
+	if (command == 'T')
+		return hswep_test_dram(low_mib);
+	if (!probe_supported(low_mib))
 		return false;
 	if (command == 'Z')
 		return low_mib == 2048 && check_rows();
-	if (command == 'T')
-		return write_window(TEST_BASE, LINE_BYTES) && !ram_check_noprint_nodie(TEST_BASE);
 	if (command != 'V')
 		return false;
 

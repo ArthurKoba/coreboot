@@ -57,8 +57,10 @@ static void test_a14_a15(void **state)
 		target.row = vectors[i].row;
 		assert_true(hswep_sppr_build_fields(slots, &target, &aux, &out));
 		assert_int_equal(out.target.row, vectors[i].row);
-		assert_int_equal(out.ras_start, vectors[i].row);
-		assert_int_equal(out.ras_end, vectors[i].row);
+		assert_int_equal(out.ras_468, vectors[i].row);
+		assert_int_equal(out.ras_23c, 0x09000000);
+		assert_int_equal(out.ras_24c, 0x0f0003f8);
+		assert_int_equal(out.ras_478, 0x7fff);
 		assert_int_equal(out.a13_a0, vectors[i].low);
 		assert_int_equal(out.a14, vectors[i].a14);
 		assert_int_equal(out.a15, vectors[i].a15);
@@ -87,13 +89,43 @@ static void test_rank_and_reported_mirroring(void **state)
 	assert_true(out.rcd_mirroring_reported);
 }
 
+static void test_iosav_pattern(void **state)
+{
+	struct hswep_sppr_aux_words aux_out;
+
+	for (unsigned int width = 4; width <= 8; width *= 2) {
+		for (unsigned int device = 0; device < 72 / width; device++) {
+			uint64_t data = UINT64_MAX;
+			unsigned int bit = device * width;
+			unsigned int mask = width == 4 ? 0xf : 0xff;
+
+			if (bit < 64)
+				data ^= (uint64_t)mask << bit;
+			assert_true(hswep_sppr_encode_pattern(width, 1u << device, &aux_out));
+			assert_int_equal(aux_out.word_550, (uint32_t)data);
+			assert_int_equal(aux_out.word_554, data >> 32);
+			assert_int_equal(aux_out.xor_524, (bit % 64 < 8) ?
+					 mask << (bit % 8) : 0);
+		}
+	}
+	assert_true(hswep_sppr_encode_pattern(4, 0x10003, &aux_out));
+	assert_int_equal(aux_out.word_550, 0xffffff00);
+	assert_int_equal(aux_out.xor_524, 0xf0);
+	assert_true(hswep_sppr_encode_pattern(8, 0x101, &aux_out));
+	assert_int_equal(aux_out.xor_524, 0);
+	assert_false(hswep_sppr_encode_pattern(4, 1u << 18, &aux_out));
+	assert_false(hswep_sppr_encode_pattern(8, 1u << 9, &aux_out));
+	assert_false(hswep_sppr_encode_pattern(0, 1, &aux_out));
+	assert_false(hswep_sppr_encode_pattern(4, 1, NULL));
+}
+
 static void test_independent_aux_words(void **state)
 {
 	const struct hswep_sppr_aux_words words[] = {
-		{ 0x01234567, 0x89abcdef },
-		{ 0xfedcba98, 0x89abcdef },
-		{ 0x01234567, 0x76543210 },
-		{ 0, UINT32_MAX },
+		{ 0x01234567, 0x89abcdef, 0 },
+		{ 0xfedcba98, 0x89abcdef, 0 },
+		{ 0x01234567, 0x76543210, 0 },
+		{ 0, UINT32_MAX, 0 },
 	};
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(words); i++) {
@@ -102,7 +134,7 @@ static void test_independent_aux_words(void **state)
 		assert_true(hswep_sppr_build_fields(slots, &row, &words[i], &out));
 		assert_int_equal(out.aux.word_550, words[i].word_550);
 		assert_int_equal(out.aux.word_554, words[i].word_554);
-		assert_int_equal(out.ras_start, 0xd367);
+		assert_int_equal(out.ras_468, 0xd367);
 		assert_int_equal(out.dimm_rank_mask, 2);
 	}
 }
@@ -168,6 +200,7 @@ int main(void)
 		cmocka_unit_test(test_a14_a15),
 		cmocka_unit_test(test_rank_and_reported_mirroring),
 		cmocka_unit_test(test_independent_aux_words),
+		cmocka_unit_test(test_iosav_pattern),
 		cmocka_unit_test(test_outside_selected_population_or_geometry),
 		cmocka_unit_test(test_unqualified_population),
 	};

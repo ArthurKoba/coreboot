@@ -6,6 +6,9 @@
 #include "imc_smbus.h"
 #include "sppr_fields.h"
 
+const struct hswep_spd_endpoint *hswep_sppr_endpoint(
+	const struct hswep_spd_inventory *inv, const struct dimm_attr_ddr4_st *dimm);
+
 enum hswep_sppr_plan_blocker {
 	HSWEP_SPPR_PLAN_TOPOLOGY_UNKNOWN = 1u << 0,
 	HSWEP_SPPR_PLAN_SPD_UNKNOWN = 1u << 1,
@@ -42,6 +45,10 @@ struct hswep_sppr_evidence {
  * be sent. This neither checks spare-row state nor claims controller
  * ownership. No hardware access; consumes the existing board SPD mapping.
  */
+/* Valid targets also yield the IOSAV preview when physical evidence is missing. */
+unsigned int hswep_sppr_plan_fields(const struct hswep_spd_inventory *inventory,
+	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence,
+	struct hswep_sppr_fields *fields);
 unsigned int hswep_sppr_plan_blockers(const struct hswep_spd_inventory *inventory,
 	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence);
 

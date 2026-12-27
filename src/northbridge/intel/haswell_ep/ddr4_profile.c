@@ -11,8 +11,7 @@ static bool matches_dimm(const struct dimm_attr_ddr4_st *dimm)
 		dimm->ecc_extension && dimm->monolithic && dimm->symmetric_ranks &&
 		!dimm->sdram_width && dimm->ranks == 2 && dimm->size_mb == 16384 &&
 		!memcmp(dimm->part_number, part, sizeof(part) - 1);
-
-#include "ddr4_profile.h"
+}
 
 static bool matches_dimm_generic(const struct hswep_ddr4_draft_limits *limits,
 			 const struct dimm_attr_ddr4_st *dimm)

@@ -1,6 +1,6 @@
 # X99Z-V500 early boot diagnostic menu
 
-`CONFIG_X99Z_V500_EARLY_DIAG_MENU` is off by default. In a test build, the
+`CONFIG_X99Z_V500_EARLY_DIAG_MENU` is off by default. In the [timed build](v500-build-profiles.md), the
 existing one-second **pre-memory** UART request window advertises
 `EARLY DIAG READY: !DRS:diag followed by LF`. Send that complete token
 followed by LF (CRLF is also accepted). With no token the normal boot
@@ -53,9 +53,12 @@ The restricted `EARLY-DIAG>` prompt takes one plain command per line:
 | Command | Effect |
 |---|---|
 | `help`, `status` | Show available commands and the last confirmed state. |
+| `spd-cached CS` | Read a validated SPD from the current inventory for channel C, slot S. This also works without the sPPR simulator. |
+| `memtest` | At `map-done` only, write and verify three 1 MiB windows before ECC and CBMEM. Reports failing CPU addresses and the combined XOR mask per 64-bit word. No channel, physical chip or row can be inferred from this mask alone. |
+| `reset` | Warm reset through coreboot, also available after a failed stage. The next boot follows its configured entry policy. |
 | `step` | Run one required stage: normal memory initialization including MAP_DONE, mandatory ECC clear, then CBMEM initialization. |
 | `continue`, `exit` | Finish all remaining required stages and enter the normal PostCAR path. Does not repeat completed stages or exit into the unrestricted legacy LAB. |
-| `trace`, `trace-on`, `trace-off` | Show or toggle the menu's before/after-stage messages. Also report whether the finer CBMEM instrumentation was compiled in; the command does not change it. |
+| `trace`, `trace-on`, `trace-off` | Show or toggle the menu's before/after-stage messages. The messages bracket the shared platform stages. |
 | `udr`, `mark-on`, `mark-off` | Read the user-defined byte of the configured COMA UART, or change just its diagnostic bit 0. No user-supplied address, mask or value. |
 | `pcu`, `imc`, `ddr-plan`, `ddr-trace-on`, `ddr-trace-off` | Optional DDR inspection commands, gated by the existing DDR research option and the read-only helper's trained-map checks. |
 
@@ -72,29 +75,99 @@ a temporary byte (standard UART scratch offset +7, documented as UDR
 in Nuvoton's UART register map and §10.9). The firmware changes only
 mask 0x01, reads back the result, and restores the original bit on
 exit while preserving the other bits. The prompt does not expose
-arbitrary port or MMIO access, UART mode changes, SPD programming, or
-sPPR execution.
+arbitrary port or MMIO access, UART mode changes, SPD writes or hard PPR.
 
-With the separately default-off sPPR preview option, `P` prints syntax
-and `Pcsrbbrrrrdd` previews a plan after confirmed memory using cached
-SPD. The existing preview receives no hardware transport; it cannot
-issue a repair, write the DIMM, or continue boot. It returns to the
-same prompt. `status` reports `sPPR=preview-only` separately from
-`phase-window=map-done/pre-ecc`. The phase window opens only after
-normal controller handoff (`NORMAL`, `MRC_DONE`) and the map CPU test,
-while the next step is ECC and CBMEM is still offline. It closes as
-soon as ECC has run. An open phase window is not hardware admission:
-the transport must still qualify the exact DIMM, command/data routing,
-refresh ownership and restoration before any explicit operation can be
-supported. No execution command is accepted by this build.
+## Row diagnostics in CAR
 
-An eventual execution command must return to the same early menu only
-with a known controller and refresh state, without replaying memory
-training. No continuation through ECC, CBMEM or PostCAR is permitted
-if that state is unknown. Returning to the menu after an issued
-sequence must not be reported as a verified remap.
+`Pcsrbbrrrrdd` is a read-only preview using the cached SPD inventory.
+`sppr-dry` is a synthetic transaction. Both remain independent of live
+commands. The separate default-off `HASWELL_EP_SPPR_NATIVE` option adds the
+following destructive path for a single-controller DDR4 ECC RDIMM x4
+profile with 16 row bits, 10 column bits and one or two ranks in slot 0.
+
+1. From `memory-pending` use `row-mode` instead of `step`. The firmware
+   trains DRAM and stops at `rows-ready`, before NORMAL, MRC_DONE and CBMEM.
+   Refresh stays enabled while waiting for input. The ordinary boot path
+   never enters this mode.
+2. `row-test 30121c123` tests CH3, slot 0, rank 1, BG2, BA1, row C123.
+   All fields are hexadecimal. This overwrites the selected row and
+   the logical row with A0 toggled. It first checks an intentional mismatch,
+   then compares ones and zeros on the target, neighbor and target again.
+   `first`, `repeat`, `adjacent` and `after` are x4 device masks. Bits
+   16 and 17 cover ECC. An error on the other row excludes a single-row
+   conclusion. A clear neighbor alone cannot exclude every bus fault.
+3. Only for `status=candidate first=20000 repeat=20000 adjacent=00000 soft=1`
+   on this example, `sppr 30121c12311` selects device 17 (hex 11).
+   The command consumes the previous candidate and repeats the checks.
+   Only a matching single-device result can enter MR4.A5. There is no
+   MR4.A13 entry path. The soft operation uses the programmed MR4 baseline
+   and the board's registered-DIMM command encoder. The result `verified`
+   requires two passing target tests and a clean neighbor after exit.
+   This observes the comparison result, not the physical spare assignment.
+4. `step` performs NORMAL handoff and the CPU map test. `continue` finishes
+   all remaining stages. An uncertain mode exit or failed restore requires
+   reset. No diagnostic command executes from the tested DRAM.
 
 A real `postcar starting` banner proves PostCAR entry; the preceding
 `IMC leaving CAR for postcar` alone does not. Do not mix messages
 from different starts or treat a missing line in a lossy UART stream
 as proof of a stalled processor.
+
+## DDR4 PPR and IOSAV in AAX99018
+
+The following addresses refer to UncoreInitPeim in the X99Z-V500
+AAX99018 PEI image. They describe the original firmware. The preview computes the
+address and pattern words without issuing commands.
+
+* `FFE4FBD3 -> FFE4F92D -> FFE4F0F5` dispatches the repair. Policy byte
+  +4e2 disables dispatch at zero. One selects hard repair and requires
+  `(SPD[9] & 0xc0) == 0x40`. Other enabled values select soft repair and
+  require bit 5. The executor receives a separate Boolean hard flag.
+  `FFE4F872` searches 20 records of 16 bytes at +4e4. After the enable,
+  socket, controller and local channel bytes come slot, rank, auxiliary
+  rank selector, little-endian device mask (4 bytes), packed bank and
+  address (4 bytes, low 16 consumed).
+* At checkpoint B7/37, the default path runs `FFE4ECE1` with selectors
+  E00/D00, then A00/900 if clean. `FFE4EFCE` derives a missing device
+  mask from folded data and ECC errors. The alternate path (+4e3)
+  uses selector 2600 for setup and 2500 for the later comparison.
+* At B7/38 the CA template selector is 3e. The executor saves the state
+  of channel token 0C004704 bit 25, adjusts it if required, waits 50 us
+  and dispatches the saved MR4 with A5 (soft) or A13 (hard) set.
+  The four MR0 guards are CFF, 7FF, BFF and 3FF. LRDIMM has additional
+  register-control operations.
+* `FFE34F0D` stages the repair. `FFE31337` programs workload control,
+  `FFE27938` maps the rank and `FFE30AFF` programs rank selection.
+  `FFE34452 -> FFE31216` writes RAS channel-relative 23c, 468, 24c,
+  478 with the bank nibble shifted left 24, row, 0f0003f8 and 7fff.
+  These registers use a 4-byte channel stride. The 27c/280 pair uses
+  an 8-byte stride and gets zero for repair, versus 1/0 in the comparison
+  path (`FFE3500E`). Register 26c gets zero in both cases.
+* `FFE32825 -> FFE3ED38 -> FFE6A262` loads a changed pattern into AUX
+  slot zero. Selector 530 bits 8:6 choose one of eight identical beats.
+  Words 550 and 554 hold the low and high data halves. Selected x4
+  nibbles or x8 bytes go low. With ECC enabled, 524 receives the XOR of
+  selected bits in the first data byte and the ECC byte. For x4, D0
+  and D16 individually yield 0f there, and together yield zero.
+* The call at `FFE4F4B1` reaches `FFE348DA -> FFE318EE/FFE31774`.
+  Once per selected controller, OR 5 into RAS 200, wait for both bits
+  to clear and check the requested ready bits at RAS 204. A sampled
+  falling edge is not required. The per-channel FIFO transaction for
+  raw ZQCL diagnostics has a different launch sequence.
+  `FFE0A55D -> FFE050AD -> FFE4338B` gives four channels per controller
+  for Haswell-EP with CAPID6 40000077 (bit 29 clear). CH3 therefore
+  uses route zero, local channel 3 and ready bit 19.
+* The programming delay is 1 us for soft repair or 2,000,000 us for
+  hard repair. The executor repeats the CA template, waits 1 us, restores
+  MR4 and performs the remaining rank and channel cleanup. At B7/39
+  it runs the optional comparison and always repeats the baseline.
+  The dispatcher consumes per-channel result masks. The executor's
+  fixed return value cannot establish success.
+
+For a qualified x4 target, `P30121c12311` selects CH3, slot 0, rank 1,
+BG2, BA1, row c123 and decimal device 17. Expected preview values are
+`23c=09000000 468=0000c123 24c=0f0003f8 478=00007fff` and
+`550=ffffffff 554=ffffffff` with ECC XOR `524=f0`. The preview packs
+BG above BA as a logical bank nibble. The PEI consumer reads an already
+packed nibble. Physical mirroring, actual DQ routing and the number of ACT
+commands on the bus cannot be inferred from these software words alone.

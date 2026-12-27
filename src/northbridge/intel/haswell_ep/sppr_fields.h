@@ -19,13 +19,18 @@ struct hswep_sppr_dimm_row {
 struct hswep_sppr_aux_words {
 	uint32_t word_550;
 	uint32_t word_554;
+	uint8_t xor_524;
 };
+
+/* Slot 0 repeats this beat eight times. The 0x524 value applies in ECC mode. */
+bool hswep_sppr_encode_pattern(unsigned int width, uint32_t device_mask,
+			       struct hswep_sppr_aux_words *out);
 
 struct hswep_sppr_fields {
 	struct hswep_sppr_dimm_row target;
 	struct hswep_sppr_aux_words aux;
-	uint16_t ras_start;
-	uint16_t ras_end;
+	/* RAS channel-relative words staged by the repair workload. */
+	uint32_t ras_23c, ras_468, ras_24c, ras_478;
 	uint16_t a13_a0;
 	bool a14;
 	bool a15;

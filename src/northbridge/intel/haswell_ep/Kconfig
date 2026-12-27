@@ -31,4 +31,53 @@ config ECAM_MMCONF_BASE_ADDRESS
 config ECAM_MMCONF_BUS_NUMBER
 	default 256
 
+config HASWELL_EP_DIAGNOSTICS
+	bool
+
+if HASWELL_EP_DIAGNOSTICS
+
+config HASWELL_EP_DDR4_2400_RESEARCH_DIAGNOSTICS
+	bool "Log DDR4-2400 research inputs without changing memory settings"
+	default n
+	help
+	  Log read-only capability and clock inputs, planned mode words, and
+	  offline CAPID4/CAPID5 DDRIO column predictions for the selected rate.
+	  This does not change settings or verify memory calibration.
+
+config HASWELL_EP_SPPR_LAB
+	bool "Report the DDR4 sPPR laboratory plan (no hardware execution)"
+	default n
+	help
+	  Add an explicit, read-only UART command for the early LAB monitor.
+	  It reports the sPPR plan and refusal reasons using cached SPD.
+	  The preview command never issues memory or mode register writes.
+
+config HASWELL_EP_SPPR_NATIVE
+	bool "Enable destructive DDR4 row diagnostics and soft PPR before NORMAL"
+	depends on HASWELL_EP_SPPR_LAB
+	default n
+	help
+	  Add an explicit row-mode stop after training in CAR. Tests overwrite
+	  DRAM. Soft PPR requires a matching reproducible x4 device failure.
+	  For laboratory use only. No hard PPR or SPD programming.
+
+config HASWELL_EP_SPPR_DRY_RUN
+	bool "Enable synthetic sPPR lifecycle simulation in the early diagnostics menu"
+	depends on HASWELL_EP_SPPR_LAB
+	default n
+	help
+	  Exercise the software state machine with a synthetic rank and an
+	  explicit success, SELECT timeout, or restore timeout scenario.
+	  It never uses live SPD or a hardware transport and does not change
+	  the real memory, boot state, or refresh ownership.
+
+config HASWELL_EP_DDR4_2400_DRAFT
+	bool "Print the DDR4-2400/2666 research plan without applying it"
+	default n
+	help
+	  Report common candidate fields for supported RDIMM topologies. This does
+	  not change the standard DDR4 speed, PHY, RCD or training settings.
+
+endif
+
 endif

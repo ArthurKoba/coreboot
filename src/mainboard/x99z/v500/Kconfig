@@ -21,23 +21,9 @@ config WELLSBURG_LPC_IO_ENABLE
 config WELLSBURG_LPC_COMA_DECODE
 	default 0
 
-config X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS
-	bool "Log DDR4-2400 research inputs without changing memory settings"
-	default n
-	help
-	  Log read-only capability and clock inputs, planned mode words, and
-	  offline CAPID4/CAPID5 DDRIO column predictions for the selected rate.
-	  This does not change settings or verify memory calibration.
-
-config X99Z_V500_CBMEM_HANDOFF_TRACE
-	bool "Log the romstage CBMEM handoff boundaries"
-	default n
-	help
-	  Add serial observation markers to the existing CBFS cache migration
-	  and romstage handoff. Do not change the boot policy.
-
 config X99Z_V500_EARLY_DIAG_MENU
-	bool "Enable an opt-in early serial boot diagnostic menu"
+	bool "Early UART memory diagnostics"
+	select HASWELL_EP_DIAGNOSTICS
 	default n
 	help
 	  Accept !DRS:diag in the existing pre-memory UART request window.
@@ -79,24 +65,14 @@ config X99Z_V500_EARLY_DIAG_BOOT_TO_MENU
 	  Unlike the obsolete pre-SPD gate, next runs a validated stage, not
 	  an unconditional jump into automatic memory training.
 
-config X99Z_V500_SPPR_LAB
-	bool "Report the DDR4 sPPR laboratory plan (no hardware execution)"
+config X99Z_V500_PAUSE_BEFORE_POSTCAR
+	bool "Run through CBMEM and wait for continue before PostCAR"
+	depends on X99Z_V500_EARLY_DIAG_BOOT_TO_MENU
 	default n
 	help
-	  Add an explicit, read-only UART command for the early LAB monitor.
-	  It reports the sPPR plan and refusal reasons using cached SPD.
-	  Haswell-EP ACT and ECC-DQ transport are not implemented. No mode
-	  register, memory or SPD writes can be made from this command.
-
-config X99Z_V500_SPPR_DRY_RUN
-	bool "Enable synthetic sPPR lifecycle simulation in the early diagnostics menu"
-	depends on X99Z_V500_SPPR_LAB && X99Z_V500_EARLY_DIAG_MENU
-	default n
-	help
-	  Exercise the software state machine with a synthetic rank and an
-	  explicit success, SELECT timeout, or restore timeout scenario.
-	  It never uses live SPD or a hardware transport and does not change
-	  the real memory, boot state, or refresh ownership.
+	  Step the diagnostic menu through memory training, ECC initialization
+	  and CBMEM. Stop at the first failure or wait for continue at handoff.
+	  This does not select destructive row tests or full-memory verification.
 
 # The board's POST display receives port 80h through the LPC route.
 config POST_IO_PORT
@@ -110,12 +86,5 @@ config MAINBOARD_DIR
 
 config MAINBOARD_PART_NUMBER
 	default "X99Z-V500"
-
-config X99Z_V500_DDR4_2400_DRAFT
-	bool "Print the DDR4-2400/2666 research plan without applying it"
-	default n
-	help
-	  Report common candidate fields for supported RDIMM topologies. This does
-	  not change the standard DDR4 speed, PHY, RCD or training settings.
 
 endif

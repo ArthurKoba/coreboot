@@ -21,12 +21,32 @@ static void test_commands(void **state)
 	assert_int_equal(feed(&line, "step", &command), 0);
 	assert_int_equal(feed(&line, "\r\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_STEP);
+	assert_int_equal(feed(&line, "memtest\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_MEMTEST);
+	assert_int_equal(feed(&line, "row-mode\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_ROW_MODE);
+	assert_int_equal(feed(&line, "row-test 30121c123\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_ROW_TEST);
+	assert_int_equal(feed(&line, "sppr 30121c12311\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_SOFT_PPR);
+	assert_int_equal(feed(&line, "sppr 30121c123\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+	assert_int_equal(feed(&line, "hppr 30121c12311\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+	assert_int_equal(hswep_early_diag_next(HSWEP_DIAG_ROWS, true), HSWEP_DIAG_ECC);
+	assert_false(hswep_early_diag_can_handoff(HSWEP_DIAG_ROWS, true, true));
+	assert_int_equal(feed(&line, "memtest 1\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
 	assert_int_equal(feed(&line, "continue\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_CONTINUE);
 	assert_int_equal(feed(&line, "exit\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_CONTINUE);
 	assert_int_equal(feed(&line, "ping\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_PING);
+	assert_int_equal(feed(&line, "resetx\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+	assert_int_equal(feed(&line, "reset\r\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_RESET);
 	assert_int_equal(feed(&line, "identity\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_IDENTITY);
 	assert_int_equal(feed(&line, "next\n", &command), 1);
@@ -64,7 +84,7 @@ static void test_required_stages(void **state)
 static void test_handoff_requires_all_stages(void **state)
 {
 	(void)state;
-	for (enum hswep_early_diag_stage s = HSWEP_DIAG_MEMORY; s <= HSWEP_DIAG_FAILED; s++) {
+	for (enum hswep_early_diag_stage s = HSWEP_DIAG_MEMORY; s <= HSWEP_DIAG_ROWS; s++) {
 		for (unsigned int map = 0; map < 2; map++)
 			for (unsigned int cbmem = 0; cbmem < 2; cbmem++)
 				assert_int_equal(hswep_early_diag_can_handoff(s, map, cbmem),
@@ -72,14 +92,14 @@ static void test_handoff_requires_all_stages(void **state)
 	}
 }
 
-static void test_sppr_window_before_ecc(void **state)
+static void test_sppr_window_before_normal(void **state)
 {
 	(void)state;
-	for (enum hswep_early_diag_stage s = HSWEP_DIAG_MEMORY; s <= HSWEP_DIAG_FAILED; s++) {
+	for (enum hswep_early_diag_stage s = HSWEP_DIAG_MEMORY; s <= HSWEP_DIAG_ROWS; s++) {
 		for (unsigned int map = 0; map < 2; map++)
 			for (unsigned int cbmem = 0; cbmem < 2; cbmem++)
 				assert_int_equal(hswep_early_diag_sppr_in_window(s, map, cbmem),
-						 s == HSWEP_DIAG_ECC && map && !cbmem);
+						 s == HSWEP_DIAG_ROWS && map && !cbmem);
 	}
 }
 
@@ -240,7 +260,7 @@ int main(void)
 		cmocka_unit_test(test_raw_command_line),
 		cmocka_unit_test(test_cached_spd_uses_one_channel_and_slot),
 		cmocka_unit_test(test_sppr_preview_syntax),
-		cmocka_unit_test(test_sppr_window_before_ecc),
+		cmocka_unit_test(test_sppr_window_before_normal),
 		cmocka_unit_test(test_uart_rx_summary),
 		cmocka_unit_test(test_uart_rx_result_names),
 		cmocka_unit_test(test_commands),

@@ -224,7 +224,6 @@ enum hswep_rcven_result {
 };
 
 struct hswep_trace_plan;
-struct hswep_trace_plan *mainboard_trace_prepare(void);
 
 enum hswep_rcven_result hswep_train_receive_enable(
 	const struct hswep_rcven_config *config, const uint32_t mr[7],

@@ -1,0 +1,20 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+#ifndef HSWEP_DIAGNOSTIC_HOOKS_H
+#define HSWEP_DIAGNOSTIC_HOOKS_H
+
+#include "../romstage.h"
+
+bool hswep_diag_prepare(struct hswep_trace_plan **trace);
+bool hswep_diag_rows_requested(void);
+void hswep_diag_save_rows(const struct hswep_rcven_config *training, const uint32_t mr[7]);
+const struct hswep_spd_endpoint *hswep_diag_slot(unsigned int ch, unsigned int slot,
+						unsigned int *segment, unsigned int *address);
+
+void hswep_diag_draft(const struct hswep_memory_caps *caps, const struct hswep_imc_geometry *plan);
+void hswep_diag_ddr_plan(unsigned int bus, uint32_t capid4, uint32_t capid5,
+			 const struct hswep_imc_geometry *plan, const uint32_t mr[7]);
+void hswep_diag_ddr_trained(volatile void *pcu, const struct hswep_memory_caps *caps,
+			    uint32_t uncore, bool rdimm);
+
+#endif

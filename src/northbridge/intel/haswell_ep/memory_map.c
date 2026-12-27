@@ -13,9 +13,6 @@
 #define TAD_OFFSET(i) (0x90 + 4 * (i))
 #define RIR_LIMIT(i) (0x108 + 4 * (i))
 #define RIR_TARGET(i) (0x120 + 4 * (i))
-#define IIO_TOLM 0xd0
-#define IIO_TOHM 0xd4
-#define IIO_TOHM_HI 0xd8
 
 /* FFE4842F and FFE483BE. Every TAD limit is inclusive in 64 MiB
  * units. Subtract the origin before removing the interleave bit. */
@@ -201,6 +198,12 @@ static bool finish_channel(const struct hswep_decoders *d, unsigned int ch)
 	struct hswep_ddrio_feedback_config phy = {
 		.group = { d->phy[ch][0], d->phy[ch][1] },
 	};
+
+	/* FFE145C9 precedes FFE137B2. Leaving the training override set
+	 * can stall the write queue during streaming ECC initialization. */
+	if (!update_field(csr + HSWEP_CH_CSR_4A4, HSWEP_CH_TRAINING_OVERRIDE, 0))
+		return false;
+
 	for (unsigned int l = 0; l < HSWEP_MAX_LANES; l++) {
 		volatile uint8_t *lane = ddrio_byte(&phy, l);
 		if (!update_field(lane + 0x2e8, 0x1c0, 0) ||

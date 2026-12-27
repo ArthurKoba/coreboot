@@ -18,7 +18,7 @@ _Static_assert(SPPR_STEP_COUNT < 32, "sPPR report uses a 32 bit step bitmap");
 #define SPPR_LOGICAL_ADDRESS_MASK ((1u << 18) - 1)
 
 /* Micron 8Gb DDR4 Rev. T, Table 44, includes A6:0 vendor-specific values. */
-static bool micron_guard_key(enum hswep_sppr_step step, uint32_t *address)
+bool hswep_sppr_guard_key(enum hswep_sppr_step step, uint32_t *address)
 {
 	switch (step) {
 	case SPPR_GUARD_0: *address = 0xcff; return true;
@@ -40,7 +40,7 @@ bool hswep_sppr_lab_mrs(enum hswep_sppr_mr_profile profile, uint32_t normal_mr4,
 	if (step == SPPR_ENTER || step == SPPR_EXIT) {
 		mrs.mr = 4;
 		mrs.address = normal_mr4 | (step == SPPR_ENTER ? SPPR_MR4_SOFT : 0);
-	} else if (!micron_guard_key(step, &mrs.address)) {
+	} else if (!hswep_sppr_guard_key(step, &mrs.address)) {
 		return false;
 	}
 	*out = mrs;
@@ -327,7 +327,8 @@ struct hswep_sppr_lab_report hswep_sppr_lab_run(const struct hswep_spd_inventory
 {
 	struct hswep_sppr_lab_report report = default_report();
 
-	report.admission_blockers = hswep_sppr_plan_blockers(inventory, request, evidence);
+	report.admission_blockers = hswep_sppr_plan_fields(inventory, request, evidence,
+							   &report.fields);
 	report.transport_unavailable = !transport || !transport->perform;
 	report.timing_unqualified = !timing_valid(timing);
 	struct lab_run run = {

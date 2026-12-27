@@ -16,6 +16,9 @@
  */
 #define IMC_DDR4_TRAINING_MODE (IMC_DDR4_MODE | (1u << 10))
 #define IMC_ECC_ENABLE (1u << 2)
+/* AAX99018 sets this override after PHY calibration and clears it before NORMAL. */
+#define HSWEP_CH_CSR_4A4 0x4a4
+#define HSWEP_CH_TRAINING_OVERRIDE (1u << 31)
 #define IOSAV_CH_RANK 0x544
 #define IOSAV_CKE_MASK 0x007f80ffu
 #define IMC_NORMAL (1u << 8)
@@ -65,6 +68,13 @@ static inline bool reset_sampling(volatile uint8_t *global, uint32_t init)
 	udelay(20);
 	return read32(global + IMC_INIT_STATE) == init;
 }
+
+/* Direct MRS, pattern launch and comparison shared by training and row diagnostics. */
+bool iosav_mrs(volatile void *ras, volatile void *csr, unsigned int ch,
+	       const struct hswep_ddrio_feedback_config *target, uint32_t command);
+bool hswep_iosav_launch(volatile uint8_t *ras, unsigned int ch);
+bool rcven_quiesce(volatile uint8_t *ras);
+void tx_errors(volatile uint8_t *csr, uint32_t *all, uint32_t *dq0);
 
 bool ddrio_calibrate_phase(volatile uint8_t *global,
 			   const struct hswep_ddrio_feedback_config *d, unsigned int ch,

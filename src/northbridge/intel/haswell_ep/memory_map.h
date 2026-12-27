@@ -43,6 +43,6 @@ void hswep_report_decoders(const struct hswep_decoders *dev,
 bool hswep_enter_normal(const struct hswep_decoders *dev, const struct hswep_memory_map *map);
 bool hswep_complete_handoff(const struct hswep_decoders *dev);
 bool hswep_probe_dram(char command, uint32_t low_mib);
-void hswep_debug_map(char command);
+bool hswep_test_dram(uint32_t low_mib);
 
 #endif

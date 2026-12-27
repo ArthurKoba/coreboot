@@ -4,7 +4,7 @@
 #include <string.h>
 #include "sppr_policy.h"
 
-static const struct hswep_spd_endpoint *find_endpoint(
+const struct hswep_spd_endpoint *hswep_sppr_endpoint(
 	const struct hswep_spd_inventory *inv, const struct dimm_attr_ddr4_st *dimm)
 {
 	for (unsigned int seg = 0; seg < ARRAY_SIZE(inv->endpoint); seg++)
@@ -83,12 +83,12 @@ static unsigned int check_dimm(const struct hswep_spd_endpoint *ep)
 	return 0;
 }
 
-unsigned int hswep_sppr_plan_blockers(const struct hswep_spd_inventory *inventory,
-	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence)
+unsigned int hswep_sppr_plan_fields(const struct hswep_spd_inventory *inventory,
+	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence,
+	struct hswep_sppr_fields *fields)
 {
 	struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL];
-	struct hswep_sppr_fields unused_fields;
-	const struct hswep_sppr_aux_words unused_pattern = { 0 };
+	struct hswep_sppr_aux_words pattern;
 
 	if (!request || request->address.channel >= HSWEP_CHANNELS ||
 	    request->address.slot >= HSWEP_SLOTS_PER_CHANNEL ||
@@ -104,16 +104,25 @@ unsigned int hswep_sppr_plan_blockers(const struct hswep_spd_inventory *inventor
 	if (slot->state != HSWEP_SLOT_POPULATED || !slot->dimm)
 		return HSWEP_SPPR_PLAN_TOPOLOGY_UNKNOWN;
 
-	const struct hswep_spd_endpoint *ep = find_endpoint(inventory, slot->dimm);
+	const struct hswep_spd_endpoint *ep = hswep_sppr_endpoint(inventory, slot->dimm);
 	unsigned int blockers = check_dimm(ep);
 
 	if (blockers)
 		return blockers;
 	if (!target_fits(&request->address, ep))
 		return HSWEP_SPPR_PLAN_TARGET_INVALID;
-	if (!hswep_sppr_build_fields(slots, &request->address, &unused_pattern, &unused_fields))
+	if (!hswep_sppr_encode_pattern(4, 1u << request->device, &pattern) ||
+	    !hswep_sppr_build_fields(slots, &request->address, &pattern, fields))
 		return HSWEP_SPPR_PLAN_DIMM_UNSUPPORTED;
 	return evidence_blockers(inventory, ep, request, evidence);
+}
+
+unsigned int hswep_sppr_plan_blockers(const struct hswep_spd_inventory *inventory,
+	const struct hswep_sppr_request *request, const struct hswep_sppr_evidence *evidence)
+{
+	struct hswep_sppr_fields fields;
+
+	return hswep_sppr_plan_fields(inventory, request, evidence, &fields);
 }
 
 static bool rank_matches(const struct hswep_sppr_dimm_row *a, const struct hswep_sppr_dimm_row *b)

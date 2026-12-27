@@ -2,6 +2,37 @@
 
 #include "sppr_fields.h"
 
+/* AAX99018 UncoreInitPeim FFE32825, FFE6A262. Data groups drive
+ * selected bits low. AUX 524 folds group zero's byte with the ECC
+ * groups by XOR, so equal selections in both bytes cancel.
+ */
+bool hswep_sppr_encode_pattern(unsigned int width, uint32_t device_mask,
+			       struct hswep_sppr_aux_words *out)
+{
+	if (!out || (width != 4 && width != 8) || (device_mask >> (72 / width)))
+		return false;
+
+	uint32_t data[2] = { UINT32_MAX, UINT32_MAX };
+	uint8_t aux = 0;
+
+	for (unsigned int group = 0; device_mask; group++, device_mask >>= 1) {
+		if (!(device_mask & 1))
+			continue;
+
+		unsigned int bit = group * width;
+		uint32_t selected = ((1u << width) - 1) << (bit % 32);
+
+		if (bit < 64)
+			data[bit / 32] &= ~selected;
+		if (bit < 8 || bit >= 64)
+			aux ^= selected;
+	}
+	*out = (struct hswep_sppr_aux_words) {
+		.word_550 = data[0], .word_554 = data[1], .xor_524 = aux,
+	};
+	return true;
+}
+
 static bool supported_geometry(const struct hswep_dimm_slot *slot)
 {
 	if (slot->state != HSWEP_SLOT_POPULATED || !slot->dimm)
@@ -39,13 +70,17 @@ bool hswep_sppr_build_fields(
 	if (!slots || !target || !aux || !out || !valid_target(slots, target))
 		return false;
 
-	/* Preserve the full logical row independently of MRS encoding.
-	 * Equal bounds do not specify the count of ACTs issued by IOSAV. */
+	/* FFE34F0D -> FFE34452 -> FFE31216. The 16-bit row goes to 468.
+	 * 478 is a fixed sequence bound, even for rows with A15 set.
+	 * Pack the logical DDR4 bank as BG[1:0], BA[1:0] before mirroring.
+	 */
 	*out = (struct hswep_sppr_fields) {
 		.target = *target,
 		.aux = *aux,
-		.ras_start = target->row,
-		.ras_end = target->row,
+		.ras_23c = (target->bank_group << 26) | (target->bank << 24),
+		.ras_468 = target->row,
+		.ras_24c = 0x0f0003f8,
+		.ras_478 = 0x7fff,
 		.a13_a0 = target->row & 0x3fff,
 		.a14 = (target->row >> 14) & 1,
 		.a15 = (target->row >> 15) & 1,

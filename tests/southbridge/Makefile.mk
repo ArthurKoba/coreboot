@@ -22,3 +22,7 @@ wellsburg-gpio-test-config += CONFIG_ECAM_MMCONF_SUPPORT=0
 wellsburg-gpio-test-config += CONFIG_FIXED_RCBA_MMIO_BASE=0xfed1c000
 wellsburg-gpio-test-config += CONFIG_WELLSBURG_PMBASE=0x400
 wellsburg-gpio-test-config += CONFIG_WELLSBURG_GPIOBASE=0x500
+
+
+tests-y += wellsburg-sata-test
+wellsburg-sata-test-srcs += tests/southbridge/wellsburg-sata-test.c

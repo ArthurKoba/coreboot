@@ -16,6 +16,9 @@ haswell-ep-imc-smbus-test-srcs += src/northbridge/intel/haswell/native_raminit/r
 haswell-ep-imc-smbus-test-srcs += src/device/dram/ddr_common.c
 haswell-ep-imc-smbus-test-srcs += src/device/dram/ddr4.c
 haswell-ep-imc-smbus-test-srcs += tests/stubs/console.c tests/stubs/die.c
+haswell-ep-imc-smbus-test-srcs += src/northbridge/intel/haswell_ep/raw_diag.c
+haswell-ep-imc-smbus-test-srcs += src/northbridge/intel/haswell_ep/sppr_iosav_transaction.c
+haswell-ep-imc-smbus-test-config += CONFIG_HASWELL_EP_DIAGNOSTICS=1
 haswell-ep-imc-smbus-test-stage := romstage
 
 tests-y += haswell-ep-sppr-fields-test
@@ -62,3 +65,22 @@ haswell-ep-sppr-iosav-transaction-test-stage := romstage
 tests-y += haswell-ep-raw-diag-test
 haswell-ep-raw-diag-test-srcs += tests/northbridge/haswell-ep-raw-diag-test.c
 haswell-ep-raw-diag-test-stage := romstage
+
+tests-y += haswell-ep-sppr-native-test
+haswell-ep-sppr-native-test-srcs += tests/northbridge/haswell-ep-sppr-native-test.c
+haswell-ep-sppr-native-test-srcs += src/northbridge/intel/haswell_ep/sppr_native.c
+haswell-ep-sppr-native-test-srcs += src/northbridge/intel/haswell_ep/sppr_policy.c
+haswell-ep-sppr-native-test-srcs += src/northbridge/intel/haswell_ep/sppr_lab.c
+haswell-ep-sppr-native-test-srcs += src/northbridge/intel/haswell_ep/sppr_fields.c
+haswell-ep-sppr-native-test-srcs += src/mainboard/x99z/v500/memory.c
+haswell-ep-sppr-native-test-srcs += src/device/dram/ddr_common.c src/device/dram/ddr4.c
+haswell-ep-sppr-native-test-srcs += tests/stubs/console.c tests/stubs/die.c
+haswell-ep-sppr-native-test-stage := romstage
+
+
+tests-y += haswell-ep-pci-root-test
+haswell-ep-pci-root-test-srcs += tests/northbridge/haswell-ep-pci-root-test.c
+haswell-ep-pci-root-test-srcs += src/northbridge/intel/haswell_ep/pci_root.c
+haswell-ep-pci-root-test-srcs += src/device/device_util.c src/device/device_const.c
+haswell-ep-pci-root-test-srcs += tests/stubs/die.c tests/stubs/console.c
+haswell-ep-pci-root-test-stage := ramstage

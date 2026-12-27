@@ -6,12 +6,13 @@
 #include <delay.h>
 #include <drivers/uart/uart8250reg.h>
 #include <halt.h>
+#include <reset.h>
 #include <northbridge/intel/haswell_ep/early_diag.h>
 #include <northbridge/intel/haswell_ep/raw_diag.h>
-#if CONFIG(X99Z_V500_SPPR_DRY_RUN)
+#if CONFIG(HASWELL_EP_SPPR_DRY_RUN)
 #include <northbridge/intel/haswell_ep/sppr_lab.h>
 #endif
-#if CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS)
+#if CONFIG(HASWELL_EP_DDR4_2400_RESEARCH_DIAGNOSTICS)
 #include <northbridge/intel/haswell_ep/ddr_diag_menu.h>
 #endif
 
@@ -30,17 +31,19 @@ struct early_menu {
 
 static void help(void)
 {
-	printk(BIOS_INFO, "EARLY DIAG commands: help ping identity status next step continue exit trace "
+	printk(BIOS_INFO, "EARLY DIAG commands: help ping reset identity status next step continue exit trace "
 	       "trace-on trace-off udr mark-on mark-off\n");
-	if (CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS))
+	if (CONFIG(HASWELL_EP_DDR4_2400_RESEARCH_DIAGNOSTICS))
 		printk(BIOS_INFO, "EARLY DIAG DDR commands: pcu imc ddr-plan "
 		       "ddr-trace-on ddr-trace-off\n");
-	if (CONFIG(X99Z_V500_SPPR_LAB))
+	if (CONFIG(HASWELL_EP_SPPR_LAB))
 		printk(BIOS_INFO, "EARLY DIAG Pcsrbbrrrrdd: read-only plan, no repair\n");
-	if (CONFIG(X99Z_V500_SPPR_DRY_RUN)) {
+	if (CONFIG(HASWELL_EP_SPPR_NATIVE))
+		printk(BIOS_INFO, "EARLY DIAG row-mode | row-test csrbbrrrr | sppr csrbbrrrrdd (destructive)\n");
+	if (CONFIG(HASWELL_EP_SPPR_DRY_RUN))
 		printk(BIOS_INFO, "EARLY DIAG sppr-dry csrbbrrrrdd [0-2]: simulation only\n");
-		printk(BIOS_INFO, "EARLY DIAG spd-cached CS: read-only cached SPD, channel and slot\n");
-	}
+	printk(BIOS_INFO, "EARLY DIAG spd-cached CS: read-only cached SPD, channel and slot\n");
+	printk(BIOS_INFO, "EARLY DIAG memtest: three 1 MiB windows before ECC only\n");
 	printk(BIOS_INFO, "RAW commands: raw <Z|A|P|R|W> CRGBrrrr; raw-status\n");
 	printk(BIOS_INFO, "RAW capability mask=%x; Z is ZQCL, no row/bank address; queue before memory\n", HSWEP_RAW_DIAG_CAPS);
 	printk(BIOS_INFO, "step: memory, ECC, then CBMEM; continue/exit: finish and boot\n");
@@ -55,16 +58,16 @@ static void status(const struct early_menu *menu)
 		printk(BIOS_INFO, " last-attempt=%s reset-required",
 		       hswep_early_diag_stage_name(menu->attempted));
 	printk(BIOS_INFO, "\n");
-	if (CONFIG(X99Z_V500_SPPR_LAB))
-		printk(BIOS_INFO, "EARLY DIAG sPPR=preview-only phase-window=%s\n",
-		       hswep_early_diag_sppr_window_open() ? "map-done/pre-ecc" : "closed");
+	if (CONFIG(HASWELL_EP_SPPR_NATIVE))
+		printk(BIOS_INFO, "EARLY DIAG sPPR=soft phase-window=%s\n",
+		       hswep_early_diag_sppr_window_open() ? "trained/pre-normal" : "closed");
+	else if (CONFIG(HASWELL_EP_SPPR_LAB))
+		printk(BIOS_INFO, "EARLY DIAG sPPR=preview-only\n");
 }
 
 static void trace_status(const struct early_menu *menu)
 {
-	printk(BIOS_INFO, "EARLY DIAG trace=%s linked-CBMEM-trace=%s\n",
-	       menu->trace_enabled ? "on" : "off",
-	       CONFIG(X99Z_V500_CBMEM_HANDOFF_TRACE) ? "on" : "off");
+	printk(BIOS_INFO, "EARLY DIAG trace=%s\n", menu->trace_enabled ? "on" : "off");
 }
 
 static bool udr_available(const struct early_menu *menu)
@@ -141,7 +144,7 @@ static void continue_boot(struct early_menu *menu)
 
 static bool ddr_diagnostic(enum hswep_early_diag_command command)
 {
-#if CONFIG(X99Z_V500_DDR4_2400_RESEARCH_DIAGNOSTICS)
+#if CONFIG(HASWELL_EP_DDR4_2400_RESEARCH_DIAGNOSTICS)
 	switch (command) {
 	case HSWEP_DIAG_PCU: return hswep_ddr_menu_command(HSWEP_DDR_MENU_PCU);
 	case HSWEP_DIAG_IMC: return hswep_ddr_menu_command(HSWEP_DDR_MENU_IMC);
@@ -159,7 +162,7 @@ static bool ddr_diagnostic(enum hswep_early_diag_command command)
 
 static void sppr_plan(const struct early_menu *menu)
 {
-#if CONFIG(X99Z_V500_SPPR_LAB)
+#if CONFIG(HASWELL_EP_SPPR_LAB)
 	const char *args = menu->input.data + 1;
 	if (!args[0]) {
 		printk(BIOS_INFO, "EARLY DIAG use Pcsrbbrrrrdd for a read-only plan\n");
@@ -179,7 +182,7 @@ static void sppr_plan(const struct early_menu *menu)
 
 static void sppr_dry(const struct early_menu *menu)
 {
-#if CONFIG(X99Z_V500_SPPR_DRY_RUN)
+#if CONFIG(HASWELL_EP_SPPR_DRY_RUN)
 	const char *const text = menu->input.data;
 	const char *const target = text + sizeof(HSWEP_DIAG_SPPR_DRY_PREFIX) - 1;
 	struct hswep_sppr_lab_report report;
@@ -205,17 +208,12 @@ static void sppr_dry(const struct early_menu *menu)
 
 static void spd_cached(const struct early_menu *menu)
 {
-#if CONFIG(X99Z_V500_SPPR_DRY_RUN)
 	unsigned int ch, slot;
 
 	if (hswep_early_diag_cached_spd_request(menu->input.data, &ch, &slot) &&
 	    hswep_early_diag_spd_cached(ch, slot))
 		return;
-	printk(BIOS_INFO, "SPD-CACHED unavailable: requires mapped memory and a complete cached DIMM\n");
-#else
-	(void)menu;
-	printk(BIOS_INFO, "EARLY DIAG cached SPD not built\n");
-#endif
+	printk(BIOS_INFO, "SPD-CACHED unavailable: requires a complete inventory and a valid cached DIMM\n");
 }
 
 static void raw_request(const struct early_menu *menu)
@@ -265,12 +263,36 @@ static void dispatch(struct early_menu *menu, enum hswep_early_diag_command comm
 	case HSWEP_DIAG_PING:
 		printk(BIOS_INFO, "EARLY DIAG PONG (CAR, no DRAM required)\n");
 		break;
+	case HSWEP_DIAG_RESET:
+		printk(BIOS_INFO, "EARLY DIAG board reset requested\n");
+		uart_tx_flush(CONFIG_UART_FOR_CONSOLE);
+		board_reset();
 	case HSWEP_DIAG_IDENTITY:
 		printk(BIOS_INFO, "EARLY DIAG board=X99Z-V500 stage=pre-memory\n");
 		status(menu);
 		break;
 	case HSWEP_DIAG_STATUS:
 		status(menu);
+		break;
+	case HSWEP_DIAG_ROW_MODE:
+	case HSWEP_DIAG_ROW_TEST:
+	case HSWEP_DIAG_SOFT_PPR:
+#if CONFIG(HASWELL_EP_SPPR_NATIVE)
+		if (command == HSWEP_DIAG_ROW_MODE) {
+			menu->attempted = HSWEP_DIAG_MEMORY;
+			hswep_early_diag_rows(menu->trace);
+		} else {
+			bool repair = command == HSWEP_DIAG_SOFT_PPR;
+
+			hswep_early_diag_row(menu->input.data + (repair ? 5 : 9), repair);
+		}
+		status(menu);
+#else
+		printk(BIOS_INFO, "EARLY DIAG row diagnostics not built\n");
+#endif
+		break;
+	case HSWEP_DIAG_MEMTEST:
+		hswep_early_diag_memtest();
 		break;
 	case HSWEP_DIAG_STEP:
 		step(menu);
@@ -332,6 +354,9 @@ void mainboard_early_diag(struct hswep_trace_plan *trace)
 
 	if (!menu.base)
 		die("EARLY DIAG console unavailable");
+	if (CONFIG(X99Z_V500_PAUSE_BEFORE_POSTCAR))
+		while (step(&menu))
+			;
 	help();
 	status(&menu);
 	printk(BIOS_INFO, "EARLY-DIAG>\n");

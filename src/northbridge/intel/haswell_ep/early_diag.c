@@ -102,8 +102,11 @@ static enum hswep_early_diag_command parse_command(const char *text)
 	} commands[] = {
 		{ "help", HSWEP_DIAG_HELP },
 		{ "ping", HSWEP_DIAG_PING },
+		{ "reset", HSWEP_DIAG_RESET },
 		{ "identity", HSWEP_DIAG_IDENTITY },
 		{ "status", HSWEP_DIAG_STATUS },
+		{ "memtest", HSWEP_DIAG_MEMTEST },
+		{ "row-mode", HSWEP_DIAG_ROW_MODE },
 		{ "raw-status", HSWEP_DIAG_RAW_STATUS },
 		{ "step", HSWEP_DIAG_STEP },
 		{ "next", HSWEP_DIAG_STEP },
@@ -121,6 +124,10 @@ static enum hswep_early_diag_command parse_command(const char *text)
 		{ "ddr-trace-on", HSWEP_DIAG_DDR_TRACE_ON },
 		{ "ddr-trace-off", HSWEP_DIAG_DDR_TRACE_OFF },
 	};
+	if (!strncmp(text, "row-test ", 9) && strlen(text) == 18)
+		return HSWEP_DIAG_ROW_TEST;
+	if (!strncmp(text, "sppr ", 5) && strlen(text) == 16)
+		return HSWEP_DIAG_SOFT_PPR;
 	if (!strncmp(text, "raw ", 4))
 		return HSWEP_DIAG_RAW;
 	if (text[0] == 'P')
@@ -194,6 +201,7 @@ enum hswep_early_diag_stage hswep_early_diag_next(enum hswep_early_diag_stage st
 	if (!completed)
 		return HSWEP_DIAG_FAILED;
 	switch (stage) {
+	case HSWEP_DIAG_ROWS:
 	case HSWEP_DIAG_MEMORY: return HSWEP_DIAG_ECC;
 	case HSWEP_DIAG_ECC: return HSWEP_DIAG_CBMEM;
 	case HSWEP_DIAG_CBMEM: return HSWEP_DIAG_HANDOFF;
@@ -209,15 +217,15 @@ bool hswep_early_diag_can_handoff(enum hswep_early_diag_stage stage,
 }
 
 bool hswep_early_diag_sppr_in_window(enum hswep_early_diag_stage stage,
-				    bool map_done, bool cbmem_ready)
+				    bool map_ready, bool cbmem_ready)
 {
-	/* ECC is the next stage, not one already completed. */
-	return stage == HSWEP_DIAG_ECC && map_done && !cbmem_ready;
+	return stage == HSWEP_DIAG_ROWS && map_ready && !cbmem_ready;
 }
 
 const char *hswep_early_diag_stage_name(enum hswep_early_diag_stage stage)
 {
 	switch (stage) {
+	case HSWEP_DIAG_ROWS: return "rows-ready";
 	case HSWEP_DIAG_MEMORY: return "memory-pending";
 	case HSWEP_DIAG_ECC: return "map-done";
 	case HSWEP_DIAG_CBMEM: return "ecc-ready";

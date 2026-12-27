@@ -386,7 +386,8 @@ static void rx_arm(struct rx_bank *bank)
 		struct rx_lane *p = &bank->lane[l];
 		write32(p->base + 0x2e8, (p->ctl & 0xfe1fffff) | 0x02100008);
 	}
-	training_debug_apply(DBG_ARM, bank->channel, bank->d, NULL, NULL);
+	if (CONFIG(HASWELL_EP_DIAGNOSTICS))
+		training_debug_apply(DBG_ARM, bank->channel, bank->d, NULL, NULL);
 }
 
 /* The feedback window is shared by the byte controls. Read the entire
@@ -546,7 +547,8 @@ static bool rx_channel_result(const struct rx_bank *bank, unsigned int ch)
 	       p->best_minus, p->best_plus, p->best);
 	printk(BIOS_INFO, "DDRIO CH%u RX ctl=%08x/%08x feedback OR=%05x/%05x\n",
 	       ch, bank->armed, bank->released, bank->feedback[0], bank->feedback[1]);
-	training_debug_rx(ch, bank->feedback[0], bank->feedback[1], missing);
+	if (CONFIG(HASWELL_EP_DIAGNOSTICS))
+		training_debug_rx(ch, bank->feedback[0], bank->feedback[1], missing);
 	return !missing;
 }
 

@@ -773,8 +773,8 @@ bool hswep_ddrio_channel_stage(volatile void *imc,
 	static const uint32_t ids[] = { 0x2fb08086, 0x2fb18086, 0x2fb48086, 0x2fb58086 };
 	const uint32_t init = calibrated ?
 		IMC_PHY_ACTIVE | IMC_DIMM_RESET_N | IMC_REFRESH_ENABLE : IMC_PHY_ACTIVE;
-	const unsigned int reg = calibrated ? 0x4a4 : 0x704;
-	const uint32_t bits = calibrated ? 0x80000000u : 0x8821u;
+	const unsigned int reg = calibrated ? HSWEP_CH_CSR_4A4 : 0x704;
+	const uint32_t bits = calibrated ? HSWEP_CH_TRAINING_OVERRIDE : 0x8821u;
 	uint32_t old[HSWEP_CHANNELS];
 	volatile uint8_t *global = imc;
 	if (!imc || !csr || !mask || (mask & ~0xfu) ||
@@ -1066,7 +1066,7 @@ static bool iosav_side(volatile void *ras, volatile void *csr, unsigned int ch,
 	return iosav_issue(ras, csr, ch, words, pattern ? 0x110000a5 : command, 6);
 }
 
-static bool iosav_mrs(volatile void *ras, volatile void *csr, unsigned int ch,
+bool iosav_mrs(volatile void *ras, volatile void *csr, unsigned int ch,
 		      const struct hswep_ddrio_feedback_config *target, uint32_t command)
 {
 	if (!iosav_side(ras, csr, ch, target, command, false, false))
@@ -1272,7 +1272,7 @@ bool hswep_jedec_init(const struct hswep_imc_config *config, volatile void *ras,
 			    !iosav_issue(ras, base, ch, words, zq, 6))
 				return false;
 			udelay(2);
-#if CONFIG(X99Z_V500_EARLY_DIAG_MENU)
+#if CONFIG(HASWELL_EP_DIAGNOSTICS)
 			if (!hswep_raw_diag_pending(global, ras, base, ch, r))
 				return false;
 #endif
@@ -2134,7 +2134,8 @@ bool hswep_probe_mpr(const struct hswep_imc_config *config, volatile void *ras,
 	report_feedback(ch, lanes, "MPR3 sampled", observed[1]);
 	bool direct_diff = memcmp(direct[0], direct[1], size) != 0;
 	bool sample_diff = memcmp(observed[0], observed[1], size) != 0;
-	training_debug_mpr(ch, ddrio->rank, direct_diff, sample_diff);
+	if (CONFIG(HASWELL_EP_DIAGNOSTICS))
+		training_debug_mpr(ch, ddrio->rank, direct_diff, sample_diff);
 	printk(BIOS_INFO, "IMC CH%u rank%u MPR0/3 differences direct=%u sampled=%u "
 	       "(data unverified)\n", ch, ddrio->rank, direct_diff, sample_diff);
 	return true;
@@ -2302,21 +2303,8 @@ struct rcven_activity {
 	unsigned int channel[HSWEP_CHANNELS];
 };
 
-static bool rcven_run(volatile uint8_t *global, volatile uint8_t *ras, unsigned int mask,
-		       struct rcven_activity *activity)
+static bool iosav_launch(volatile uint8_t *ras, unsigned int mask, struct rcven_activity *activity)
 {
-	if (!iosav_idle(ras))
-		return false;
-	const uint32_t init = read32(global + IMC_INIT_STATE);
-	if (init != (IMC_CS_OE_ENABLE | IMC_DCLK_ENABLE | IMC_DIMM_RESET_N))
-		return false;
-
-	/* Reset the DDRIO measurement state before each read sequence, keeping
-	 * DIMM reset and clock state unchanged; refresh is suspended.
-	 */
-	if (!reset_sampling(global, init))
-		return false;
-
 	const uint32_t ready = mask << 16;
 	uint32_t start = read32(ras + IOSAV_GLOBAL_STATUS);
 	uint32_t before = read32(ras + IOSAV_CHANNEL_STATUS);
@@ -2349,15 +2337,38 @@ static bool rcven_run(volatile uint8_t *global, volatile uint8_t *ras, unsigned 
 			return true;
 		}
 	}
-	printk(BIOS_ERR, "RCVEN timeout: channels=%x global=%08x ready=%08x\n",
+	printk(BIOS_ERR, "IOSAV timeout: channels=%x global=%08x ready=%08x\n",
 	       mask, status, done);
 	return false;
+}
+
+bool hswep_iosav_launch(volatile uint8_t *ras, unsigned int ch)
+{
+	return ch < HSWEP_CHANNELS && iosav_launch(ras, 1u << ch, NULL);
+}
+
+static bool rcven_run(volatile uint8_t *global, volatile uint8_t *ras, unsigned int mask,
+		       struct rcven_activity *activity)
+{
+	if (!iosav_idle(ras))
+		return false;
+	const uint32_t init = read32(global + IMC_INIT_STATE);
+	if (init != (IMC_CS_OE_ENABLE | IMC_DCLK_ENABLE | IMC_DIMM_RESET_N))
+		return false;
+
+	/* Reset the DDRIO measurement state before each read sequence, keeping
+	 * DIMM reset and clock state unchanged; refresh is suspended.
+	 */
+	if (!reset_sampling(global, init))
+		return false;
+
+	return iosav_launch(ras, mask, activity);
 }
 
 /* Cancel only an active workload. Never issue MRS, restore PHY or enable
  * refresh while IOSAV may still own the channels.
  */
-static bool rcven_quiesce(volatile uint8_t *ras)
+bool rcven_quiesce(volatile uint8_t *ras)
 {
 	uint32_t status = read32(ras + IOSAV_GLOBAL_STATUS);
 	if (status == UINT32_MAX)
@@ -2639,7 +2650,7 @@ static bool rcven_prepare_rank(struct rcven_training *t, unsigned int r,
 static void rcven_capture(const struct rcven_training *t, struct hswep_trace_plan *trace,
 			  enum hswep_trace_stage stage)
 {
-	if (!trace || !trace->count)
+	if (!CONFIG(HASWELL_EP_DIAGNOSTICS) || !trace || !trace->count)
 		return;
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 		if (!(t->mask & (1u << ch)))
@@ -2658,7 +2669,7 @@ static bool rcven_sweep(struct rcven_training *t, unsigned int r,
 {
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 		struct rcven_channel *c = &t->channel[ch];
-		if (t->mask & (1u << ch))
+		if (CONFIG(HASWELL_EP_DIAGNOSTICS) && (t->mask & (1u << ch)))
 			training_debug_apply(DBG_RCVEN, ch, &c->ddrio, c->csr, c->aux);
 	}
 	rcven_capture(t, trace, HSWEP_TRACE_RCVEN_BEFORE);
@@ -2682,7 +2693,8 @@ static bool rcven_sweep(struct rcven_training *t, unsigned int r,
 			uint16_t count[HSWEP_MAX_LANES][2];
 			if (!rcven_read_counters(&c->ddrio, count))
 				return false;
-			training_debug_read(ch, r, c->csr, count, ddrio_lanes(&c->ddrio), p);
+			if (CONFIG(HASWELL_EP_DIAGNOSTICS))
+				training_debug_read(ch, r, c->csr, count, ddrio_lanes(&c->ddrio), p);
 			for (unsigned int lane = 0; lane < ddrio_lanes(&c->ddrio); lane++)
 				for (unsigned int n = 0; n < 2; n++) {
 					uint16_t *peak = &c->report[r].peak[lane][n];
@@ -2853,8 +2865,9 @@ static bool rcven_align(struct rcven_training *t, unsigned int r)
 			enum preamble_status step = rcven_step(c, r, attempt == 0);
 			if (step == STEP_ERROR)
 				return false;
-			training_debug_preamble(ch, r, attempt, c->report[r].low,
-				c->report[r].below_threshold, step == STEP_ALIGNED);
+			if (CONFIG(HASWELL_EP_DIAGNOSTICS))
+				training_debug_preamble(ch, r, attempt, c->report[r].low,
+					c->report[r].below_threshold, step == STEP_ALIGNED);
 			if (step == STEP_PENDING)
 				continue;
 			if (step == STEP_ALIGNED)
@@ -3396,7 +3409,7 @@ static bool tx_set(const struct tx_nibble *tx, unsigned int rank, int shift, int
 	       imc_write_checked(tx->base + 0x240 + 4 * rank, word);
 }
 
-static void tx_errors(volatile uint8_t *csr, uint32_t *all, uint32_t *dq0)
+void tx_errors(volatile uint8_t *csr, uint32_t *all, uint32_t *dq0)
 {
 	/* FFE31639 and FFE073E3. All ones is a valid comparison failure. */
 	uint32_t ecc = read32(csr + 0x610);

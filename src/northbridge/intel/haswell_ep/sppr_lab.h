@@ -75,6 +75,7 @@ struct hswep_sppr_event {
 };
 
 struct hswep_sppr_lab_report {
+	struct hswep_sppr_fields fields; /* dimm_rank_mask is zero without a valid target. */
 	uint32_t planned, attempted, confirmed;
 	unsigned int admission_blockers;
 	bool transport_unavailable, timing_unqualified, mr_snapshot_unqualified;
@@ -114,6 +115,7 @@ struct hswep_sppr_transport {
 /* Only for a DRAM die independently qualified against the named profile.
  * The baseline is the current per-rank logical MR4, not a reconstructed
  * default. The result is not remapped for DIMM side, parity or controller. */
+bool hswep_sppr_guard_key(enum hswep_sppr_step step, uint32_t *address);
 bool hswep_sppr_lab_mrs(enum hswep_sppr_mr_profile profile, uint32_t normal_mr4,
 	enum hswep_sppr_step step, struct hswep_sppr_mrs *out);
 bool hswep_sppr_lab_parse(const char *args, size_t count, struct hswep_sppr_request *out);
