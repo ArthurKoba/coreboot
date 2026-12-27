@@ -114,16 +114,28 @@ static const struct {
 	{ GPIO_USE_SEL3, GP_IO_SEL3, GP_LVL3, GP_RST_SEL3 },
 };
 
+static uint32_t gpio_bank_mask(unsigned int bank)
+{
+	const unsigned int count = CONFIG_SOUTHBRIDGE_INTEL_COMMON_NUM_GPIOS;
+	const unsigned int first = 32 * bank;
+
+	if (first >= count)
+		return 0;
+	if (count - first >= 32)
+		return UINT32_MAX;
+	return (1u << (count - first)) - 1;
+}
+
 bool pch_gpio_masked_map_valid(const struct pch_gpio_masked_bank map[PCH_GPIO_BANKS])
 {
-	if (CONFIG_SOUTHBRIDGE_INTEL_COMMON_NUM_GPIOS != 76)
+	if (CONFIG_SOUTHBRIDGE_INTEL_COMMON_NUM_GPIOS > 32 * PCH_GPIO_BANKS)
 		return false;
 	for (unsigned int i = 0; i < PCH_GPIO_BANKS; i++) {
 		const struct pch_gpio_masked_bank *c = &map[i];
 
 		if ((c->gpio & ~c->mux_mask) || (c->input & ~c->gpio) ||
 		    (c->high & ~(c->gpio & ~c->input)) ||
-		    (i == 2 && (c->mux_mask & ~0xfffu)))
+		    (c->mux_mask & ~gpio_bank_mask(i)))
 			return false;
 	}
 	return true;
@@ -131,18 +143,25 @@ bool pch_gpio_masked_map_valid(const struct pch_gpio_masked_bank map[PCH_GPIO_BA
 
 bool pch_gpio_read_banks(uint16_t base, struct pch_gpio_bank_state state[PCH_GPIO_BANKS])
 {
-	if (CONFIG_SOUTHBRIDGE_INTEL_COMMON_NUM_GPIOS != 76)
+	if (CONFIG_SOUTHBRIDGE_INTEL_COMMON_NUM_GPIOS > 32 * PCH_GPIO_BANKS)
 		return false;
 	for (unsigned int i = 0; i < PCH_GPIO_BANKS; i++) {
+		const uint32_t mask = gpio_bank_mask(i);
+
+		if (!mask) {
+			state[i] = (struct pch_gpio_bank_state){ 0 };
+			continue;
+		}
 		state[i].use = inl(base + gpio_banks[i].use);
 		state[i].direction = inl(base + gpio_banks[i].direction);
 		state[i].level = inl(base + gpio_banks[i].level);
 		state[i].reset = inl(base + gpio_banks[i].reset);
-		if (state[i].use == UINT32_MAX || state[i].direction == UINT32_MAX ||
+		if ((state[i].use & ~mask) || state[i].use == UINT32_MAX ||
+		    state[i].direction == UINT32_MAX ||
 		    state[i].level == UINT32_MAX || state[i].reset == UINT32_MAX)
 			return false;
 	}
-	return !(state[2].use & ~0xfffu);
+	return true;
 }
 
 bool pch_gpio_configure_masked(uint16_t base,
