@@ -12,5 +12,7 @@ bool wellsburg_init_pm(void);
 bool wellsburg_pm_timer_ready(void);
 bool wellsburg_enable_sci(void);
 
+/* True only for a newly armed DRAM clock reset. Consume any previous request. */
+bool wellsburg_arm_dram_reset(bool requested);
 
 #endif

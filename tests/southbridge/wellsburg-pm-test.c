@@ -18,7 +18,8 @@ enum pm_write {
 static struct {
 	uint32_t id, rcba, pmbase, gpiobase, cfg, selector, timer;
 	uint16_t pmcon1;
-	uint8_t acpi;
+	uint8_t acpi, pmcon2;
+	bool dram_bit_locked;
 	unsigned int writes, timer_reads, restore;
 	enum pm_write locked, last_write;
 	bool stalled, invalid_timer;
@@ -61,6 +62,10 @@ uint32_t pci_io_read_config32(pci_devfn_t dev, uint16_t reg)
 uint8_t pci_io_read_config8(pci_devfn_t dev, uint16_t reg)
 {
 	assert_int_equal(dev, LPC_DEV);
+	if (reg == 0xa2) {
+		hw.selector = 0x8000f8a0;
+		return hw.pmcon2;
+	}
 	assert_int_equal(reg, 0x44);
 	hw.selector = 0x8000f844;
 	return hw.acpi;
@@ -90,6 +95,14 @@ void pci_io_write_config32(pci_devfn_t dev, uint16_t reg, uint32_t value)
 void pci_io_write_config8(pci_devfn_t dev, uint16_t reg, uint8_t value)
 {
 	assert_int_equal(dev, LPC_DEV);
+	if (reg == 0xa2) {
+		assert_int_equal(value & 0x1f, 0);
+		assert_int_equal(value & 0x60, hw.pmcon2 & 0x60);
+		if (!hw.dram_bit_locked)
+			hw.pmcon2 = (hw.pmcon2 & 0x1f) | value;
+		hw.writes++;
+		return;
+	}
 	assert_int_equal(reg, 0x44);
 	assert_int_equal(value, 0x80);
 	assert_int_equal(hw.pmbase, 0x401);
@@ -253,9 +266,37 @@ static void test_timer_failure(void **unused)
 	assert_selector_restored();
 }
 
+static void test_dram_clock_reset(void **unused)
+{
+	reset_hw();
+	hw.pmcon2 = 0x3f;
+	assert_false(wellsburg_arm_dram_reset(false));
+	assert_int_equal(hw.writes, 0);
+	assert_selector_restored();
+
+	assert_true(wellsburg_arm_dram_reset(true));
+	assert_int_equal(hw.pmcon2, 0xbf);
+	assert_false(wellsburg_arm_dram_reset(true));
+	assert_int_equal(hw.pmcon2, 0x3f);
+	assert_true(wellsburg_arm_dram_reset(true));
+	assert_false(wellsburg_arm_dram_reset(false));
+	assert_int_equal(hw.pmcon2, 0x3f);
+	assert_int_equal(hw.selector, SAVED_CF8);
+
+	reset_hw();
+	hw.dram_bit_locked = true;
+	assert_false(wellsburg_arm_dram_reset(true));
+	assert_int_equal(hw.pmcon2, 0);
+	assert_int_equal(hw.writes, 1);
+	hw.pmcon2 = UINT8_MAX;
+	assert_false(wellsburg_arm_dram_reset(true));
+	assert_int_equal(hw.writes, 1);
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
+		cmocka_unit_test(test_dram_clock_reset),
 		cmocka_unit_test(test_cold),
 		cmocka_unit_test(test_existing),
 		cmocka_unit_test(test_partial),

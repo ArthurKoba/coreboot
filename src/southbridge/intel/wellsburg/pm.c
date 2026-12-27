@@ -15,6 +15,8 @@
 #include "lpc.h"
 #include "pm.h"
 
+#define PMCON2_DRAM_INIT	(1 << 7)
+#define PMCON2_W1C		0x1f
 #define PMCON1_FIELD1	(1 << 11)
 #define PMBASE_RTE	1
 #define RCBA_PRSTS	0x3310
@@ -169,4 +171,30 @@ bool wellsburg_enable_sci(void)
 		cnt = read_pmbase32(PM1_CNT);
 	}
 	return (cnt & (SCI_EN | SLP_TYP | SLP_EN)) == SCI_EN;
+}
+
+/* C610/X99 PCH datasheet 12.9.1.2. DRAM_INIT survives PLTRST# until
+ * software clears it or RSMRST# is asserted. Only touch the low byte.
+ * Writing back the status bits would acknowledge unrelated events.
+ */
+bool wellsburg_arm_dram_reset(bool requested)
+{
+	const uint32_t saved = inl(PCI_IO_CONFIG_INDEX);
+	const uint8_t old = pci_io_read_config8(LPC_DEV, D31F0_GEN_PMCON_2);
+	const bool pending = old & PMCON2_DRAM_INIT;
+	bool armed = false;
+
+	if (old != UINT8_MAX && (pending || requested)) {
+		uint8_t value = old & ~(PMCON2_W1C | PMCON2_DRAM_INIT);
+
+		if (!pending)
+			value |= PMCON2_DRAM_INIT;
+		pci_io_write_config8(LPC_DEV, D31F0_GEN_PMCON_2, value);
+		if (!pending) {
+			uint8_t actual = pci_io_read_config8(LPC_DEV, D31F0_GEN_PMCON_2);
+			armed = actual != UINT8_MAX && (actual & PMCON2_DRAM_INIT);
+		}
+	}
+	outl(saved, PCI_IO_CONFIG_INDEX);
+	return armed;
 }
