@@ -50,6 +50,18 @@ static void iio_init(struct device *dev)
 	x86_setup_mtrrs_with_detect();
 	x86_mtrr_check();
 
+	/* Reset blocks PCH bus-master requests but still permits CPU access
+	 * to PCH registers. Release the DMI port once DRAM is ready. */
+	const struct device *dmi = pcidev_path_behind(dev->upstream, PCI_DEVFN(0, 0));
+	if (dmi && dmi->enabled && dmi->vendor == PCI_VID_INTEL &&
+	    dmi->device == (HSWEP_DMI_ID >> 16)) {
+		pci_and_config32(dmi, DMICTRL, ~DMICTRL_ABORT_INBOUND);
+		if (pci_read_config32(dmi, DMICTRL) & DMICTRL_ABORT_INBOUND)
+			printk(BIOS_ERR, "DMI still blocks inbound PCH requests\n");
+	} else {
+		printk(BIOS_ERR, "Haswell-EP DMI function unavailable at 00:00.0\n");
+	}
+
 	/* This BSP-only port does not run the common MP initialization path. */
 	setup_lapic_interrupts();
 }

@@ -25,9 +25,14 @@
 #define HSWEP_UBOX_BUS_ID	0x2f1f8086
 #define HSWEP_UBOX_NODE_ID	0x2f1e8086
 #define HSWEP_SAD_ID		0x2ffd8086
+#define HSWEP_DMI_ID		0x2f008086
 #define HSWEP_IIO_ID		0x2f288086
 #define HSWEP_IMC0_ID		0x2fa88086
 #define HSWEP_IMC1_ID		0x2f688086
+
+/* Xeon E5 v3 datasheet vol. 2, section 6.2.87, DMI2 mode. */
+#define DMICTRL			0x1a0
+#define DMICTRL_ABORT_INBOUND	(1u << 0)
 
 /* Xeon E5 v3 datasheet vol. 2 (330784-003), sections 4.1.1, 4.2.1, 6.6.18-19,
    6.6.33. */
