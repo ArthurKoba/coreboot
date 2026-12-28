@@ -52,6 +52,7 @@ enum hswep_early_diag_command {
 	HSWEP_DIAG_ECC_HOLD,
 	HSWEP_DIAG_ROW_MODE,
 	HSWEP_DIAG_ROW_TEST,
+	HSWEP_DIAG_ROW_SCAN,
 	HSWEP_DIAG_SOFT_PPR,
 	HSWEP_DIAG_CPU,
 	HSWEP_DIAG_CPU_STOCK,
@@ -84,7 +85,8 @@ bool hswep_parse_ddr_limit(const char *text, struct hswep_ddr_limit *limit);
 void hswep_early_diag_ecc_test(enum hswep_ecc_mode mode);
 bool hswep_test_ecc_scrub(enum hswep_ecc_mode mode);
 void hswep_early_diag_rows(struct hswep_trace_plan *trace);
-void hswep_early_diag_row(const char *args, bool repair);
+void hswep_early_diag_row_status(void);
+void hswep_early_diag_row(const char *args, enum hswep_early_diag_command command);
 void hswep_early_diag_step(struct hswep_trace_plan *trace, bool single_step);
 bool hswep_early_diag_spd_cached(unsigned int ch, unsigned int slot);
 bool hswep_early_diag_boot(void);

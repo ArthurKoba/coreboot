@@ -15,14 +15,49 @@
 #include "../sppr_native.h"
 static struct hswep_row_session row_session;
 
-void hswep_diag_save_rows(const struct hswep_rcven_config *training, const uint32_t mr[7])
+void hswep_early_diag_row_status(void)
 {
-	row_session.training = *training;
+	if (!hswep_early_diag_sppr_window_open())
+		return;
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+		const struct hswep_ddrio_feedback_config *d =
+			&row_session.training.channel[ch].ddrio;
+
+		if (!(row_session.training.channel_mask & BIT(ch)))
+			continue;
+		for (unsigned int rank = 0; rank < d->ranks; rank++) {
+			const struct hswep_ppr_caps *p = &row_session.caps[ch][rank];
+
+			printk(BIOS_INFO, "PPR CH%u rank=%u width=%u ecc=%u valid=%05x "
+			       "soft=%05x hard=%05x mpr=%u\n", ch, rank, d->x4 ? 4 : 8,
+			       d->ecc, p->valid, p->soft, p->hard, p->status);
+		}
+	}
+}
+
+bool hswep_diag_save_rows(const struct hswep_rcven_config *training, const uint32_t mr[7])
+{
+	row_session = (struct hswep_row_session){ .training = *training };
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+		if (!(training->channel_mask & (1u << ch)))
+			continue;
+		const struct hswep_ddrio_feedback_config *d = &training->channel[ch].ddrio;
+
+		if (d->ranks > ARRAY_SIZE(row_session.caps[ch]))
+			return false;
+		for (unsigned int rank = 0; rank < d->ranks; rank++) {
+			struct hswep_ppr_caps *p = &row_session.caps[ch][rank];
+			p->status = hswep_read_ppr_caps(training, ch, rank, mr, p);
+			if (p->status == MPR_UNSAFE)
+				return false;
+		}
+	}
 	/* Geometry expires on return. Row commands rebind each cached RCD. */
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
 		row_session.training.channel[ch].ddrio.rcd = NULL;
 	row_session.mr0 = mr[0];
 	row_session.mr4 = mr[4];
+	return true;
 }
 #endif
 
@@ -176,13 +211,16 @@ void hswep_early_diag_rows(struct hswep_trace_plan *trace)
 	early_stage = ok ? HSWEP_DIAG_ROWS : HSWEP_DIAG_FAILED;
 }
 
-void hswep_early_diag_row(const char *args, bool repair)
+void hswep_early_diag_row(const char *args, enum hswep_early_diag_command command)
 {
+	const bool repair = command == HSWEP_DIAG_SOFT_PPR;
+	const bool scan = command == HSWEP_DIAG_ROW_SCAN;
 	static const char *const names[] = {
 		[ROW_CLEAN] = "clean", [ROW_CANDIDATE] = "candidate", [ROW_UNSTABLE] = "unstable",
 		[ROW_MULTIPLE] = "multiple", [ROW_SHARED] = "adjacent", [ROW_UNSUPPORTED] = "unsupported",
 		[ROW_INVALID] = "invalid", [ROW_MISMATCH] = "mismatch", [ROW_VERIFIED] = "verified",
-		[ROW_FAILED] = "failed", [ROW_IO_ERROR] = "io-error", [ROW_UNSAFE] = "reset-required",
+		[ROW_FAILED] = "failed", [ROW_IO_ERROR] = "io-error",
+		[ROW_UNSAFE] = "reset-required", [ROW_OCCUPIED] = "occupied",
 	};
 	struct hswep_sppr_request request;
 	struct hswep_row_result result;
@@ -194,16 +232,31 @@ void hswep_early_diag_row(const char *args, bool repair)
 		printk(BIOS_INFO, "EARLY DIAG invalid row target or phase\n");
 		return;
 	}
-	enum hswep_row_status status = hswep_row_run(&row_session, hswep_spd_inventory(), &request,
-						      repair, &result);
+	enum hswep_row_status status;
+	unsigned int checked;
+
+	if (scan) {
+		status = hswep_row_scan(&row_session, hswep_spd_inventory(), &request,
+					&result, &checked);
+	} else {
+		status = hswep_row_run(&row_session, hswep_spd_inventory(), &request,
+				       repair, &result);
+		checked = result.checked;
+	}
 	if (status == ROW_UNSAFE) {
 		hswep_abort_memory();
 		early_stage = HSWEP_DIAG_FAILED;
 	}
+	if (scan) {
+		for (unsigned int i = 0; i < 4; i++)
+			target[8 - i] = "0123456789abcdef"[(request.address.row >> (4 * i)) & 15];
+	}
 	target[9] = '\0';
 	printk(BIOS_INFO, "ROW target=%s status=%s first=%05x repeat=%05x adjacent=%05x "
-	       "after=%05x soft=%u issued=%u\n", target, names[status], result.before,
-	       result.repeat, result.adjacent, result.after, result.supported, result.issued);
+	       "after=%05x soft=%u issued=%s checked=%u\n", target, names[status],
+	       result.before, result.repeat, result.adjacent, result.after, result.supported,
+	       result.issued == ROW_ISSUE_UNKNOWN ? "unknown" : result.issued ? "1" : "0",
+	       checked);
 }
 #endif
 

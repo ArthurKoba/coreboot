@@ -53,7 +53,8 @@ static void help(void)
 	if (CONFIG(HASWELL_EP_SPPR_LAB))
 		printk(BIOS_INFO, "EARLY DIAG Pcsrbbrrrrdd: read-only plan, no repair\n");
 	if (CONFIG(HASWELL_EP_SPPR_NATIVE))
-		printk(BIOS_INFO, "EARLY DIAG row-mode | row-test csrbbrrrr | sppr csrbbrrrrdd (destructive)\n");
+		printk(BIOS_INFO, "EARLY DIAG row-mode | row-test csrbbrrrr | row-scan "
+		       "csrbbrrrr | sppr csrbbrrrrdd (destructive)\n");
 	if (CONFIG(HASWELL_EP_SPPR_DRY_RUN))
 		printk(BIOS_INFO, "EARLY DIAG sppr-dry csrbbrrrrdd [0-2]: simulation only\n");
 	printk(BIOS_INFO, "EARLY DIAG spd-cached CS: read-only cached SPD, channel and slot\n");
@@ -75,7 +76,7 @@ static void status(const struct early_menu *menu)
 		       hswep_early_diag_stage_name(menu->attempted));
 	printk(BIOS_INFO, "\n");
 	if (CONFIG(HASWELL_EP_SPPR_NATIVE))
-		printk(BIOS_INFO, "EARLY DIAG sPPR=soft phase-window=%s\n",
+		printk(BIOS_INFO, "EARLY DIAG sPPR=soft phase-window=%s scan=64\n",
 		       hswep_early_diag_sppr_window_open() ? "trained/pre-normal" : "closed");
 	else if (CONFIG(HASWELL_EP_SPPR_LAB))
 		printk(BIOS_INFO, "EARLY DIAG sPPR=preview-only\n");
@@ -339,18 +340,22 @@ static void dispatch(struct early_menu *menu, enum hswep_early_diag_command comm
 		break;
 	case HSWEP_DIAG_STATUS:
 		status(menu);
+		if (CONFIG(HASWELL_EP_SPPR_NATIVE))
+			hswep_early_diag_row_status();
 		break;
 	case HSWEP_DIAG_ROW_MODE:
 	case HSWEP_DIAG_ROW_TEST:
+	case HSWEP_DIAG_ROW_SCAN:
 	case HSWEP_DIAG_SOFT_PPR:
 #if CONFIG(HASWELL_EP_SPPR_NATIVE)
 		if (command == HSWEP_DIAG_ROW_MODE) {
 			menu->attempted = HSWEP_DIAG_MEMORY;
 			hswep_early_diag_rows(menu->trace);
+			hswep_early_diag_row_status();
 		} else {
 			bool repair = command == HSWEP_DIAG_SOFT_PPR;
 
-			hswep_early_diag_row(menu->input.data + (repair ? 5 : 9), repair);
+			hswep_early_diag_row(menu->input.data + (repair ? 5 : 9), command);
 		}
 		status(menu);
 #else

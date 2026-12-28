@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <commonlib/helpers.h>
+#include <console/console.h>
 #include "raminit_internal.h"
 #include "sppr_native.h"
 
@@ -17,7 +18,9 @@ struct row_io {
 	unsigned int ch, rank;
 	struct hswep_ddrio_feedback_config ddrio;
 	uint32_t mr0, mr4, cke, mode, state, selector;
-	bool entered;
+	uint32_t nibbles;
+	bool entered, refresh_suspended;
+	unsigned int launches;
 };
 
 struct saved_reg {
@@ -41,7 +44,7 @@ static bool snapshot(struct row_io *io, struct saved_reg *regs)
 	unsigned int ch = io->ch;
 
 	if (read32(io->global + IMC_INIT_STATE) != (ACTIVE | IMC_REFRESH_ENABLE) ||
-	    read32(io->global + IMC_MCMTR) != (IMC_DDR4_TRAINING_MODE | IMC_ECC_ENABLE) ||
+	    read32(io->global + IMC_MCMTR) != training_mode(io->ddrio.ecc) ||
 	    (read32(io->ras + 0x200) & 5))
 		return false;
 	for (unsigned int i = 0; i < HSWEP_CHANNELS; i++)
@@ -78,8 +81,10 @@ static bool restore(struct row_io *io, const struct saved_reg *regs)
 
 	for (unsigned int i = REG_COUNT; i; i--)
 		ok &= imc_write_checked(regs[i - 1].addr, regs[i - 1].value);
-	ok &= reset_sampling(io->global, ACTIVE);
-	ok &= imc_write_checked(io->global + IMC_INIT_STATE, ACTIVE | IMC_REFRESH_ENABLE);
+	if (io->refresh_suspended) {
+		ok &= reset_sampling(io->global, ACTIVE);
+		ok &= imc_write_checked(io->global + IMC_INIT_STATE, ACTIVE | IMC_REFRESH_ENABLE);
+	}
 	return ok && !io->entered;
 }
 
@@ -90,7 +95,7 @@ static void update(volatile uint8_t *addr, uint32_t mask, uint32_t value)
 
 enum workload { WRITE_ROW, READ_ROW, SELECT_DEVICE, PRECHARGE };
 
-/* FFE31337, FFE30AFF, FFE34452. DDR4 monolithic x4 RDIMM, slot zero,
+/* FFE31337, FFE30AFF, FFE34452. DDR4 monolithic devices, slot zero,
  * one rank, 10 column bits. One shared start for exactly one channel.
  */
 static void configure(struct row_io *io, enum workload work)
@@ -103,9 +108,17 @@ static void configure(struct row_io *io, enum workload work)
 	uint32_t sequence = (work == READ_ROW ? 0 : 1u << 20) | length;
 	uint32_t control = (read32(r + CONTROL(ch)) & 0x6f) | 0x580 | (ca ? 1u << 19 : 0);
 
+	write32(c + 0x54c, 0);
+	write32(c + 0x550, 0);
+	write32(c + 0x554, io->ddrio.ecc ? 0 : 0xff);
 	update(c + 0x544, 0xff, 0);
-	update(c + 0x538, 0xff, 0xff);
-	update(c + 0x53c, 0xff, 0xff);
+	/* FFE3500E clears both overrides for normal data traffic.
+	 * Only the command and device-select sequences force all ranks.
+	 */
+	uint32_t override = ca || work == SELECT_DEVICE ? 0xff : 0;
+
+	update(c + 0x538, 0xff, override);
+	update(c + 0x53c, 0xff, override);
 	update(c + 0x540, 0x8000003f, 0);
 	write32(r + CONTROL(ch), control);
 	update(r + 0x310 + ch * 0x50, 0x00f0ffff, sequence);
@@ -185,7 +198,21 @@ static bool run(struct row_io *io, const struct hswep_sppr_fields *f,
 		}
 		write32(a + 0x524, select ? f->aux.xor_524 : 0);
 	}
-	return hswep_iosav_launch(io->ras, io->ch);
+	io->launches++;
+	if (hswep_iosav_launch(io->ras, io->ch))
+		return true;
+
+	static const char *const names[] = {
+		[WRITE_ROW] = "write", [READ_ROW] = "read",
+		[SELECT_DEVICE] = "select", [PRECHARGE] = "precharge",
+	};
+
+	printk(BIOS_ERR, "IOSAV %s CH%u rank=%u bg=%u bank=%u row=%04x data=%08x "
+	       "step=%u ctrl=%08x seq=%08x init=%08x\n", names[work], io->ch, io->rank,
+	       f->target.bank_group, f->target.bank, f->ras_468, pattern, io->launches,
+	       read32(io->ras + CONTROL(io->ch)), read32(io->ras + 0x310 + io->ch * 0x50),
+	       read32(io->global + IMC_INIT_STATE));
+	return false;
 }
 
 static bool compare(struct row_io *io, const struct hswep_sppr_fields *f,
@@ -207,7 +234,8 @@ static bool probe(struct row_io *io, const struct hswep_sppr_fields *f, uint32_t
 	if (!run(io, f, WRITE_ROW, UINT32_MAX) || !compare(io, f, UINT32_MAX, &ones) ||
 	    !run(io, f, WRITE_ROW, 0) || !compare(io, f, 0, &zero))
 		return false;
-	*mask = ones | zero;
+	io->nibbles = (ones | zero) & (io->ddrio.ecc ? 0x3ffff : 0xffff);
+	*mask = hswep_sppr_device_mask(io->nibbles, io->ddrio.x4 ? 4 : 8, io->ddrio.ecc);
 	return true;
 }
 
@@ -226,7 +254,12 @@ static bool program(struct row_io *io, const struct hswep_sppr_fields *f,
 	static const enum hswep_sppr_step keys[] = {
 		SPPR_GUARD_0, SPPR_GUARD_1, SPPR_GUARD_2, SPPR_GUARD_3,
 	};
-	if (!run(io, f, PRECHARGE, 0) ||
+	/* Keep refresh running for data comparisons. Only the repair sequence
+	 * requires exclusive command ownership from PRE through MR restore.
+	 */
+	io->refresh_suspended = true;
+	if (!imc_write_checked(io->global + IMC_INIT_STATE, ACTIVE) ||
+	    !run(io, f, PRECHARGE, 0) ||
 	    !imc_write_checked(io->csr + 0x704, io->state | (1u << 25)))
 		return false;
 	udelay(50);
@@ -239,9 +272,11 @@ static bool program(struct row_io *io, const struct hswep_sppr_fields *f,
 		if (!hswep_sppr_guard_key(keys[i], &guard) || !mrs(io, guard))
 			return false;
 	}
+	/* A timed-out select may already have reached the device. */
+	result->issued = ROW_ISSUE_UNKNOWN;
 	if (!run(io, f, SELECT_DEVICE, 0))
 		return false;
-	result->issued = true;
+	result->issued = ROW_ISSUED;
 	udelay(1);
 	if (!run(io, f, PRECHARGE, 0))
 		return false;
@@ -254,7 +289,12 @@ static bool program(struct row_io *io, const struct hswep_sppr_fields *f,
 		return false;
 	udelay(50);
 	io->entered = false;
-	return imc_write_checked(io->csr + 0x704, io->state);
+	if (!imc_write_checked(io->csr + 0x704, io->state) ||
+	    !imc_write_checked(io->csr + IOSAV_CH_RANK, io->cke) ||
+	    !imc_write_checked(io->global + IMC_INIT_STATE, ACTIVE | IMC_REFRESH_ENABLE))
+		return false;
+	io->refresh_suspended = false;
+	return true;
 }
 
 static bool same_row(const struct hswep_sppr_dimm_row *a, const struct hswep_sppr_dimm_row *b)
@@ -264,7 +304,7 @@ static bool same_row(const struct hswep_sppr_dimm_row *a, const struct hswep_spp
 }
 
 static enum hswep_row_status diagnose(struct row_io *io, const struct hswep_sppr_fields *f,
-	uint32_t requested, struct hswep_row_result *result)
+	uint32_t requested, uint32_t previous, struct hswep_row_result *result)
 {
 	struct hswep_sppr_fields other = *f;
 	uint32_t negative;
@@ -276,10 +316,17 @@ static enum hswep_row_status diagnose(struct row_io *io, const struct hswep_sppr
 	    (negative & 0xffff) != 0xffff)
 		return ROW_IO_ERROR;
 	other.ras_468 ^= 1;
-	if (!probe(io, f, &result->before) || !probe(io, &other, &result->adjacent) ||
-	    !probe(io, f, &result->repeat))
+	if (!probe(io, f, &result->before))
 		return ROW_IO_ERROR;
-	if (result->before != result->repeat)
+	uint32_t first = io->nibbles;
+
+	if (!probe(io, &other, &result->adjacent))
+		return ROW_IO_ERROR;
+	result->adjacent_nibbles = io->nibbles;
+	if (!probe(io, f, &result->repeat))
+		return ROW_IO_ERROR;
+	result->checked = true;
+	if (first != io->nibbles)
 		return ROW_UNSTABLE;
 	if (result->adjacent)
 		return ROW_SHARED;
@@ -289,7 +336,7 @@ static enum hswep_row_status diagnose(struct row_io *io, const struct hswep_sppr
 		return ROW_MULTIPLE;
 	if (!requested)
 		return ROW_CANDIDATE;
-	if (requested != result->before)
+	if (requested != result->before || previous != first)
 		return ROW_MISMATCH;
 	if (!program(io, f, result))
 		return ROW_IO_ERROR;
@@ -312,9 +359,11 @@ enum hswep_row_status hswep_row_run(struct hswep_row_session *session,
 	struct hswep_sppr_aux_words pattern;
 	struct saved_reg regs[REG_COUNT];
 
-	if (!session || !inventory || !request || !result)
+	if (!result)
 		return ROW_INVALID;
 	*result = (struct hswep_row_result){ 0 };
+	if (!session || !inventory || !request)
+		return ROW_INVALID;
 	const struct hswep_sppr_dimm_row *target = &request->address;
 	const unsigned int ch = target->channel;
 	const struct hswep_rcven_config *cfg = &session->training;
@@ -322,9 +371,8 @@ enum hswep_row_status hswep_row_run(struct hswep_row_session *session,
 
 	session->candidate = 0;
 	if (ch >= HSWEP_CHANNELS || !(cfg->channel_mask & (1u << ch)) || target->slot ||
-	    request->device >= HSWEP_SPPR_X4_GROUPS ||
 	    !mainboard_get_dimm_slots(inventory, slots) ||
-	    !hswep_sppr_encode_pattern(4, 1u << request->device, &pattern) ||
+	    !hswep_sppr_device_pattern(slots[ch][0].dimm, request->device, &pattern) ||
 	    !hswep_sppr_build_fields(slots, target, &pattern, &fields))
 		return ROW_INVALID;
 
@@ -333,22 +381,30 @@ enum hswep_row_status hswep_row_run(struct hswep_row_session *session,
 
 	if (!ep || ep->result != HSWEP_SMBUS_OK || !ep->valid || !ep->geometry_valid ||
 	    ep->decode_status != SPD_STATUS_OK || ep->timing_status != SPD_STATUS_OK ||
-	    !dimm->ecc_extension || dimm->bus_width != 11 ||
+	    dimm->bus_width != (dimm->ecc_extension ? 11 : 3) ||
+	    cfg->channel[ch].ddrio.ranks != dimm->ranks ||
+	    cfg->channel[ch].ddrio.ecc != dimm->ecc_extension ||
+	    cfg->channel[ch].ddrio.x4 != (dimm->sdram_width == 0) ||
 	    !(ep->geometry.rank_mask & (1u << target->dimm_rank)))
 		return ROW_INVALID;
-	result->supported = spd_ddr4_ppr_capability(ep->raw, sizeof(ep->raw)) ==
-			    SPD_DDR4_PPR_ADVERTISED_SOFT;
+	const struct hswep_ppr_caps *caps = &session->caps[ch][target->dimm_rank];
+	uint32_t *occupied = &session->occupied[ch][target->dimm_rank][target->bank_group];
+	uint32_t soft = caps->valid & caps->soft;
+
+	result->supported = soft & (1u << request->device);
 	if (repair && !result->supported)
 		return ROW_UNSUPPORTED;
 	if (repair && (prior != (1u << request->device) || !same_row(&session->tested, target)))
 		return ROW_MISMATCH;
+	if (repair && (*occupied & prior))
+		return ROW_OCCUPIED;
 
 	struct row_io io = {
 		.global = cfg->global, .ras = cfg->ras, .csr = cfg->channel[ch].csr,
 		.aux = cfg->channel[ch].aux, .ddrio = cfg->channel[ch].ddrio,
 		.ch = ch, .rank = target->dimm_rank, .mr0 = session->mr0, .mr4 = session->mr4,
 	};
-	io.ddrio.rcd = &dimm->rcd;
+	io.ddrio.rcd = dimm->rcd.valid ? &dimm->rcd : NULL;
 	io.ddrio.rank = io.rank;
 	if (!io.global || !io.ras || !io.csr || !io.aux ||
 	    (io.mr4 >> 20) != 4 || (io.mr4 & (0xfc000u | SOFT | HARD)) ||
@@ -357,14 +413,14 @@ enum hswep_row_status hswep_row_run(struct hswep_row_session *session,
 
 	enum hswep_row_status status = ROW_IO_ERROR;
 
-	if (imc_write_checked(io.global + IMC_INIT_STATE, ACTIVE)) {
-		bool isolated = true;
+	bool isolated = true;
 
-		for (unsigned int i = 0; i < HSWEP_CHANNELS; i++)
-			isolated &= imc_write_checked(io.ras + CONTROL(i), 0);
-		if (isolated)
-			status = diagnose(&io, &fields, repair ? prior : 0, result);
-	}
+	for (unsigned int i = 0; i < HSWEP_CHANNELS; i++)
+		isolated &= imc_write_checked(io.ras + CONTROL(i), 0);
+	if (isolated)
+		status = diagnose(&io, &fields, repair ? prior : 0, session->nibbles, result);
+	if (result->issued != ROW_NOT_ISSUED)
+		*occupied |= prior;
 	if (io.entered && rcven_quiesce(io.ras)) {
 		/* Best-effort soft exit after an uncertain command. Require
 		 * retraining rather than continuing boot with unknown state.
@@ -374,9 +430,54 @@ enum hswep_row_status hswep_row_run(struct hswep_row_session *session,
 	}
 	if (!restore(&io, regs))
 		return ROW_UNSAFE;
+	if (!repair)
+		result->supported = result->before && !(result->before & ~soft);
+	if (status == ROW_CANDIDATE && (*occupied & result->before))
+		return ROW_OCCUPIED;
 	if (status == ROW_CANDIDATE) {
 		session->tested = *target;
+		session->nibbles = io.nibbles;
 		session->candidate = result->before;
 	}
 	return status;
+}
+
+/* Return the exact address of the first failure or the last completed row.
+ * A clean even row may expose a fault on its odd peer. Require the peer's
+ * direct test to reproduce the original nibbles before accepting a candidate.
+ */
+enum hswep_row_status hswep_row_scan(struct hswep_row_session *session,
+	const struct hswep_spd_inventory *inventory, struct hswep_sppr_request *request,
+	struct hswep_row_result *result, unsigned int *checked)
+{
+	uint32_t peer = 0;
+
+	if (!session || !request || !result || !checked)
+		return ROW_INVALID;
+	*checked = 0;
+	session->candidate = 0;
+	*result = (struct hswep_row_result){ 0 };
+	const uint32_t first = request->address.row;
+
+	if (first % HSWEP_ROW_BLOCK_SIZE)
+		return ROW_INVALID;
+	while (*checked < HSWEP_ROW_BLOCK_SIZE) {
+		request->address.row = first + *checked;
+		enum hswep_row_status status =
+			hswep_row_run(session, inventory, request, false, result);
+
+		if (!result->checked)
+			return status;
+		(*checked)++;
+		if (peer && (status == ROW_CLEAN ||
+			     (status == ROW_CANDIDATE && session->nibbles != peer))) {
+			session->candidate = 0;
+			return ROW_UNSTABLE;
+		}
+		if (status == ROW_SHARED && !result->before && (*checked & 1))
+			peer = result->adjacent_nibbles;
+		else if (status != ROW_CLEAN)
+			return status;
+	}
+	return ROW_CLEAN;
 }

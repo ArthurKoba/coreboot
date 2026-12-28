@@ -70,8 +70,9 @@ config HASWELL_EP_SPPR_NATIVE
 	default n
 	help
 	  Add an explicit row-mode stop after training in CAR. Tests overwrite
-	  DRAM. Soft PPR requires a matching reproducible x4 device failure.
-	  For laboratory use only. No hard PPR or SPD programming.
+	  DRAM on supported x4 ECC RDIMMs and x8 non-ECC UDIMMs.
+	  Soft PPR requires a reproducible single-device failure and
+	  a matching MPR capability. No hard PPR or SPD programming.
 
 config HASWELL_EP_SPPR_DRY_RUN
 	bool "Enable synthetic sPPR lifecycle simulation in the early diagnostics menu"

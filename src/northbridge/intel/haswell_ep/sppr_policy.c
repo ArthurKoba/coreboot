@@ -48,7 +48,7 @@ static unsigned int evidence_blockers(const struct hswep_spd_inventory *inv,
 	    !same_request(request, &evidence->target) ||
 	    memcmp(evidence->spd, ep->raw, sizeof(ep->raw)))
 		return HSWEP_SPPR_PLAN_DIE_UNVERIFIED | HSWEP_SPPR_PLAN_ACT_UNVERIFIED |
-			HSWEP_SPPR_PLAN_ECC_DQ_UNVERIFIED;
+			(ep->dimm.ecc_extension ? HSWEP_SPPR_PLAN_ECC_DQ_UNVERIFIED : 0);
 
 	unsigned int blockers = 0;
 
@@ -56,7 +56,7 @@ static unsigned int evidence_blockers(const struct hswep_spd_inventory *inv,
 		blockers |= HSWEP_SPPR_PLAN_DIE_UNVERIFIED;
 	if (!evidence->single_act_verified)
 		blockers |= HSWEP_SPPR_PLAN_ACT_UNVERIFIED;
-	if (!evidence->ecc_dq_verified)
+	if (ep->dimm.ecc_extension && !evidence->ecc_dq_verified)
 		blockers |= HSWEP_SPPR_PLAN_ECC_DQ_UNVERIFIED;
 	return blockers;
 }
@@ -78,7 +78,8 @@ static unsigned int check_dimm(const struct hswep_spd_endpoint *ep)
 		break;
 	}
 
-	if (!ep->geometry_valid || ep->dimm.bus_width != 11 || !ep->dimm.ecc_extension)
+	if (!ep->geometry_valid || ep->dimm.bus_width != (ep->dimm.ecc_extension ? 11 : 3) ||
+	    (ep->dimm.dimm_type == SPD_DDR4_DIMM_TYPE_RDIMM && !ep->dimm.ecc_extension))
 		return HSWEP_SPPR_PLAN_DIMM_UNSUPPORTED;
 	return 0;
 }
@@ -111,8 +112,9 @@ unsigned int hswep_sppr_plan_fields(const struct hswep_spd_inventory *inventory,
 		return blockers;
 	if (!target_fits(&request->address, ep))
 		return HSWEP_SPPR_PLAN_TARGET_INVALID;
-	if (!hswep_sppr_encode_pattern(4, 1u << request->device, &pattern) ||
-	    !hswep_sppr_build_fields(slots, &request->address, &pattern, fields))
+	if (!hswep_sppr_device_pattern(slot->dimm, request->device, &pattern))
+		return HSWEP_SPPR_PLAN_TARGET_INVALID;
+	if (!hswep_sppr_build_fields(slots, &request->address, &pattern, fields))
 		return HSWEP_SPPR_PLAN_DIMM_UNSUPPORTED;
 	return evidence_blockers(inventory, ep, request, evidence);
 }
@@ -151,21 +153,23 @@ static bool claim_pin(struct hswep_sppr_dq_beat *mask, unsigned int pin)
 }
 
 static bool collect_dq_map(const struct hswep_sppr_dq_map *map, unsigned int device,
+			   const struct dimm_attr_ddr4_st *dimm,
 			   struct hswep_sppr_dq_beat *selected)
 {
 	struct hswep_sppr_dq_beat seen = { 0 };
 
-	for (unsigned int group = 0; group < HSWEP_SPPR_X4_GROUPS; group++) {
+	const unsigned int groups = dimm->ecc_extension ? HSWEP_SPPR_X4_GROUPS : 16;
+	for (unsigned int group = 0; group < groups; group++) {
 		for (unsigned int i = 0; i < HSWEP_SPPR_DQ_PER_GROUP; i++) {
 			unsigned int pin = map->pin[group][i];
 
 			if (!claim_pin(&seen, pin))
 				return false;
-			if (group == device && !claim_pin(selected, pin))
+			if ((group >> dimm->sdram_width) == device && !claim_pin(selected, pin))
 				return false;
 		}
 	}
-	return seen.data == UINT64_MAX && seen.ecc == UINT8_MAX;
+	return seen.data == UINT64_MAX && seen.ecc == (dimm->ecc_extension ? UINT8_MAX : 0);
 }
 
 static bool has_dq_proof(const struct hswep_spd_inventory *inventory,
@@ -186,9 +190,16 @@ enum hswep_sppr_dq_status hswep_sppr_select_dq(const struct hswep_spd_inventory 
 
 	if (!out || !has_dq_proof(inventory, request, evidence, map, live_training_epoch))
 		return HSWEP_SPPR_DQ_NO_PROOF;
-	if (covered.data != UINT64_MAX || covered.ecc != UINT8_MAX)
+	struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL];
+
+	if (!mainboard_get_dimm_slots(inventory, slots))
+		return HSWEP_SPPR_DQ_NO_PROOF;
+	const struct dimm_attr_ddr4_st *dimm =
+		slots[request->address.channel][request->address.slot].dimm;
+
+	if (covered.data != UINT64_MAX || (dimm->ecc_extension && covered.ecc != UINT8_MAX))
 		return HSWEP_SPPR_DQ_PARTIAL_BACKEND;
-	if (!collect_dq_map(map, request->device, &low))
+	if (!collect_dq_map(map, request->device, dimm, &low))
 		return HSWEP_SPPR_DQ_BAD_MAP;
 	*out = (struct hswep_sppr_dq_beat) { .data = ~low.data, .ecc = (uint8_t)~low.ecc };
 	return HSWEP_SPPR_DQ_OK;

@@ -6,7 +6,7 @@
 #include "../romstage.h"
 
 bool hswep_diag_prepare(struct hswep_trace_plan **trace);
-void hswep_diag_save_rows(const struct hswep_rcven_config *training, const uint32_t mr[7]);
+bool hswep_diag_save_rows(const struct hswep_rcven_config *training, const uint32_t mr[7]);
 const struct hswep_spd_endpoint *hswep_diag_slot(unsigned int ch, unsigned int slot,
 						unsigned int *segment, unsigned int *address);
 

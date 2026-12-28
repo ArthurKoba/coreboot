@@ -56,6 +56,8 @@ static void test_commands(void **state)
 	assert_int_equal(command, HSWEP_DIAG_ROW_MODE);
 	assert_int_equal(feed(&line, "row-test 30121c123\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_ROW_TEST);
+	assert_int_equal(feed(&line, "row-scan 300007fc0\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_ROW_SCAN);
 	assert_int_equal(feed(&line, "sppr 30121c12311\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_SOFT_PPR);
 	assert_int_equal(feed(&line, "sppr 30121c123\n", &command), 1);

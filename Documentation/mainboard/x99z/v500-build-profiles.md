@@ -41,9 +41,11 @@ the initialization attempt. The monitor provides the framed SPD service.
 The early menu only reads the inventory already collected during this boot.
 See [early diagnostics](v500-early-diagnostic.md) for phase requirements.
 
-The current native boot path targets CPUID 306F2 and dual-rank x4 DDR4 ECC
-RDIMMs. Single-rank x8 diagnostics do not implement write training. When the
-PCU accepts a different ratio, romstage calls coreboot's board reset once.
+The native boot path targets CPUID 306F2 and trains both reads and writes
+on dual-rank x4 DDR4 ECC RDIMMs and single-rank x8 non-ECC DDR4 UDIMMs.
+The board uses slot 0 on CH1 and CH3. Higher UDIMM rates require an
+explicit request in the lab menu and compatible CPU and SPD limits.
+When the PCU accepts a different ratio, romstage resets the board once.
 Wellsburg GEN_PMCON_2 bit 7 records the pending clock change across PLTRST#.
 The next initialization recomputes the ratio from SPD and consumes the marker.
 A second mismatch stops training. A matching ratio requires no reset.

@@ -185,7 +185,7 @@ static void test_unqualified_population(void **state)
 	dimm.row_bits = 17;
 	assert_unchanged_on_failure(other, &row);
 	dimm = rdimm;
-	dimm.sdram_width = 1; /* x8 */
+	dimm.sdram_width = 2; /* x16 */
 	assert_unchanged_on_failure(other, &row);
 	dimm = rdimm;
 	dimm.rcd.valid = false;
@@ -194,9 +194,39 @@ static void test_unqualified_population(void **state)
 	assert_unchanged_on_failure(other, &row);
 }
 
+static void test_unbuffered_x8(void **state)
+{
+	struct dimm_attr_ddr4_st dimm = rdimm;
+	struct hswep_dimm_slot other[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL] = {
+		[3][1] = { .state = HSWEP_SLOT_POPULATED, .dimm = &dimm },
+	};
+	struct hswep_sppr_dimm_row target = row;
+	struct hswep_sppr_fields fields;
+	struct hswep_sppr_aux_words pattern;
+
+	dimm.dimm_type = SPD_DDR4_DIMM_TYPE_UDIMM;
+	dimm.rcd = (struct ddr4_rcd){ 0 };
+	dimm.sdram_width = 1;
+	dimm.row_bits = 15;
+	target.row = 0x8000;
+	assert_unchanged_on_failure(other, &target);
+	target.row--;
+	assert_true(hswep_sppr_build_fields(other, &target, &aux, &fields));
+	assert_false(fields.a15);
+	assert_false(hswep_sppr_device_pattern(&dimm, 8, &pattern));
+	assert_true(hswep_sppr_device_pattern(&dimm, 7, &pattern));
+	assert_int_equal(pattern.word_554, 0x00ffffff);
+	assert_true(hswep_sppr_device_pattern(&dimm, 0, &pattern));
+	assert_int_equal(pattern.xor_524, 0);
+	assert_int_equal(hswep_sppr_device_mask(0x3c003, 8, false), 0x81);
+	assert_int_equal(hswep_sppr_device_mask(0x3c003, 8, true), 0x181);
+	assert_int_equal(hswep_sppr_device_mask(0x20001, 4, true), 0x20001);
+}
+
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
+		cmocka_unit_test(test_unbuffered_x8),
 		cmocka_unit_test(test_a14_a15),
 		cmocka_unit_test(test_rank_and_reported_mirroring),
 		cmocka_unit_test(test_independent_aux_words),

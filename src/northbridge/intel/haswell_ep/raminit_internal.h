@@ -47,6 +47,49 @@ static inline bool hswep_tx_rate_supported(unsigned int mts)
 #define HSWEP_TC_REFRESH 0x214
 #define HSWEP_TC_BANK_GROUP 0x2a0
 
+/* MPR0[7:6] = hard/soft, [5] = MR2.A11, [4:3] = temperature,
+ * [2] = MR2.A12, [1:0] = MR2.A10:A9, in serial burst order.
+ */
+static inline uint8_t hswep_mpr0_pattern(uint32_t mr2, unsigned int variable)
+{
+	return (variable & 3) | ((variable & 12) << 1) |
+		((mr2 >> 9) & 4) | ((mr2 >> 7) & 0x20) |
+		((mr2 >> 4) & 0x40) | ((mr2 >> 2) & 0x80);
+}
+
+/* A missed or ambiguous match cannot qualify a device. Both nibbles
+ * of an x8 part must agree on the same complete burst.
+ */
+static inline void hswep_decode_mpr0(const uint32_t errors[16], unsigned int nibbles,
+				     bool x4, struct hswep_ppr_caps *caps)
+{
+	const unsigned int step = x4 ? 1 : 2;
+	const unsigned int mask = (1u << step) - 1;
+
+	*caps = (struct hswep_ppr_caps){ 0 };
+	for (unsigned int n = 0; n < nibbles; n += step) {
+		uint32_t bit = 1u << (n / step);
+		int match = -1;
+
+		for (unsigned int i = 0; i < 16; i++) {
+			if ((errors[i] >> n) & mask)
+				continue;
+			if (match >= 0) {
+				match = -1;
+				break;
+			}
+			match = i;
+		}
+		if (match < 0)
+			continue;
+		caps->valid |= bit;
+		if (match & 2)
+			caps->soft |= bit;
+		if (match & 1)
+			caps->hard |= bit;
+	}
+}
+
 static inline uint32_t training_mode(bool ecc)
 {
 	return IMC_DDR4_TRAINING_MODE | (ecc ? IMC_ECC_ENABLE : 0);

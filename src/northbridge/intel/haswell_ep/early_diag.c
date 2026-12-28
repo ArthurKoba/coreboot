@@ -187,6 +187,8 @@ static enum hswep_early_diag_command parse_command(const char *text)
 	struct hswep_ddr_limit limit;
 	if (hswep_parse_ddr_limit(text, &limit))
 		return HSWEP_DIAG_DDR_LIMIT;
+	if (!strncmp(text, "row-scan ", 9) && strlen(text) == 18)
+		return HSWEP_DIAG_ROW_SCAN;
 	if (!strncmp(text, "row-test ", 9) && strlen(text) == 18)
 		return HSWEP_DIAG_ROW_TEST;
 	if (!strncmp(text, "sppr ", 5) && strlen(text) == 16)

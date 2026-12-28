@@ -82,28 +82,44 @@ arbitrary port or MMIO access, UART mode changes, SPD writes or hard PPR.
 `Pcsrbbrrrrdd` is a read-only preview using the cached SPD inventory.
 `sppr-dry` is a synthetic transaction. Both remain independent of live
 commands. The separate default-off `HASWELL_EP_SPPR_NATIVE` option adds the
-following destructive path for a single-controller DDR4 ECC RDIMM x4
-profile with 16 row bits, 10 column bits and one or two ranks in slot 0.
+following destructive path for the trained single-controller DDR4 profiles.
+Slot 0 on CH1 or CH3 can use a 1Rx8 non-ECC UDIMM or a 2Rx4 ECC RDIMM.
+Row commands support 14 to 16 row bits and 10 column bits. The row limit
+follows the decoded geometry. For example, a 15-bit row address must be
+below 8000 hex.
 
 1. From `memory-pending` use `row-mode` instead of `step`. The firmware
    trains DRAM and stops at `rows-ready`, before NORMAL, MRC_DONE and CBMEM.
-   Refresh stays enabled while waiting for input. The ordinary boot path
-   never enters this mode.
+   The global refresh enable stays set during row comparisons and while
+   waiting for input. The ordinary boot path never enters this mode.
+   The monitor reads serial MPR0 on page 2 and caches the result per rank.
+   `status` repeats the report. Each bit in `valid` marks a device with a
+   unique pattern match. Both nibbles of an x8 device must agree. The
+   `soft` and `hard` masks report the support bits on those devices.
+   The SPD preview alone cannot establish a live device's capabilities.
 2. `row-test 30121c123` tests CH3, slot 0, rank 1, BG2, BA1, row C123.
    All fields are hexadecimal. This overwrites the selected row and
    the logical row with A0 toggled. It first checks an intentional mismatch,
    then compares ones and zeros on the target, neighbor and target again.
-   `first`, `repeat`, `adjacent` and `after` are x4 device masks. Bits
-   16 and 17 cover ECC. An error on the other row excludes a single-row
-   conclusion. A clear neighbor alone cannot exclude every bus fault.
+   `first`, `repeat`, `adjacent` and `after` are logical device masks.
+   On 2Rx4, bits 16 and 17 cover ECC. On 1Rx8, bits 0 through 7 cover
+   data. A clear neighbor alone cannot exclude every bus fault.
+   `row-scan 300000100` tests an aligned block of 64 rows starting at
+   row 0100 on CH3, rank 0, BG0, BA0. It stops on the first failure.
+   If only the odd peer fails, the monitor tests that row directly and
+   checks the original nibble mask before accepting a candidate.
+   The report identifies the last target and counts completed checks.
 3. Only for `status=candidate first=20000 repeat=20000 adjacent=00000 soft=1`
    on this example, `sppr 30121c12311` selects device 17 (hex 11).
    The command consumes the previous candidate and repeats the checks.
    Only a matching single-device result can enter MR4.A5. There is no
    MR4.A13 entry path. The soft operation uses the programmed MR4 baseline
-   and the board's registered-DIMM command encoder. The result `verified`
-   requires two passing target tests and a clean neighbor after exit.
-   This observes the comparison result, not the physical spare assignment.
+   and applies registered-DIMM command encoding only to an RDIMM.
+   The result `verified` requires two passing target tests and a clean
+   neighbor after exit. It cannot prove the physical spare assignment.
+   The monitor reserves the device's bank group until reset after a
+   select attempt to avoid replacing an earlier temporary repair.
+   `issued=unknown` means the select may have reached the device.
 4. `step` performs NORMAL handoff and the CPU map test. `continue` finishes
    all remaining stages. An uncertain mode exit or failed restore requires
    reset. No diagnostic command executes from the tested DRAM.

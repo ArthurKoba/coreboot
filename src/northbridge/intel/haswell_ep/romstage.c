@@ -933,17 +933,16 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 		if (CONFIG(HASWELL_EP_DDR4_2400_RESEARCH_DIAGNOSTICS))
 			hswep_diag_ddr_trained((void *)HSWEP_ECAM_FN(bus, 30, 1),
 						&caps, uncore.lo, rdimm);
+		if (target == HSWEP_ROWS && (!CONFIG(HASWELL_EP_SPPR_NATIVE) ||
+		    (caps.capid6 & BIT(29)) || !hswep_diag_save_rows(&training, mr))) {
+			hswep_abort_memory();
+			return false;
+		}
 		map_state = MAP_READY;
 		printk(BIOS_INFO, "IMC DRAM map ready low=%u top=%u MiB\n",
 		       memory_map.low_mib, memory_map.top_mib);
-		if (target == HSWEP_IOSAV)
+		if (target == HSWEP_IOSAV || target == HSWEP_ROWS)
 			return true;
-		if (CONFIG(HASWELL_EP_SPPR_NATIVE) && target == HSWEP_ROWS) {
-			if (!rdimm || !plan.ecc || (caps.capid6 & (1u << 29)))
-				return false;
-			hswep_diag_save_rows(&training, mr);
-			return true;
-		}
 		if (!CONFIG(HASWELL_EP_DIAGNOSTICS) || !training_debug_armed())
 			return hswep_finish_memory();
 		printk(BIOS_INFO, "IMC debug hold before NORMAL\n");

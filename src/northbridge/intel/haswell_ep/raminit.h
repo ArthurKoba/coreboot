@@ -248,6 +248,15 @@ enum mpr_status { MPR_INCOMPLETE, MPR_COMPLETE, MPR_UNSAFE, MPR_MISSED };
 enum mpr_status hswep_mpr_measure(const struct hswep_rcven_config *cfg, unsigned int ch,
 	unsigned int rank, uint32_t mr3, uint8_t expected, struct mpr_measurement *out);
 
+/* One bit per DRAM device. Only uniquely matched serial MPR0 values count. */
+struct hswep_ppr_caps {
+	uint32_t valid, soft, hard;
+	enum mpr_status status;
+};
+
+enum mpr_status hswep_read_ppr_caps(const struct hswep_rcven_config *cfg, unsigned int ch,
+	unsigned int rank, const uint32_t mr[7], struct hswep_ppr_caps *caps);
+
 struct hswep_mpr_result {
 	uint32_t valid, errors;
 	uint8_t center[2 * HSWEP_MAX_LANES];

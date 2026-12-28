@@ -21,7 +21,7 @@ enum hswep_sppr_plan_blocker {
 
 struct hswep_sppr_request {
 	struct hswep_sppr_dimm_row address;
-	unsigned int device; /* Logical x4 group, not a physical DQ number. */
+	unsigned int device; /* Logical device group, not a physical DQ number. */
 };
 
 /*
@@ -78,7 +78,7 @@ enum hswep_sppr_dq_status {
 	HSWEP_SPPR_DQ_PARTIAL_BACKEND,
 };
 
-/* Pattern for each of the 8 sPPR WRITE beats: selected x4 low, all else high.
+/* Pattern for each of the 8 sPPR WRITE beats: selected device low, all else high.
  * covered names independently controllable on-wire pins after controller data
  * transformations; ordinary ECC generation is not direct control.
  * This only composes a pattern; ACT and command execution are separate gates.

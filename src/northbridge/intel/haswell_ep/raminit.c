@@ -3139,12 +3139,47 @@ static bool mpr_scan(struct rcven_training *t, unsigned int ch, unsigned int ran
 	return true;
 }
 
+/* DDR4 MPR page 2, location 0 is read-only. Unlike training page 0,
+ * never issue an MPR write here. Serial readout returns A7 first on all
+ * DQs. IOSAV consumes bit 0 first. MR2 fixes RTT_WR and write CRC, leaving
+ * four unknown bits (temperature, sPPR and hPPR). Compare all 16 possible
+ * bursts at the trained delay and require a unique match per device.
+ */
+static bool mpr_capabilities(struct rcven_training *t, unsigned int ch, unsigned int rank,
+			    uint32_t mr3, uint32_t mr2, struct hswep_ppr_caps *caps)
+{
+	struct rcven_channel *c = &t->channel[ch];
+	uint32_t errors[16];
+
+	c->ddrio.rank = rank;
+	c->mpr_mask |= 1u << rank;
+	if (!iosav_mrs(t->ras, c->csr, ch, &c->ddrio, mr3 | 6u))
+		return false;
+	udelay(1);
+	if (!iosav_arm_rank(t, ch, rank, 0x01088580))
+		return false;
+	for (unsigned int i = 0; i < ARRAY_SIZE(errors); i++) {
+		uint8_t pattern = hswep_mpr0_pattern(mr2, i);
+
+		if (!load_iosav_pattern(c->aux, pattern, 1) ||
+		    !mpr_compare(t, c, rank, NULL, &errors[i]))
+			return false;
+	}
+	hswep_decode_mpr0(errors, ddrio_nibbles(&c->ddrio), c->ddrio.x4, caps);
+	return true;
+}
+
+struct ppr_read {
+	uint32_t mr2;
+	struct hswep_ppr_caps *caps;
+};
+
 static enum mpr_status run_read_mpr(const struct hswep_rcven_config *cfg, unsigned int ch,
 	unsigned int rank, uint32_t mr3, uint8_t expected, struct mpr_measurement *out,
-	struct hswep_mpr_result *result)
+	struct hswep_mpr_result *result, const struct ppr_read *ppr)
 {
 	const uint32_t normal = IMC_PHY_ACTIVE | IMC_DIMM_RESET_N | IMC_REFRESH_ENABLE;
-	if (!cfg || !out || ch >= HSWEP_CHANNELS || !(cfg->channel_mask & (1u << ch)) ||
+	if (!cfg || (!out && !ppr) || ch >= HSWEP_CHANNELS || !(cfg->channel_mask & (1u << ch)) ||
 	    !cfg->global || !cfg->ras || (mr3 >> 20) != 3 || (mr3 & 4))
 		return MPR_INCOMPLETE;
 	struct rcven_training t = { .global = cfg->global, .ras = cfg->ras, .mask = 1u << ch };
@@ -3158,12 +3193,18 @@ static enum mpr_status run_read_mpr(const struct hswep_rcven_config *cfg, unsign
 			return MPR_INCOMPLETE;
 	}
 	struct rcven_channel *c = &t.channel[ch];
-	out->samples = 0;
+	if (out)
+		out->samples = 0;
 	if (!imc_write_checked(t.global + IMC_INIT_STATE, normal & ~IMC_REFRESH_ENABLE))
 		return imc_write_checked(t.global + IMC_INIT_STATE, normal) ?
 			MPR_INCOMPLETE : MPR_UNSAFE;
-	bool ok = rcven_enter_mpr(&t, ch, rank, mr3) &&
-		  mpr_scan(&t, ch, rank, expected, out);
+	bool ok;
+
+	if (CONFIG(HASWELL_EP_SPPR_NATIVE) && ppr)
+		ok = mpr_capabilities(&t, ch, rank, mr3, ppr->mr2, ppr->caps);
+	else
+		ok = rcven_enter_mpr(&t, ch, rank, mr3) &&
+		     mpr_scan(&t, ch, rank, expected, out);
 	enum mpr_status status = ok ? MPR_COMPLETE : MPR_INCOMPLETE;
 	if (ok && result) {
 		if (!mpr_centers(out, 2 * ddrio_lanes(&c->ddrio), cfg->read_dqs_offset, result))
@@ -3190,7 +3231,7 @@ static enum mpr_status run_read_mpr(const struct hswep_rcven_config *cfg, unsign
 enum mpr_status hswep_mpr_measure(const struct hswep_rcven_config *cfg, unsigned int ch,
 	unsigned int rank, uint32_t mr3, uint8_t expected, struct mpr_measurement *out)
 {
-	return run_read_mpr(cfg, ch, rank, mr3, expected, out, NULL);
+	return run_read_mpr(cfg, ch, rank, mr3, expected, out, NULL, NULL);
 }
 
 enum mpr_status hswep_train_read_mpr(const struct hswep_rcven_config *cfg, unsigned int ch,
@@ -3200,8 +3241,24 @@ enum mpr_status hswep_train_read_mpr(const struct hswep_rcven_config *cfg, unsig
 	if (!result)
 		return MPR_INCOMPLETE;
 	*result = (struct hswep_mpr_result){ 0 };
-	return run_read_mpr(cfg, ch, rank, mr3, 0xa5, &scan, result);
+	return run_read_mpr(cfg, ch, rank, mr3, 0xa5, &scan, result, NULL);
 }
+
+#if CONFIG(HASWELL_EP_SPPR_NATIVE)
+enum mpr_status hswep_read_ppr_caps(const struct hswep_rcven_config *cfg, unsigned int ch,
+	unsigned int rank, const uint32_t mr[7], struct hswep_ppr_caps *caps)
+{
+	if (!caps || !mr || (mr[2] >> 20) != 2 || (mr[3] & 0x1807))
+		return MPR_INCOMPLETE;
+	*caps = (struct hswep_ppr_caps){ 0 };
+	const struct ppr_read ppr = { .mr2 = mr[2], .caps = caps };
+	enum mpr_status status = run_read_mpr(cfg, ch, rank, mr[3], 0, NULL, NULL, &ppr);
+
+	if (status != MPR_COMPLETE)
+		*caps = (struct hswep_ppr_caps){ 0 };
+	return status;
+}
+#endif
 
 /* B7:01. Each byte has two TxDQS registers at +240/+340. An x8
  * device shares one strobe, while two x4 devices train independently.

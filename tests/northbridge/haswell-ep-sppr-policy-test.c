@@ -103,6 +103,27 @@ static void test_capability_distinguishes_unknown_and_unsupported(void **state)
 			 HSWEP_SPPR_PLAN_DIMM_UNSUPPORTED);
 }
 
+static void test_non_ecc_udimm(void **state)
+{
+	struct hswep_spd_endpoint *ep = fixture(0x11, 0x60, false);
+	struct hswep_sppr_evidence evidence = complete_evidence();
+
+	ep->raw[3] = SPD_DDR4_DIMM_TYPE_UDIMM;
+	ep->raw[5] = 0x19;
+	ep->raw[12] = 1;
+	set_crc(ep->raw);
+	memcpy(observed_spd, ep->raw, sizeof(observed_spd));
+	assert_int_equal(spd_decode_ddr4(&ep->dimm, ep->raw), SPD_STATUS_OK);
+	ep->geometry.rank_mask = 1;
+	evidence.target.address.dimm_rank = 0;
+	evidence.target.address.row = 0x4123;
+	evidence.target.device = 7;
+	evidence.ecc_dq_verified = false;
+	assert_int_equal(hswep_sppr_plan_blockers(&inventory, &evidence.target, NULL),
+			 HSWEP_SPPR_PLAN_DIE_UNVERIFIED | HSWEP_SPPR_PLAN_ACT_UNVERIFIED);
+	assert_int_equal(hswep_sppr_plan_blockers(&inventory, &evidence.target, &evidence), 0);
+}
+
 static void test_unresolved_board_mapping(void **state)
 {
 	fixture(0x11, 0x60, true);
@@ -266,6 +287,7 @@ int main(void)
 		cmocka_unit_test(test_declared_soft_does_not_prove_transport),
 		cmocka_unit_test(test_capability_distinguishes_unknown_and_unsupported),
 		cmocka_unit_test(test_unresolved_board_mapping),
+		cmocka_unit_test(test_non_ecc_udimm),
 		cmocka_unit_test(test_invalid_target),
 		cmocka_unit_test(test_act_and_ecc_dq_are_independent),
 		cmocka_unit_test(test_evidence_is_tied_to_snapshot_and_exact_target),

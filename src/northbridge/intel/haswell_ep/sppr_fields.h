@@ -38,7 +38,12 @@ struct hswep_sppr_fields {
 	bool rcd_mirroring_reported;
 };
 
-/* Build logical fields for the 16-bit row x4 DDR4 RDIMM profile only.
+/* Comparator status has one bit per nibble, even on x8 devices. */
+uint32_t hswep_sppr_device_mask(uint32_t nibbles, unsigned int width, bool ecc);
+bool hswep_sppr_device_pattern(const struct dimm_attr_ddr4_st *dimm, unsigned int device,
+			       struct hswep_sppr_aux_words *pattern);
+
+/* Build logical fields for a trained DDR4 x4 or x8 rank.
  * No controller access, CA transformation, capability check or repair.
  * dimm_rank_mask is local to the DIMM, not a controller CS mask.
  * Output is unchanged on failure.
