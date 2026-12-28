@@ -127,6 +127,8 @@ bool wellsburg_init_pm(void)
 
 	/* The second TCO timeout can reset the system even before ramstage. */
 	tco_halt_timer();
+	if (read_pmbase16(PMBASE_TCO_OFFSET + TCO2_STS) & TCO2_STS_SECOND_TO)
+		printk(BIOS_WARNING, "Wellsburg: TCO second timeout recorded\n");
 
 	/* PM1_EN survives S5. Leave the button latched for polling until
 	 * the permanent handler is installed. Respect an active SCI or SMI.

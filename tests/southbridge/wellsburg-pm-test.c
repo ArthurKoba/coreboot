@@ -18,10 +18,10 @@ enum pm_write {
 
 static struct {
 	uint32_t id, rcba, pmbase, gpiobase, cfg, selector, timer;
-	uint16_t pmcon1, tco1_cnt, pm1_en;
+	uint16_t pmcon1, tco1_cnt, tco2_sts, pm1_en;
 	uint32_t pm1_cnt, smi_en;
 	uint8_t acpi, pmcon2;
-	bool dram_bit_locked;
+	bool dram_bit_locked, tco_status_read;
 	unsigned int writes, timer_reads, restore, prsts_acks;
 	enum pm_write locked, last_write;
 	bool stalled, invalid_timer;
@@ -152,6 +152,11 @@ uint16_t inw(uint16_t port)
 {
 	if (port == 0x402)
 		return hw.pm1_en;
+	if (port == 0x466) {
+		assert_true(hw.tco1_cnt & (1 << 11));
+		hw.tco_status_read = true;
+		return hw.tco2_sts;
+	}
 	assert_int_equal(port, 0x468);
 	assert_int_equal(hw.pmbase, 0x401);
 	assert_int_equal(hw.acpi, 0x80);
@@ -218,6 +223,17 @@ static void test_cold(void **unused)
 	assert_int_equal(hw.cfg, 0x058f0020);
 	assert_int_equal(hw.pmcon1, 0x0a00);
 	assert_int_equal(hw.timer_reads, 2);
+	assert_selector_restored();
+}
+
+static void test_watchdog_reset(void **unused)
+{
+	reset_hw();
+	hw.tco2_sts = 0x0003;
+	assert_true(wellsburg_init_pm());
+	assert_true(hw.tco_status_read);
+	/* Preserve SECOND_TO and the unrelated intrusion bit until ramstage. */
+	assert_int_equal(hw.tco2_sts, 0x0003);
 	assert_selector_restored();
 }
 
@@ -361,6 +377,7 @@ int main(void)
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_dram_clock_reset),
 		cmocka_unit_test(test_cold),
+		cmocka_unit_test(test_watchdog_reset),
 		cmocka_unit_test(test_existing),
 		cmocka_unit_test(test_button_after_s5),
 		cmocka_unit_test(test_partial),

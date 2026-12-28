@@ -4,6 +4,7 @@ tests-y += wellsburg-pm-test
 wellsburg-pm-test-srcs += tests/southbridge/wellsburg-pm-test.c
 wellsburg-pm-test-srcs += src/southbridge/intel/wellsburg/pm.c
 wellsburg-pm-test-srcs += src/southbridge/intel/common/pmbase.c
+wellsburg-pm-test-srcs += tests/stubs/console.c
 wellsburg-pm-test-stage := bootblock
 wellsburg-pm-test-cflags += -include tests/southbridge/wellsburg-pm-mock.h
 wellsburg-pm-test-config += CONFIG_ECAM_MMCONF_SUPPORT=0
