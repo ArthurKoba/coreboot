@@ -15,9 +15,8 @@
 #define WINDOW_SIZE (1u << 20)
 #define TEST_BASE (16u * WINDOW_SIZE)
 #define LINE_BYTES 64u
-#define DRAM_CLEAR_FENCE_LINES 16u
 #define ROW_STEP 8192u
-#define PATTERN 0x96a55a69u
+#define PATTERN HSWEP_DRAM_PATTERN
 
 static void probe_store(uintptr_t line)
 {
@@ -122,13 +121,39 @@ bool hswep_probe_dram(char command, uint32_t low_mib)
  * virtual window is remapped, with a matching physical WC MTRR. */
 static uint8_t page_tables[PAE_PGTL_SIZE] __aligned(PAE_PGTL_ALIGN);
 
+/* No reads or partial writes within this WC window. walk_range() drains
+ * the complete lines with MFENCE before changing the PAE mapping or MTRR.
+ */
+static __attribute__((target("sse2"))) void fill_window(uintptr_t start, uintptr_t end,
+						    uint32_t pattern)
+{
+	if (start >= end)
+		return;
+	asm volatile (
+		"movd %2, %%xmm0\n"
+		"pshufd $0, %%xmm0, %%xmm0\n"
+		"1:\n"
+		".irp off,0,16,32,48\n"
+		"movntdq %%xmm0, \\off(%0)\n"
+		".endr\n"
+		"add $64, %0\n"
+		"cmp %1, %0\n"
+		"jb 1b\n"
+		: "+&r"(start) : "r"(end), "r"(pattern) : "xmm0", "cc", "memory");
+}
+
 static __attribute__((target("sse4.1"))) bool walk_lines(uintptr_t start, uintptr_t end,
 		uint32_t tag, enum hswep_walk mode, bool verify, uint64_t phys)
 {
 	unsigned int step = mode == DRAM_SAMPLE ? ROW_STEP : LINE_BYTES;
-	unsigned int pending = 0;
+	if (mode == DRAM_CLEAR || mode == DRAM_FILL_PATTERN) {
+		fill_window(start, end, mode == DRAM_CLEAR ? 0 : PATTERN);
+		return true;
+	}
 	for (uintptr_t line = start; line < end; line += step, tag += step / LINE_BYTES) {
-		uint32_t value = mode == DRAM_CLEAR ? 0 : PATTERN ^ tag;
+		uint32_t value = PATTERN ^ tag;
+		if (mode == DRAM_CHECK_ZERO || mode == DRAM_CHECK_PATTERN)
+			value = mode == DRAM_CHECK_ZERO ? 0 : PATTERN;
 		if (!verify) {
 			asm volatile (
 				"movd %1, %%xmm0\n"
@@ -136,11 +161,7 @@ static __attribute__((target("sse4.1"))) bool walk_lines(uintptr_t start, uintpt
 				".irp off,0,16,32,48\n"
 				"movntdq %%xmm0, \\off(%0)\n"
 				".endr\n" :: "r"(line), "r"(value) : "xmm0", "memory");
-			/* The page fence drains any short batch before the PAE remap. */
-			if (mode != DRAM_CLEAR || ++pending == DRAM_CLEAR_FENCE_LINES) {
-				asm volatile ("mfence" ::: "memory");
-				pending = 0;
-			}
+			asm volatile ("mfence" ::: "memory");
 			continue;
 		}
 		unsigned int different;
@@ -157,8 +178,14 @@ static __attribute__((target("sse4.1"))) bool walk_lines(uintptr_t start, uintpt
 			"setnz %b0" : "=q"(different) : "r"(line), "r"(value)
 			: "xmm0", "xmm1", "xmm2", "cc", "memory");
 		if ((uint8_t)different) {
-			printk(BIOS_ERR, "DRAM mismatch at %llx expected=%08x first=%08x\n",
-			       (unsigned long long)(phys + line - start), value, read32((void *)line));
+			printk(BIOS_ERR, "DRAM mismatch at %llx expected=%08x\n",
+			       (unsigned long long)(phys + line - start), value);
+			for (unsigned int off = 0; off < LINE_BYTES; off += 4) {
+				uint32_t actual = read32((void *)(line + off));
+				if (actual != value)
+					printk(BIOS_ERR, "DRAM +%02x read=%08x xor=%08x\n",
+					       off, actual, actual ^ value);
+			}
 			return false;
 		}
 	}
@@ -206,8 +233,9 @@ bool hswep_walk_dram(const struct hswep_memory_map *map, enum hswep_walk mode)
 	write_cr4(read_cr4() | CR4_OSFXSR);
 	set_var_mtrr(index, 0, PAE_VMEM_SIZE, MTRR_TYPE_WRCOMB);
 	bool ok = true;
-	unsigned int passes = mode == DRAM_CLEAR ? 1 : 2;
-	for (unsigned int pass = 0; pass < passes && ok; pass++)
+	unsigned int passes = mode == DRAM_CLEAR || mode == DRAM_FILL_PATTERN ? 1 : 2;
+	bool read_only = mode == DRAM_CHECK_ZERO || mode == DRAM_CHECK_PATTERN;
+	for (unsigned int pass = read_only; pass < passes && ok; pass++)
 		for (unsigned int i = 0; i < count && ok; i++)
 			ok = walk_range(&ranges[i], index, mode, pass);
 	clear_var_mtrr(index);

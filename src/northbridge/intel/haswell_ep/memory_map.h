@@ -32,7 +32,9 @@ struct hswep_dram_range {
 #define HSWEP_DRAM_RANGES 3
 unsigned int hswep_dram_ranges(const struct hswep_memory_map *map,
 			       struct hswep_dram_range ranges[HSWEP_DRAM_RANGES]);
-enum hswep_walk { DRAM_SAMPLE, DRAM_TEST, DRAM_CLEAR };
+#define HSWEP_DRAM_PATTERN 0x96a55a69u
+enum hswep_walk { DRAM_SAMPLE, DRAM_TEST, DRAM_CLEAR, DRAM_CHECK_PATTERN, DRAM_CHECK_ZERO,
+		  DRAM_FILL_PATTERN };
 bool hswep_walk_dram(const struct hswep_memory_map *map, enum hswep_walk mode);
 bool hswep_plan_memory_map(const struct hswep_imc_geometry *geometry, uint32_t mmio_mib,
 			   struct hswep_memory_map *map);

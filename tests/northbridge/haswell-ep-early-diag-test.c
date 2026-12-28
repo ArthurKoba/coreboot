@@ -31,6 +31,16 @@ static void test_commands(void **state)
 	assert_int_equal(command, HSWEP_DIAG_STEP);
 	assert_int_equal(feed(&line, "memtest\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_MEMTEST);
+	assert_int_equal(feed(&line, "ecc-test\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_ECC_TEST);
+	assert_int_equal(feed(&line, "ecc-cpu\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_ECC_CPU);
+	assert_int_equal(feed(&line, "ecc-reverse\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_ECC_REVERSE);
+	assert_int_equal(feed(&line, "ecc-hold\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_ECC_HOLD);
+	assert_int_equal(feed(&line, "ecc-test 1\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
 	assert_int_equal(feed(&line, "row-mode\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_ROW_MODE);
 	assert_int_equal(feed(&line, "row-test 30121c123\n", &command), 1);
@@ -44,6 +54,10 @@ static void test_commands(void **state)
 	assert_int_equal(hswep_early_diag_next(HSWEP_DIAG_ROWS, true), HSWEP_DIAG_ECC);
 	assert_false(hswep_early_diag_can_handoff(HSWEP_DIAG_ROWS, true, true));
 	assert_int_equal(feed(&line, "memtest 1\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+	assert_int_equal(feed(&line, "boot-ecc\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_BOOT_ECC);
+	assert_int_equal(feed(&line, "boot-ecc 1\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_INVALID);
 	assert_int_equal(feed(&line, "continue\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_CONTINUE);

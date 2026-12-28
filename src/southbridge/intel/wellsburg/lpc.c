@@ -10,6 +10,7 @@
 #include <southbridge/intel/common/pmutil.h>
 #include <southbridge/intel/common/rcba.h>
 #include <southbridge/intel/common/rtc.h>
+#include <southbridge/intel/common/spi.h>
 
 #include "gpio.h"
 #include "lpc.h"
@@ -42,11 +43,19 @@ static void lpc_init(struct device *dev)
 	sb_rtc_init();
 }
 
+static void lpc_final(struct device *dev)
+{
+	/* Complete the SPI setup after the RAM-stage MRC cache update. */
+	spi_finalize_ops();
+	pci_and_config8(dev, BIOS_CNTL, ~BIOS_CNTL_BIOSWE);
+}
+
 static struct device_operations lpc_ops = {
 	.read_resources = lpc_read_resources,
 	.set_resources = pci_dev_set_resources,
 	.enable_resources = pci_dev_enable_resources,
 	.init = lpc_init,
+	.final = lpc_final,
 #if CONFIG(HAVE_ACPI_TABLES)
 	.write_acpi_tables = acpi_write_hpet,
 #endif

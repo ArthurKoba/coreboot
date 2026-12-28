@@ -5,6 +5,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "ecc.h"
 
 enum hswep_early_diag_stage {
 	HSWEP_DIAG_MEMORY,
@@ -24,6 +25,7 @@ enum hswep_early_diag_command {
 	HSWEP_DIAG_STATUS,
 	HSWEP_DIAG_STEP,
 	HSWEP_DIAG_CONTINUE,
+	HSWEP_DIAG_BOOT_ECC,
 	HSWEP_DIAG_TRACE,
 	HSWEP_DIAG_TRACE_ON,
 	HSWEP_DIAG_TRACE_OFF,
@@ -41,6 +43,11 @@ enum hswep_early_diag_command {
 	HSWEP_DIAG_RAW,
 	HSWEP_DIAG_RAW_STATUS,
 	HSWEP_DIAG_MEMTEST,
+	HSWEP_DIAG_ECC_TEST,
+	HSWEP_DIAG_ECC_PATTERN,
+	HSWEP_DIAG_ECC_CPU,
+	HSWEP_DIAG_ECC_REVERSE,
+	HSWEP_DIAG_ECC_HOLD,
 	HSWEP_DIAG_ROW_MODE,
 	HSWEP_DIAG_ROW_TEST,
 	HSWEP_DIAG_SOFT_PPR,
@@ -61,9 +68,11 @@ void mainboard_early_diag(struct hswep_trace_plan *trace);
 void mainboard_early_diag_sppr_preview(const char *args, unsigned int length);
 enum hswep_early_diag_stage hswep_early_diag_current(void);
 void hswep_early_diag_memtest(void);
+void hswep_early_diag_ecc_test(enum hswep_ecc_mode mode);
+bool hswep_test_ecc_scrub(enum hswep_ecc_mode mode);
 void hswep_early_diag_rows(struct hswep_trace_plan *trace);
 void hswep_early_diag_row(const char *args, bool repair);
-void hswep_early_diag_step(struct hswep_trace_plan *trace);
+void hswep_early_diag_step(struct hswep_trace_plan *trace, bool single_step);
 bool hswep_early_diag_spd_cached(unsigned int ch, unsigned int slot);
 bool hswep_early_diag_boot(void);
 

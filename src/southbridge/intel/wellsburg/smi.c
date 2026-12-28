@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <acpi/acpi.h>
+#include <console/console.h>
 #include <cpu/intel/smm_reloc.h>
 #include <cpu/x86/smm.h>
 #include <device/pci.h>
@@ -19,8 +20,11 @@ void smm_southbridge_clear_state(void)
 	write_pmbase32(SMI_EN, 0);
 	write_pmbase16(PM1_EN, read_pmbase16(PM1_EN) & PCIEXPWAK_DIS);
 	write_pmbase32(PM1_CNT, read_pmbase32(PM1_CNT) & BM_RLD);
-	write_pmbase16(PM1_STS, PWRBTN_STS);
-	write_pmbase32(SMI_STS, read_pmbase32(SMI_STS));
+	/* A forced power-off also latches PRBTNOR_STS. Acknowledge the
+	 * sampled wake events before clearing the aggregate PM1 SMI.
+	 */
+	reset_pm1_status();
+	reset_smi_status();
 }
 
 void global_smi_enable(void)
@@ -29,12 +33,18 @@ void global_smi_enable(void)
 	 * Leave sleep requests on the native hardware path. No TCO or
 	 * sleep trap is needed to service the fixed event and APM port.
 	 */
-	const uint32_t smi = APMC_EN | EOS | GBL_SMI_EN;
+	const uint32_t smi = APMC_EN | GBL_SMI_EN;
 
 	write_pmbase16(PM1_EN, read_pmbase16(PM1_EN) | PWRBTN_EN);
-	write_pmbase32(SMI_EN, smi);
-	if ((read_pmbase32(SMI_EN) & smi) != smi || !(read_pmbase16(PM1_EN) & PWRBTN_EN))
+	/* EOS can clear on delivery of an SMI. Verify only persistent enables. */
+	write_pmbase32(SMI_EN, smi | EOS);
+	const uint32_t enabled = read_pmbase32(SMI_EN);
+	const uint16_t events = read_pmbase16(PM1_EN);
+	if ((enabled & smi) != smi || !(events & PWRBTN_EN)) {
+		printk(BIOS_ERR, "Wellsburg: SMI_EN=%08x STS=%08x PM1_EN=%04x STS=%04x\n",
+		       enabled, read_pmbase32(SMI_STS), events, read_pmbase16(PM1_STS));
 		die("Wellsburg: SMI setup failed\n");
+	}
 
 	struct device *lpc = pcidev_on_root(0x1f, 0);
 	pci_or_config8(lpc, D31F0_GEN_PMCON_LOCK, ACPI_BASE_LOCK);

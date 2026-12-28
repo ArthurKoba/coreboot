@@ -79,6 +79,10 @@ config X99Z_V500_PAUSE_BEFORE_POSTCAR
 config POST_IO_PORT
 	default 0x80
 
+# This layout reserves writable storage for MRC only.
+config SMMSTORE
+	default n
+
 config FMDFILE
 	default "src/mainboard/x99z/v500/flashmap.fmd"
 

@@ -6,6 +6,7 @@
 #include <console/console.h>
 #include <halt.h>
 #include <string.h>
+#include <timer.h>
 #include "../early_diag.h"
 #include "../training_debug.h"
 #include "hooks.h"
@@ -13,12 +14,6 @@
 #if CONFIG(HASWELL_EP_SPPR_NATIVE)
 #include "../sppr_native.h"
 static struct hswep_row_session row_session;
-static bool row_requested;
-
-bool hswep_diag_rows_requested(void)
-{
-	return row_requested;
-}
 
 void hswep_diag_save_rows(const struct hswep_rcven_config *training, const uint32_t mr[7])
 {
@@ -44,6 +39,20 @@ bool hswep_diag_prepare(struct hswep_trace_plan **trace)
 	return hold;
 }
 
+static bool cpu_fill_ecc(bool checked)
+{
+	struct stopwatch sw;
+	printk(BIOS_INFO, "IMC initializing DRAM ECC\n");
+	stopwatch_init(&sw);
+	if (!hswep_walk_dram(hswep_current_map(), checked ? DRAM_TEST : DRAM_CLEAR)) {
+		printk(BIOS_ERR, "IMC ECC initialization failed\n");
+		return false;
+	}
+	printk(BIOS_INFO, "IMC ECC initialized in %u ms, CBMEM top=%08lx\n",
+	       (unsigned int)stopwatch_duration_msecs(&sw), (unsigned long)cbmem_top());
+	return true;
+}
+
 void hswep_debug_map(char command)
 {
 	const enum hswep_map_phase phase = hswep_map_phase();
@@ -52,9 +61,10 @@ void hswep_debug_map(char command)
 		hswep_report_decoders(hswep_current_decoders(), hswep_current_map());
 	else if (command == 'N' && hswep_map_phase() == MAP_READY)
 		hswep_finish_memory();
-	else if (phase == MAP_DONE && (command == 'G' || command == 'K'))
-		hswep_boot_from_dram(command == 'K');
-	else if (phase == MAP_DONE && (command == 'H' || command == 'A'))
+	else if (phase == MAP_DONE && (command == 'G' || command == 'K')) {
+		if (cpu_fill_ecc(command == 'K'))
+			hswep_boot_from_dram();
+	} else if (phase == MAP_DONE && (command == 'H' || command == 'A'))
 		printk(BIOS_INFO, "MAP CPU %c %s\n", command,
 		       hswep_walk_dram(hswep_current_map(), command == 'A' ? DRAM_TEST : DRAM_SAMPLE) ?
 		       "passed" : "failed");
@@ -160,10 +170,7 @@ void hswep_early_diag_rows(struct hswep_trace_plan *trace)
 		printk(BIOS_INFO, "EARLY DIAG invalid phase for row-mode\n");
 		return;
 	}
-	row_requested = true;
-	bool ok = hswep_start_memory(trace) && hswep_map_phase() == MAP_READY;
-
-	row_requested = false;
+	bool ok = hswep_start_memory(trace, HSWEP_ROWS) && hswep_map_phase() == MAP_READY;
 	early_stage = ok ? HSWEP_DIAG_ROWS : HSWEP_DIAG_FAILED;
 }
 
@@ -210,7 +217,18 @@ void hswep_early_diag_memtest(void)
 	printk(BIOS_INFO, "MEMTEST end %s\n", ok ? "passed" : "failed");
 }
 
-void hswep_early_diag_step(struct hswep_trace_plan *trace)
+void hswep_early_diag_ecc_test(enum hswep_ecc_mode mode)
+{
+	if (early_stage != HSWEP_DIAG_ROWS || hswep_map_phase() != MAP_READY || cbmem_online()) {
+		printk(BIOS_INFO, "ECC test requires rows-ready before NORMAL\n");
+		return;
+	}
+	bool ok = hswep_test_ecc_scrub(mode);
+	printk(BIOS_INFO, "ECC test %s\n", ok ? "passed" : "failed");
+	early_stage = hswep_early_diag_next(HSWEP_DIAG_ECC, ok);
+}
+
+void hswep_early_diag_step(struct hswep_trace_plan *trace, bool single_step)
 {
 	bool ok;
 
@@ -219,10 +237,16 @@ void hswep_early_diag_step(struct hswep_trace_plan *trace)
 		ok = hswep_map_phase() == MAP_READY && hswep_finish_memory();
 		break;
 	case HSWEP_DIAG_MEMORY:
-		ok = hswep_start_memory(trace) && hswep_map_phase() == MAP_DONE;
+		if (!single_step) {
+			/* IOSAV completes the fill and NORMAL together, before CBMEM. */
+			ok = hswep_start_boot_memory(trace);
+			early_stage = hswep_early_diag_next(HSWEP_DIAG_ECC, ok);
+			return;
+		}
+		ok = hswep_start_memory(trace, HSWEP_NORMAL) && hswep_map_phase() == MAP_DONE;
 		break;
 	case HSWEP_DIAG_ECC:
-		ok = hswep_map_phase() == MAP_DONE && hswep_boot_ecc(false);
+		ok = hswep_map_phase() == MAP_DONE && cpu_fill_ecc(false);
 		break;
 	case HSWEP_DIAG_CBMEM:
 		ok = hswep_map_phase() == MAP_DONE && hswep_init_cbmem();

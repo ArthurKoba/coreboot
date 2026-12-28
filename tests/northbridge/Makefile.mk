@@ -66,6 +66,12 @@ tests-y += haswell-ep-raw-diag-test
 haswell-ep-raw-diag-test-srcs += tests/northbridge/haswell-ep-raw-diag-test.c
 haswell-ep-raw-diag-test-stage := romstage
 
+tests-y += haswell-ep-training-cache-test
+haswell-ep-training-cache-test-srcs += tests/northbridge/haswell-ep-training-cache-test.c
+haswell-ep-training-cache-test-srcs += src/northbridge/intel/haswell_ep/training_cache.c
+haswell-ep-training-cache-test-srcs += tests/stubs/console.c tests/stubs/die.c
+haswell-ep-training-cache-test-stage := romstage
+
 tests-y += haswell-ep-sppr-native-test
 haswell-ep-sppr-native-test-srcs += tests/northbridge/haswell-ep-sppr-native-test.c
 haswell-ep-sppr-native-test-srcs += src/northbridge/intel/haswell_ep/sppr_native.c

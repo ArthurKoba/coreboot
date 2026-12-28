@@ -8,6 +8,9 @@
 #include "raminit.h"
 
 /* Intel 330784-003, sections 2.1.2, 2.1.4 and 2.3.2. */
+#define RCVEN_RANK_RT		0x80
+#define RCVEN_RANK_IO		0x8c
+#define RCVEN_IO_COMP		0x90
 #define IMC_MCMTR 0x7c
 #define IMC_INIT_STATE 0xb4
 #define IMC_DDR4_MODE (1u << 14)
@@ -60,6 +63,14 @@ static inline volatile uint8_t *ddrio_byte(const struct hswep_ddrio_feedback_con
 	return (volatile uint8_t *)ddrio->group[lane >= 7] + (lane % 7) * 0x200;
 }
 
+/* All four DQ bits in a nibble use the same fine phase. The reference
+ * comes from this boot's DDRIO calibration, including after a warm reset.
+ */
+static inline uint32_t tx_phase_word(uint32_t reference, int offset)
+{
+	return (((reference >> 13) + offset) & 63) * 0x41041;
+}
+
 static inline bool reset_sampling(volatile uint8_t *global, uint32_t init)
 {
 	write32(global + IMC_INIT_STATE, init | IMC_RESET_IO);
@@ -69,10 +80,24 @@ static inline bool reset_sampling(volatile uint8_t *global, uint32_t init)
 	return read32(global + IMC_INIT_STATE) == init;
 }
 
+struct iosav_register {
+	volatile uint8_t *base;
+	unsigned int offset;
+	uint32_t value;
+	uint32_t mask;
+	uint32_t saved;
+};
+
+bool iosav_save_registers(struct iosav_register *regs, size_t count);
+bool iosav_apply_registers(struct iosav_register *regs, size_t count, unsigned int ch);
+bool iosav_restore_registers(const struct iosav_register *regs, size_t count);
+
 /* Direct MRS, pattern launch and comparison shared by training and row diagnostics. */
 bool iosav_mrs(volatile void *ras, volatile void *csr, unsigned int ch,
 	       const struct hswep_ddrio_feedback_config *target, uint32_t command);
 bool hswep_iosav_launch(volatile uint8_t *ras, unsigned int ch);
+bool hswep_iosav_run_rank(volatile uint8_t *ras, unsigned int ch);
+bool hswep_iosav_constant(volatile uint8_t *aux, uint32_t value);
 bool rcven_quiesce(volatile uint8_t *ras);
 void tx_errors(volatile uint8_t *csr, uint32_t *all, uint32_t *dq0);
 

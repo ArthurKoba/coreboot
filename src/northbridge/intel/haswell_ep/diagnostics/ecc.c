@@ -1,0 +1,46 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+
+#include <commonlib/helpers.h>
+#include <console/console.h>
+#include <timer.h>
+#include "../early_diag.h"
+#include "../raminit_internal.h"
+#include "hooks.h"
+
+bool hswep_test_ecc_scrub(enum hswep_ecc_mode mode)
+{
+	const struct hswep_memory_map *map = hswep_current_map();
+	const struct hswep_decoders *dev = hswep_current_decoders();
+	const uint32_t required = IMC_DDR4_TRAINING_MODE | IMC_ECC_ENABLE;
+	struct stopwatch sw;
+
+	printk(BIOS_INFO, "ECC test mode=%u MCMTR=%08x INIT=%08x\n", mode,
+	       read32(dev->imc + IMC_MCMTR), read32(dev->imc + IMC_INIT_STATE));
+	if (read32(dev->imc + IMC_MCMTR) != required || !hswep_check_mca(HSWEP_MCA_STRICT))
+		return false;
+
+	/* IOSAV owns DRAM before NORMAL. A CPU control run must wait until
+	 * MRC_DONE and use the exact same map and reader as the sequencer. */
+	if (mode != HSWEP_ECC_CPU && !hswep_iosav_scrub(map, dev, mode))
+		return false;
+	if (!hswep_begin_normal() || !hswep_complete_handoff(dev))
+		return false;
+	if (mode == HSWEP_ECC_CPU) {
+		stopwatch_init(&sw);
+		if (!hswep_walk_dram(map, DRAM_FILL_PATTERN))
+			return false;
+		printk(BIOS_INFO, "ECC CPU fill ms=%u\n",
+		       (unsigned int)stopwatch_duration_msecs(&sw));
+	}
+
+	printk(BIOS_INFO, "ECC before read\n");
+	if (!hswep_check_mca(HSWEP_MCA_STRICT))
+		return false;
+	stopwatch_init(&sw);
+	bool verified = hswep_walk_dram(map, mode == HSWEP_ECC_CPU ?
+					DRAM_CHECK_PATTERN : DRAM_CHECK_ZERO);
+	printk(BIOS_INFO, "ECC after read ms=%u verified=%u\n",
+	       (unsigned int)stopwatch_duration_msecs(&sw), verified);
+	return hswep_check_mca(HSWEP_MCA_STRICT) && verified && hswep_finish_normal() &&
+	       hswep_check_mca(HSWEP_MCA_STRICT);
+}

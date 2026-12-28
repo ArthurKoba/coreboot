@@ -11,6 +11,7 @@
 #include <southbridge/intel/wellsburg/pm.h>
 #include <northbridge/intel/haswell_ep/early_diag.h>
 #include <northbridge/intel/haswell_ep/raw_diag.h>
+#include <northbridge/intel/haswell_ep/romstage.h>
 #if CONFIG(HASWELL_EP_SPPR_DRY_RUN)
 #include <northbridge/intel/haswell_ep/sppr_lab.h>
 #endif
@@ -49,6 +50,8 @@ static void help(void)
 		printk(BIOS_INFO, "EARLY DIAG sppr-dry csrbbrrrrdd [0-2]: simulation only\n");
 	printk(BIOS_INFO, "EARLY DIAG spd-cached CS: read-only cached SPD, channel and slot\n");
 	printk(BIOS_INFO, "EARLY DIAG memtest: three 1 MiB windows before ECC only\n");
+	printk(BIOS_INFO, "memory-pending: continue (IOSAV zero fill) | step (manual CPU path)\n");
+	printk(BIOS_INFO, "rows-ready: ecc-test (zero) | ecc-pattern | ecc-cpu | ecc-reverse | ecc-hold\n");
 	printk(BIOS_INFO, "RAW commands: raw <Z|A|P|R|W> CRGBrrrr; raw-status\n");
 	printk(BIOS_INFO, "RAW capability mask=%x; Z is ZQCL, no row/bank address; queue before memory\n", HSWEP_RAW_DIAG_CAPS);
 	printk(BIOS_INFO, "step: memory, ECC, then CBMEM; continue/exit: finish and boot\n");
@@ -111,17 +114,19 @@ static void read_udr(const struct early_menu *menu)
 	       inb(menu->base + UART8250_SCR));
 }
 
-static bool step(struct early_menu *menu)
+static bool step(struct early_menu *menu, bool single_step)
 {
 	enum hswep_early_diag_stage stage = hswep_early_diag_current();
 
 	if (stage == HSWEP_DIAG_FAILED || stage == HSWEP_DIAG_HANDOFF)
 		return false;
 	menu->attempted = stage;
+	if (menu->trace_enabled && stage == HSWEP_DIAG_MEMORY)
+		hswep_force_training(true);
 	if (menu->trace_enabled)
 		printk(BIOS_INFO, "EARLY DIAG TRACE begin %s\n",
 		       hswep_early_diag_stage_name(stage));
-	hswep_early_diag_step(menu->trace);
+	hswep_early_diag_step(menu->trace, single_step);
 	if (menu->trace_enabled)
 		printk(BIOS_INFO, "EARLY DIAG TRACE end %s -> %s\n",
 		       hswep_early_diag_stage_name(stage),
@@ -131,7 +136,7 @@ static bool step(struct early_menu *menu)
 
 static void continue_boot(struct early_menu *menu)
 {
-	while (step(menu))
+	while (step(menu, false))
 		;
 	if (hswep_early_diag_current() != HSWEP_DIAG_HANDOFF) {
 		status(menu);
@@ -241,6 +246,7 @@ static void raw_request(const struct early_menu *menu)
 		printk(BIOS_INFO, "RAW not queued; requires unused pre-memory request\n");
 		return;
 	}
+	hswep_force_training(true);
 	printk(BIOS_INFO, "RAW queued; step memory, then raw-status; not yet executed\n");
 }
 
@@ -303,12 +309,37 @@ static void dispatch(struct early_menu *menu, enum hswep_early_diag_command comm
 		printk(BIOS_INFO, "EARLY DIAG row diagnostics not built\n");
 #endif
 		break;
+	case HSWEP_DIAG_ECC_TEST:
+	case HSWEP_DIAG_ECC_PATTERN:
+	case HSWEP_DIAG_ECC_CPU:
+	case HSWEP_DIAG_ECC_REVERSE:
+	case HSWEP_DIAG_ECC_HOLD: {
+		static const enum hswep_ecc_mode mode[] = {
+			[HSWEP_DIAG_ECC_TEST] = HSWEP_ECC_ZERO,
+			[HSWEP_DIAG_ECC_PATTERN] = HSWEP_ECC_PATTERN,
+			[HSWEP_DIAG_ECC_CPU] = HSWEP_ECC_CPU,
+			[HSWEP_DIAG_ECC_REVERSE] = HSWEP_ECC_REVERSE,
+			[HSWEP_DIAG_ECC_HOLD] = HSWEP_ECC_HOLD,
+		};
+		menu->attempted = hswep_early_diag_current();
+		hswep_early_diag_ecc_test(mode[command]);
+		status(menu);
+		break;
+	}
 	case HSWEP_DIAG_MEMTEST:
 		hswep_early_diag_memtest();
 		break;
 	case HSWEP_DIAG_STEP:
-		step(menu);
+		if (hswep_early_diag_current() == HSWEP_DIAG_MEMORY)
+			hswep_force_training(false);
+		step(menu, true);
 		status(menu);
+		break;
+	case HSWEP_DIAG_BOOT_ECC:
+		if (hswep_early_diag_current() == HSWEP_DIAG_MEMORY)
+			continue_boot(menu);
+		else
+			status(menu);
 		break;
 	case HSWEP_DIAG_CONTINUE:
 		continue_boot(menu);
@@ -390,7 +421,7 @@ void mainboard_early_diag(struct hswep_trace_plan *trace)
 	if (!menu.base)
 		die("EARLY DIAG console unavailable");
 	if (CONFIG(X99Z_V500_PAUSE_BEFORE_POSTCAR))
-		while (step(&menu))
+		while (step(&menu, false))
 			;
 	help();
 	status(&menu);
