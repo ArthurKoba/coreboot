@@ -54,13 +54,14 @@ bool hswep_plan_memory_map(const struct hswep_imc_geometry *geometry, uint32_t m
 		map.rir[ch] = (1u << 31) | ((uint32_t)dual << 28) |
 			      ((g->size_mib / 512 - 1) << 1);
 		for (unsigned int i = 0; i < ARRAY_SIZE(map.target[ch]); i++)
-			map.target[ch][i] = (i & dual) << 16;
+			map.target[ch][i] = (dual ? (i & 1u) : 0) << 16;
 	}
 	if (!count || mask != geometry->channel_mask || total != geometry->total_mib)
 		return false;
 
 	/* FFE48239 and FFE48786. Keep ECAM and the flash aperture outside
 	 * DRAM. Node zero and HA zero have an all-zero SAD target list. */
+	map.ecc = geometry->ecc;
 	map.low_mib = MIN(total, mmio_mib);
 	uint32_t hole = 4096 - map.low_mib;
 	map.top_mib = total > map.low_mib ? total + hole : 4096;
@@ -190,8 +191,8 @@ static bool update_field(volatile uint8_t *reg, uint32_t clear, uint32_t set)
 }
 
 /* FFE137B2: retire the temporary DDRIO and chip-select overrides on
- * family 06_3F stepping 2. The caller has already trained both ranks. */
-static bool finish_channel(const struct hswep_decoders *d, unsigned int ch)
+ * family 06_3F stepping 2. The caller has trained every populated rank. */
+static bool finish_channel(const struct hswep_decoders *d, unsigned int ch, unsigned int lanes)
 {
 	static const uint16_t ca[] = { 0x60c, 0xc0c, 0x81c, 0xe1c };
 	volatile uint8_t *csr = d->csr[ch];
@@ -204,7 +205,7 @@ static bool finish_channel(const struct hswep_decoders *d, unsigned int ch)
 	if (!update_field(csr + HSWEP_CH_CSR_4A4, HSWEP_CH_TRAINING_OVERRIDE, 0))
 		return false;
 
-	for (unsigned int l = 0; l < HSWEP_MAX_LANES; l++) {
+	for (unsigned int l = 0; l < lanes; l++) {
 		volatile uint8_t *lane = ddrio_byte(&phy, l);
 		if (!update_field(lane + 0x2e8, 0x1c0, 0) ||
 		    !update_field(lane + 0x2f0, 0, 0x20))
@@ -213,7 +214,7 @@ static bool finish_channel(const struct hswep_decoders *d, unsigned int ch)
 	for (unsigned int i = 0; i < ARRAY_SIZE(ca); i++)
 		if (!update_field(d->phy[ch][1] + ca[i], 1u << 31, 0))
 			return false;
-	for (unsigned int l = 0; l < HSWEP_MAX_LANES; l++)
+	for (unsigned int l = 0; l < lanes; l++)
 		if (!update_field(ddrio_byte(&phy, l) + 0x2f4, 0, 0x10))
 			return false;
 	return update_field(csr + 0x704, 0x801, 0);
@@ -225,13 +226,14 @@ bool hswep_enter_normal(const struct hswep_decoders *d, const struct hswep_memor
 {
 	if (!decoder_ids(d, map) || !map->spans ||
 	    read32(d->imc + IMC_INIT_STATE) != (IMC_RUNNING | IMC_CS_OE_ENABLE) ||
-	    read32(d->imc + IMC_MCMTR) != (IMC_DDR4_TRAINING_MODE | IMC_ECC_ENABLE) ||
+	    read32(d->imc + IMC_MCMTR) != training_mode(map->ecc) ||
 	    read32(d->sad + SAD_DRAM(0)) != map->sad[0])
 		return false;
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 		if (!map->rir[ch])
 			continue;
-		if (map->rank_mask[ch] != 3 || !d->csr[ch] || !d->phy[ch][0] || !d->phy[ch][1] ||
+		if (map->rank_mask[ch] != ((map->rir[ch] & (1u << 28)) ? 3 : 1) ||
+		    !d->csr[ch] || !d->phy[ch][0] || !d->phy[ch][1] ||
 		    read32(d->channel[ch] + RIR_LIMIT(0)) != map->rir[ch] ||
 		    (read32(d->csr[ch] + IOSAV_CH_RANK) & IOSAV_CKE_MASK) !=
 		    iosav_rank_bits(map->rank_mask[ch]))
@@ -240,10 +242,10 @@ bool hswep_enter_normal(const struct hswep_decoders *d, const struct hswep_memor
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 		if (!map->rir[ch])
 			continue;
-		/* FFE1139C disables the two unpopulated rank positions. */
+		/* FFE1139C disables the unpopulated rank positions. */
 		uint32_t disabled = (uint32_t)(~map->rank_mask[ch] & 15) << 16;
 		if (!update_field(d->channel[ch] + 0x80, 0xf0000, disabled) ||
-		    !finish_channel(d, ch))
+		    !finish_channel(d, ch, HSWEP_DATA_BYTES + map->ecc))
 			return false;
 	}
 	if (!update_field(d->imc + IMC_INIT_STATE, IMC_CS_OE_ENABLE, 0) ||
@@ -273,15 +275,14 @@ static void program_home_agent(volatile uint8_t *ha)
 	write32(port, 0x20000);
 }
 
-/* Single-socket, non-mirrored ECC RDIMM. Complete the HA setup and
+/* Single-socket, non-mirrored memory. Complete the HA setup and
  * the FFE10F03 handoff before publishing MRC_DONE (FFE11183). */
-bool hswep_complete_handoff(const struct hswep_decoders *d)
+bool hswep_complete_handoff(const struct hswep_decoders *d, const struct hswep_memory_map *map)
 {
-	if (!d || !d->imc || !d->ubox || !d->ha || read32(d->imc) != HSWEP_IMC0_ID ||
+	if (!map || !d || !d->imc || !d->ubox || !d->ha || read32(d->imc) != HSWEP_IMC0_ID ||
 	    read32(d->ubox) != HSWEP_UBOX_BUS_ID || read32(d->ha) != 0x2fa08086 ||
 	    read32(d->imc + IMC_INIT_STATE) != IMC_RUNNING ||
-	    (read32(d->imc + IMC_MCMTR) & (IMC_NORMAL | IMC_ECC_ENABLE)) !=
-	    (IMC_NORMAL | IMC_ECC_ENABLE))
+	    read32(d->imc + IMC_MCMTR) != (training_mode(map->ecc) | IMC_NORMAL | 0xc00))
 		return false;
 
 	if (!update_field(d->ha + 0x84, 0x300, 0) || !imc_write_checked(d->ha + 0x88, 0))

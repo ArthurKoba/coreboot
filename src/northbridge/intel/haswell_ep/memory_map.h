@@ -10,6 +10,7 @@
 #define HSWEP_TAD_SPANS 3
 struct hswep_memory_map {
 	uint32_t low_mib, top_mib;
+	bool ecc;
 	uint32_t sad[3], tad[HSWEP_TAD_SPANS];
 	uint32_t offset[HSWEP_TAD_SPANS];
 	unsigned int spans;
@@ -43,7 +44,7 @@ bool hswep_program_memory_map(const struct hswep_decoders *dev,
 void hswep_report_decoders(const struct hswep_decoders *dev,
 			   const struct hswep_memory_map *map);
 bool hswep_enter_normal(const struct hswep_decoders *dev, const struct hswep_memory_map *map);
-bool hswep_complete_handoff(const struct hswep_decoders *dev);
+bool hswep_complete_handoff(const struct hswep_decoders *dev, const struct hswep_memory_map *map);
 bool hswep_probe_dram(char command, uint32_t low_mib);
 bool hswep_test_dram(uint32_t low_mib);
 

@@ -20,6 +20,14 @@ chipset_teardown_car:
 	orl	$CR0_CacheDisable, %eax
 	movl	%eax, %cr0
 
+#if CONFIG(CPU_INTEL_HASWELL_EP)
+	/* Discard dirty CAR lines while no-eviction mode is still active.
+	 * Once the MTRRs and NEM are disabled, the CAR window has no RAM
+	 * backing and must not receive writebacks. The return PC is in ESP.
+	 */
+	invd
+#endif
+
 	post_code(POSTCODE_POSTCAR_DISABLE_DEF_MTRR)
 
 	/* Disable MTRR. */

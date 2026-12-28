@@ -153,6 +153,9 @@ struct hswep_ddrio_feedback_config {
 	volatile void *group[2];
 	const struct ddr4_rcd *rcd; /* NULL for an unbuffered DIMM */
 	uint8_t rank;
+	uint8_t ranks;
+	bool ecc;
+	bool x4;
 };
 /* Initial command/address, byte-lane and per-rank PHY controls for
  * Haswell-EP stepping 2, 1.2 V DDR4, 1Rx8 UDIMM or 2Rx4 RDIMM.
@@ -271,8 +274,8 @@ enum hswep_wl_status hswep_measure_write_level(const struct hswep_rcven_config *
 	unsigned int ch, unsigned int rank, const uint32_t mr[7], bool enable,
 	struct hswep_wl_scan *scan);
 
-/* B7:02 selects one coarse write clock for the two ranks of an x4 RDIMM.
- * Masks are interleaved by physical byte, including both ECC nibbles. */
+/* B7:02 selects one coarse write clock across populated ranks.
+ * Each byte contributes two mask bits, including ECC when present. */
 #define HSWEP_TX_RANKS 2
 struct hswep_tx_result {
 	uint32_t valid[HSWEP_TX_RANKS], errors[HSWEP_TX_RANKS];

@@ -7,6 +7,12 @@
 #include <delay.h>
 #include "raminit.h"
 
+/* Only DDR4-2133 has a qualified write/read training sequence. */
+static inline bool hswep_tx_rate_supported(unsigned int mts)
+{
+	return mts == 2133;
+}
+
 /* Intel 330784-003, sections 2.1.2, 2.1.4 and 2.3.2. */
 #define RCVEN_RANK_RT		0x80
 #define RCVEN_RANK_IO		0x8c
@@ -41,6 +47,11 @@
 #define HSWEP_TC_REFRESH 0x214
 #define HSWEP_TC_BANK_GROUP 0x2a0
 
+static inline uint32_t training_mode(bool ecc)
+{
+	return IMC_DDR4_TRAINING_MODE | (ecc ? IMC_ECC_ENABLE : 0);
+}
+
 static inline uint32_t iosav_rank_bits(unsigned int ranks)
 {
 	return ranks | (ranks << 15);
@@ -54,7 +65,17 @@ static inline bool imc_write_checked(volatile uint8_t *reg, uint32_t value)
 
 static inline unsigned int ddrio_lanes(const struct hswep_ddrio_feedback_config *ddrio)
 {
-	return ddrio->rcd ? HSWEP_MAX_LANES : HSWEP_DATA_BYTES;
+	return HSWEP_DATA_BYTES + ddrio->ecc;
+}
+
+static inline unsigned int ddrio_nibbles(const struct hswep_ddrio_feedback_config *d)
+{
+	return 2 * ddrio_lanes(d);
+}
+
+static inline uint32_t ddrio_nibble_mask(const struct hswep_ddrio_feedback_config *d)
+{
+	return (1u << ddrio_nibbles(d)) - 1;
 }
 
 static inline volatile uint8_t *ddrio_byte(const struct hswep_ddrio_feedback_config *ddrio,

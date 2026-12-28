@@ -18,7 +18,7 @@ enum hswep_ecc_mode {
 
 enum hswep_mca_check { HSWEP_MCA_STRICT, HSWEP_MCA_SNAPSHOT, HSWEP_MCA_DELTA };
 bool hswep_check_mca(enum hswep_mca_check mode);
-bool hswep_boot_iosav(void);
+bool hswep_finish_boot_memory(void);
 bool hswep_iosav_scrub(const struct hswep_memory_map *map, const struct hswep_decoders *dev,
 		       enum hswep_ecc_mode mode);
 

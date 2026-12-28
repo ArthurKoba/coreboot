@@ -2,12 +2,14 @@
 
 #include <cpu/cpu.h>
 #include <cpu/intel/microcode.h>
+#include <cpu/intel/msr.h>
 #include <cpu/intel/smm_reloc.h>
 #include <cpu/x86/mp.h>
 #include <cpu/x86/mtrr.h>
 #include <cpu/x86/smm.h>
 #include <device/device.h>
 #include <halt.h>
+#include <northbridge/intel/haswell_ep/pcu.h>
 
 #define MSR_LT_LOCK_MEMORY	0x2e7
 
@@ -19,6 +21,22 @@ static void pre_mp_init(void)
 		die("Haswell-EP: SMRR unavailable\n");
 }
 
+static void set_boot_ratio(void)
+{
+	if (!(cpuid_ecx(1) & (1 << 7)))
+		return;
+
+	/* Use the fused maximum non-turbo P-state before the PCU leaves
+	 * reset. Keep the remaining performance-control fields intact. */
+	const uint32_t mask = 0xff00;
+	msr_t misc = rdmsr(IA32_MISC_ENABLE);
+	misc.lo |= SPEED_STEP_ENABLE_BIT;
+	wrmsr(IA32_MISC_ENABLE, misc);
+	msr_t perf = rdmsr(IA32_PERF_CTL);
+	perf.lo = (perf.lo & ~mask) | (rdmsr(MSR_PLATFORM_INFO).lo & mask);
+	wrmsr(IA32_PERF_CTL, perf);
+}
+
 static void cpu_init(struct device *dev)
 {
 	/* A self-SMI must have completed before enabling external SMIs. */
@@ -27,10 +45,14 @@ static void cpu_init(struct device *dev)
 		die("Haswell-EP: SMM relocation failed\n");
 
 	intel_microcode_load_unlocked(intel_microcode_find());
+	set_boot_ratio();
 }
 
 static void post_mp_init(void)
 {
+	if (!hswep_pcu_notify(PCU_PHASE_POWER) || !hswep_pcu_notify(PCU_PHASE_COMPLETE))
+		printk(BIOS_ERR, "PCU power initialization incomplete\n");
+
 	/* Lock the IIO memory map after installing the permanent handler. */
 	msr_write(MSR_LT_LOCK_MEMORY, 1);
 	global_smi_enable();

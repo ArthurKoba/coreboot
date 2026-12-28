@@ -49,12 +49,12 @@ static void help(void)
 	if (CONFIG(HASWELL_EP_SPPR_DRY_RUN))
 		printk(BIOS_INFO, "EARLY DIAG sppr-dry csrbbrrrrdd [0-2]: simulation only\n");
 	printk(BIOS_INFO, "EARLY DIAG spd-cached CS: read-only cached SPD, channel and slot\n");
-	printk(BIOS_INFO, "EARLY DIAG memtest: three 1 MiB windows before ECC only\n");
-	printk(BIOS_INFO, "memory-pending: continue (IOSAV zero fill) | step (manual CPU path)\n");
+	printk(BIOS_INFO, "EARLY DIAG memtest: three 1 MiB windows at map-done\n");
+	printk(BIOS_INFO, "memory-pending: continue (boot) | step (manual training)\n");
 	printk(BIOS_INFO, "rows-ready: ecc-test (zero) | ecc-pattern | ecc-cpu | ecc-reverse | ecc-hold\n");
 	printk(BIOS_INFO, "RAW commands: raw <Z|A|P|R|W> CRGBrrrr; raw-status\n");
 	printk(BIOS_INFO, "RAW capability mask=%x; Z is ZQCL, no row/bank address; queue before memory\n", HSWEP_RAW_DIAG_CAPS);
-	printk(BIOS_INFO, "step: memory, ECC, then CBMEM; continue/exit: finish and boot\n");
+	printk(BIOS_INFO, "step: memory, optional ECC, then CBMEM; continue/exit: finish and boot\n");
 }
 
 static void status(const struct early_menu *menu)

@@ -11,6 +11,7 @@ static struct hswep_spd_inventory inventory;
 static struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL];
 static struct hswep_memory_caps caps;
 static struct hswep_rcven_config cfg;
+static const struct ddr4_rcd rcd = { .valid = true };
 static uint32_t global[1024], csr[1024], aux[1024], phy[2][1024], mr[7];
 static uint32_t storage[2048], version;
 static size_t bytes;
@@ -87,6 +88,10 @@ static void init(void)
 	cfg.global = global;
 	cfg.channel[3].csr = csr;
 	cfg.channel[3].aux = aux;
+	cfg.channel[3].ddrio.rcd = &rcd;
+	cfg.channel[3].ddrio.ranks = 2;
+	cfg.channel[3].ddrio.ecc = true;
+	cfg.channel[3].ddrio.x4 = true;
 	cfg.channel[3].ddrio.group[0] = phy[0];
 	cfg.channel[3].ddrio.group[1] = phy[1];
 	global[IMC_INIT_STATE / 4] = IMC_PHY_ACTIVE | IMC_DIMM_RESET_N | IMC_REFRESH_ENABLE;
@@ -129,6 +134,38 @@ static void test_restore(void **state)
 	assert_int_equal(csr[0x20c / 4], 0x2b7);
 	hswep_stash_training();
 	assert_int_equal(saves, 2);
+}
+
+static void test_udimm_restore(void **state)
+{
+	init();
+	struct hswep_spd_endpoint *ep = &inventory.endpoint[1][4];
+	ep->dimm.dimm_type = SPD_DDR4_DIMM_TYPE_UDIMM;
+	ep->dimm.ranks = 1;
+	ep->dimm.sdram_width = 1;
+	ep->dimm.ecc_extension = false;
+	cfg.channel[3].ddrio.rcd = NULL;
+	cfg.channel[3].ddrio.ranks = 1;
+	cfg.channel[3].ddrio.ecc = false;
+	cfg.channel[3].ddrio.x4 = false;
+	assert_true(prepare());
+	aux[RCVEN_RANK_RT / 4] = 0x1234;
+	aux[RCVEN_RANK_IO / 4] = 0x56;
+	phy[1][0x4dc / 4] = UINT32_MAX;
+	seed();
+	assert_true(prepare());
+	aux[RCVEN_RANK_RT / 4] = 0xab00;
+	aux[RCVEN_RANK_IO / 4] = 0xc0;
+	phy[0][0x200 / 4] = 0;
+	phy[0][0x204 / 4] = 0x123456;
+	phy[1][0x440 / 4] = 0x876543;
+	assert_int_equal(hswep_restore_training(&cfg), CACHE_RESTORED);
+	assert_int_equal(probes, 1);
+	assert_int_equal(aux[RCVEN_RANK_RT / 4], 0xab34);
+	assert_int_equal(aux[RCVEN_RANK_IO / 4], 0xc6);
+	assert_int_equal(phy[0][0x200 / 4], 0x284912);
+	assert_int_equal(phy[0][0x204 / 4], 0x123456);
+	assert_int_equal(phy[1][0x440 / 4], 0x876543);
 }
 
 static void test_invalidate(void **state)
@@ -174,6 +211,7 @@ int main(void)
 {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_restore),
+		cmocka_unit_test(test_udimm_restore),
 		cmocka_unit_test(test_invalidate),
 		cmocka_unit_test(test_retry_once),
 	};

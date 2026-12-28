@@ -42,13 +42,15 @@ bool hswep_diag_prepare(struct hswep_trace_plan **trace)
 static bool cpu_fill_ecc(bool checked)
 {
 	struct stopwatch sw;
-	printk(BIOS_INFO, "IMC initializing DRAM ECC\n");
+	if (!checked && !hswep_current_map()->ecc)
+		return true;
+	printk(BIOS_INFO, "IMC initializing DRAM%s\n", checked ? " test" : " ECC");
 	stopwatch_init(&sw);
 	if (!hswep_walk_dram(hswep_current_map(), checked ? DRAM_TEST : DRAM_CLEAR)) {
-		printk(BIOS_ERR, "IMC ECC initialization failed\n");
+		printk(BIOS_ERR, "IMC DRAM walk failed\n");
 		return false;
 	}
-	printk(BIOS_INFO, "IMC ECC initialized in %u ms, CBMEM top=%08lx\n",
+	printk(BIOS_INFO, "IMC DRAM walk completed in %u ms, CBMEM top=%08lx\n",
 	       (unsigned int)stopwatch_duration_msecs(&sw), (unsigned long)cbmem_top());
 	return true;
 }

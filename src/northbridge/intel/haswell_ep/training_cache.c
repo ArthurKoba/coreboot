@@ -8,7 +8,7 @@
 #include "training_cache.h"
 
 /* Invalidate on any change to the register layout or training policy. */
-#define TRAINING_VERSION 2
+#define TRAINING_VERSION 3
 
 struct hswep_training_key {
 	uint32_t cpu, capid1, capid3, capid4, capid6;
@@ -60,9 +60,12 @@ bool hswep_prepare_training_cache(
 
 		/* Match the complete SPD by physical channel, including serial number. */
 		const struct dimm_attr_ddr4_st *dimm = slots[ch][0].dimm;
-		if (!dimm || slots[ch][0].state != HSWEP_SLOT_POPULATED ||
-		    !dimm->ecc_extension || dimm->ranks != HSWEP_TX_RANKS ||
-		    dimm->dimm_type != SPD_DDR4_DIMM_TYPE_RDIMM)
+		if (!dimm || slots[ch][0].state != HSWEP_SLOT_POPULATED)
+			return false;
+		const bool rdimm = dimm->dimm_type == SPD_DDR4_DIMM_TYPE_RDIMM;
+		if ((!rdimm && dimm->dimm_type != SPD_DDR4_DIMM_TYPE_UDIMM) ||
+		    dimm->ecc_extension != rdimm || dimm->ranks != (rdimm ? 2 : 1) ||
+		    dimm->sdram_width != (rdimm ? 0 : 1))
 			return false;
 		for (unsigned int seg = 0; seg < ARRAY_SIZE(inventory->endpoint); seg++) {
 			for (unsigned int sa = 0; sa < ARRAY_SIZE(inventory->endpoint[seg]); sa++) {
@@ -101,19 +104,22 @@ static bool transfer_channel(const struct hswep_rcven_config *cfg, unsigned int 
 	volatile uint8_t *csr = cfg->channel[ch].csr;
 	const struct hswep_ddrio_feedback_config *d = &cfg->channel[ch].ddrio;
 
-	if (!field(aux + RCVEN_RANK_RT, 0xffff, &s->rt, restore) ||
-	    !field(aux + RCVEN_RANK_IO, 0xff, &s->io, restore) ||
+	const unsigned int ranks = d->ranks;
+	if (!ranks || ranks > HSWEP_TX_RANKS)
+		return false;
+	if (!field(aux + RCVEN_RANK_RT, (1u << (8 * ranks)) - 1, &s->rt, restore) ||
+	    !field(aux + RCVEN_RANK_IO, (1u << (4 * ranks)) - 1, &s->io, restore) ||
 	    !field(aux + RCVEN_IO_COMP, 0xff, &s->comp, restore) ||
 	    !field(csr + 0x20c, 0x700, &s->cycle, restore))
 		return false;
 
-	for (unsigned int n = 0; n < 2 * HSWEP_MAX_LANES; n++) {
+	for (unsigned int n = 0; n < ddrio_nibbles(d); n++) {
 		volatile uint8_t *byte = ddrio_byte(d, n / 2);
 		volatile uint8_t *base = byte + (n % 2) * 0x100;
 		const uint32_t reference = read32(byte + 0x2dc);
 		if (reference == UINT32_MAX)
 			return false;
-		for (unsigned int r = 0; r < HSWEP_TX_RANKS; r++) {
+		for (unsigned int r = 0; r < ranks; r++) {
 			struct nibble_state *lane = &s->lane[r][n];
 			volatile uint8_t *rank = base + 4 * r;
 			uint32_t data = tx_phase_word(reference, lane->phase_offset);

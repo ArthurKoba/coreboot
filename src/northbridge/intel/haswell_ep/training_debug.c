@@ -364,7 +364,7 @@ bool training_debug_level(const char *args, unsigned int length)
 		goto reject;
 	unsigned int ch = request >> 12, rank = (request >> 8) & 15;
 	if (ch >= HSWEP_CHANNELS || rank >= 2 || !(eye.aligned[ch] & (1u << rank)) ||
-	    (request & 0xff) > 1 || !eye.cfg.channel[ch].ddrio.rcd)
+	    (request & 0xff) > 1)
 		goto reject;
 	level.tag = tag;
 	level.ch = ch;
@@ -418,11 +418,13 @@ bool training_debug_tx(const char *args, unsigned int length)
 		goto reject;
 	unsigned int ch = request >> 12, rank = (request >> 8) & 15;
 	if (ch >= HSWEP_CHANNELS || rank >= 2 || !(eye.aligned[ch] & (1u << rank)) ||
-	    ((centering || probe) && (request & 0xff) > 1) ||
-	    (probe && (rank || plan.sample[ch].rank[1].wl.valid !=
-		       (1u << (2 * HSWEP_MAX_LANES)) - 1)) ||
-	    plan.sample[ch].rank[rank].wl.valid != (1u << (2 * HSWEP_MAX_LANES)) - 1)
+	    ((centering || probe) && (request & 0xff) > 1) || (probe && rank))
 		goto reject;
+	const struct hswep_ddrio_feedback_config *d = &eye.cfg.channel[ch].ddrio;
+	const unsigned int end = probe ? d->ranks : rank + 1;
+	for (unsigned int r = rank; r < end; r++)
+		if (plan.sample[ch].rank[r].wl.valid != ddrio_nibble_mask(d))
+			goto reject;
 	tx.tag = tag;
 	tx.ch = ch;
 	tx.rank = rank;

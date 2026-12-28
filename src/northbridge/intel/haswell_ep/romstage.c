@@ -9,7 +9,9 @@
 #include <commonlib/helpers.h>
 #include <cpu/x86/msr.h>
 #include <halt.h>
+#include <memory_info.h>
 #include <reset.h>
+#include <smbios.h>
 #include <timer.h>
 #include <romstage_common.h>
 #include <romstage_handoff.h>
@@ -18,6 +20,7 @@
 #include <string.h>
 #include "ecc.h"
 #include "early_fabric.h"
+#include "pcu.h"
 #include "romstage.h"
 #include "training_debug.h"
 #include "training_cache.h"
@@ -140,6 +143,7 @@ bool hswep_read_memory_caps(struct hswep_memory_caps *caps)
 }
 
 static struct hswep_spd_inventory inventory;
+static struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL];
 static bool spd_controller_uncertain;
 
 static uint32_t spd_read_config(void *ctx, unsigned int reg)
@@ -182,7 +186,7 @@ static void report_timing_candidate(void)
 
 		if (bus >= 0) {
 			capid5 = read_config(PCI_DEV(bus, 30, 3), 0x98);
-			if (read_config(PCI_DEV(bus, 30, 1), 0) == 0x2f998086)
+			if (read_config(PCI_DEV(bus, 30, 1), 0) == HSWEP_PCU1_ID)
 				clock = read_config(PCI_DEV(bus, 30, 1), 0x98);
 		}
 		printk(BIOS_INFO,
@@ -421,10 +425,34 @@ bool hswep_init_cbmem(void)
 	return cbmem_online();
 }
 
+/* Use the exact slot mapping and data rate accepted by RAM init. */
+static void save_dimm_info(void)
+{
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+		for (unsigned int slot = 0; slot < HSWEP_SLOTS_PER_CHANNEL; slot++) {
+			const struct hswep_dimm_slot *s = &slots[ch][slot];
+
+			if (s->state != HSWEP_SLOT_POPULATED)
+				continue;
+			if (spd_add_smbios17_ddr4(ch, slot, inventory.candidate_mts,
+						  s->dimm) != CB_SUCCESS)
+				printk(BIOS_WARNING, "Cannot save DIMM info CH%u slot%u\n",
+				       ch, slot);
+		}
+	}
+
+	struct memory_info *info = cbmem_find(CBMEM_ID_MEMINFO);
+	if (info)
+		info->ecc_type = memory_map.ecc ? MEMORY_ARRAY_ECC_SINGLE_BIT :
+			MEMORY_ARRAY_ECC_NONE;
+}
+
 bool hswep_prepare_handoff(void)
 {
 	if (!cbmem_online() || romstage_handoff_init(false) < 0)
 		return false;
+	if (CONFIG(GENERATE_SMBIOS_TABLES))
+		save_dimm_info();
 	hswep_stash_training();
 	return true;
 }
@@ -447,12 +475,14 @@ bool hswep_begin_normal(void)
 	if (CONFIG(HASWELL_EP_DIAGNOSTICS))
 		training_debug_release();
 	map_state = MAP_FAILED;
-	return hswep_enter_normal(&decoders, &memory_map);
+	return hswep_enter_normal(&decoders, &memory_map) &&
+	       hswep_pcu_notify(PCU_PHASE_MEMORY);
 }
 
 bool hswep_finish_memory(void)
 {
-	return hswep_begin_normal() && hswep_complete_handoff(&decoders) && hswep_finish_normal();
+	return hswep_begin_normal() && hswep_complete_handoff(&decoders, &memory_map) &&
+	       hswep_finish_normal();
 }
 
 bool hswep_finish_normal(void)
@@ -515,10 +545,8 @@ static bool full_training(struct hswep_rcven_config *training,
 		printk(BIOS_INFO, "IMC CH%u rank masks present=%x aligned=%x MPR centered=%x\n",
 		       ch, ranks, rcven, mpr);
 	}
-	/* The supported dual-rank RDIMM uses separate x4 feedback.
-	 * Leave x8 on the read path until its shared strobe is trained. */
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
-		if (!read_ranks[ch] || !training->channel[ch].ddrio.rcd)
+		if (!read_ranks[ch])
 			continue;
 		unsigned int passed = 0;
 		for (unsigned int rank = 0; read_ranks[ch] >> rank; rank++) {
@@ -549,6 +577,11 @@ static bool full_training(struct hswep_rcven_config *training,
 	if (rx_channels != plan->channel_mask || aligned != plan->channel_mask ||
 	    centered != plan->channel_mask || leveled != plan->channel_mask)
 		return false;
+	/* Explicit diagnostics may capture RX and WL even without a TX profile. */
+	if (!hswep_tx_rate_supported(training->mts)) {
+		printk(BIOS_INFO, "IMC diagnostics stop before TX at %u MT/s\n", training->mts);
+		return false;
+	}
 	unsigned int written = 0;
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 		if (!(leveled & (1u << ch)))
@@ -576,14 +609,15 @@ static bool full_training(struct hswep_rcven_config *training,
 		if (!(written & (1u << ch)))
 			continue;
 		unsigned int passed = 0;
-		for (unsigned int rank = 0; rank < HSWEP_TX_RANKS; rank++) {
+		for (unsigned int rank = 0; plan->slot[ch][0].rank_mask >> rank; rank++) {
 			struct hswep_tx_eye eye;
 			enum hswep_wl_status status = hswep_train_tx_eye(
 				training, ch, rank, &eye);
 			if (status == WL_UNSAFE)
 				die("IMC TxDQ cleanup failed; reinitialize IMC\n");
 			unsigned int min_width = HSWEP_TX_PHASES;
-			for (unsigned int b = 0; b < ARRAY_SIZE(eye.width); b++)
+			const unsigned int bits = ddrio_nibbles(&training->channel[ch].ddrio);
+			for (unsigned int b = 0; b < bits; b++)
 				min_width = MIN(min_width, eye.width[b]);
 			printk(BIOS_INFO, "IMC CH%u rank%u TxDQ valid=%05x errors=%05x "
 			       "min=%u status=%u\n", ch, rank, eye.valid, eye.errors,
@@ -611,7 +645,6 @@ void hswep_force_training(bool diagnostic)
 
 bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_target target)
 {
-	struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL];
 	struct hswep_imc_geometry plan;
 	struct hswep_imc_config cfg = { .global = hswep_imc0_config() };
 	struct hswep_memory_caps caps;
@@ -630,18 +663,19 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 	/* Reject unsupported populations before changing any controller state. */
 	struct hswep_ddr4_policy policy;
 	const uint32_t cpu_id = cpuid_eax(1);
-	/* Single-rank x8 has read-path diagnostics only. NORMAL requires the
-	 * trained dual-rank x4 RDIMM path and its ECC lane. */
-	if (!plan.ecc && !CONFIG(HASWELL_EP_DIAGNOSTICS)) {
-		printk(BIOS_ERR, "Haswell-EP native boot requires a supported ECC RDIMM\n");
-		return false;
-	}
 	if (cpu_id != 0x306f2 || !mainboard_ddr4_policy(slots, &policy)) {
 		printk(BIOS_ERR, "Haswell-EP common DDRIO profile unavailable\n");
 		return false;
 	}
 	if (CONFIG(HASWELL_EP_DDR4_2400_DRAFT))
 		hswep_diag_draft(&caps, &plan);
+	const bool diagnostics = CONFIG(HASWELL_EP_DIAGNOSTICS) &&
+		(diagnostic_training || (trace && trace->count) || training_debug_armed());
+	if (!diagnostics && !hswep_tx_rate_supported(inventory.candidate_mts)) {
+		printk(BIOS_ERR, "Haswell-EP TX training unavailable at %u MT/s\n",
+		       inventory.candidate_mts);
+		return false;
+	}
 	const bool rdimm = plan.slot[__builtin_ctz(plan.channel_mask)][0].rcd.valid;
 	uint32_t mr[7];
 	if (!hswep_plan_mrs(&inventory.candidate, inventory.candidate_mts, &policy, mr)) {
@@ -657,10 +691,12 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 	printk(BIOS_INFO, "Haswell-EP IMC geometry programmed: %u MiB channels=%02x ECC-capable=%u\n",
 	       plan.total_mib, plan.channel_mask, plan.ecc);
 	/* Legacy PCI and ECAM must identify the same PCU function. */
-	if (read_config(PCI_DEV(bus, 30, 1), 0) != 0x2f998086u) {
+	if (read_config(PCI_DEV(bus, 30, 1), 0) != HSWEP_PCU1_ID) {
 		printk(BIOS_ERR, "PCU clock function unavailable\n");
 		return false;
 	}
+	if (!hswep_pcu_notify(PCU_PHASE_UNCORE))
+		return false;
 	const enum hswep_clock_request_result clock = hswep_request_mem_clock(
 		(void *)HSWEP_ECAM_FN(bus, 30, 1), cfg.global,
 		inventory.candidate_mts, caps.max_mts);
@@ -727,8 +763,14 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 		};
 		struct hswep_ddrio_feedback_config feedback[HSWEP_CHANNELS] = { 0 };
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
-			if (plan.slot[ch][0].rcd.valid)
-				feedback[ch].rcd = &plan.slot[ch][0].rcd;
+			const struct dimm_attr_ddr4_st *dimm = slots[ch][0].dimm;
+			if (dimm) {
+				feedback[ch].ranks = dimm->ranks;
+				feedback[ch].ecc = dimm->ecc_extension;
+				feedback[ch].x4 = policy.x4;
+				if (dimm->rcd.valid)
+					feedback[ch].rcd = &dimm->rcd;
+			}
 			unsigned int dev = ch < 2 ? 20 : 23;
 			for (unsigned int i = 0; i < 2; i++) {
 				unsigned int fn = 4 + 2 * (ch & 1) + i;
@@ -823,8 +865,7 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 		       plan.channel_mask, rx_channels);
 		struct stopwatch sw;
 		stopwatch_init(&sw);
-		const bool cacheable = rdimm && !diagnostic_training && (!trace || !trace->count) &&
-			(!CONFIG(HASWELL_EP_DIAGNOSTICS) || !training_debug_armed()) &&
+		const bool cacheable = !diagnostics &&
 			target != HSWEP_ROWS &&
 			rx_channels == plan.channel_mask &&
 			hswep_prepare_training_cache(slots, &inventory, &caps, cpu_id, capid4,
@@ -869,7 +910,7 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 		printk(BIOS_INFO, "IMC DRAM map ready low=%u top=%u MiB\n",
 		       memory_map.low_mib, memory_map.top_mib);
 		if (target == HSWEP_IOSAV)
-			return rdimm && plan.ecc;
+			return true;
 		if (CONFIG(HASWELL_EP_SPPR_NATIVE) && target == HSWEP_ROWS) {
 			if (!rdimm || !plan.ecc || (caps.capid6 & (1u << 29)))
 				return false;
@@ -892,9 +933,15 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 bool hswep_start_memory(struct hswep_trace_plan *trace, enum hswep_memory_target target)
 {
 	const bool inventory_ok = hswep_collect_spd();
-	const bool initialized = inventory_ok && hswep_initialize_memory(trace, target);
+	bool initialized = inventory_ok && hswep_initialize_memory(trace, target);
 	const bool retry = initialized && map_state == MAP_RESET_REQUIRED;
 
+	/* The replay marker covers NORMAL, the CPU probe and the final MCA
+	 * check as well as the IOSAV probe. A PCU reset precedes all of them.
+	 */
+	if (initialized && !retry && target == HSWEP_IOSAV)
+		initialized = map_state == MAP_READY && hswep_finish_boot_memory() &&
+			      map_state == MAP_DONE;
 	if (!initialized && replayed) {
 		/* Preserve the reset marker so the next attempt cannot replay. */
 		printk(BIOS_WARNING, "IMC cache rejected, resetting for full training\n");
@@ -919,8 +966,7 @@ bool hswep_start_memory(struct hswep_trace_plan *trace, enum hswep_memory_target
 bool hswep_start_boot_memory(struct hswep_trace_plan *trace)
 {
 	hswep_check_mca(HSWEP_MCA_SNAPSHOT);
-	return hswep_start_memory(trace, HSWEP_IOSAV) && map_state == MAP_READY &&
-	       hswep_boot_iosav() && map_state == MAP_DONE;
+	return hswep_start_memory(trace, HSWEP_IOSAV);
 }
 
 void __noreturn romstage_main(void)

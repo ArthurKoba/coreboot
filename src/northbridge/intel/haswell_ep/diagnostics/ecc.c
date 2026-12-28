@@ -23,7 +23,7 @@ bool hswep_test_ecc_scrub(enum hswep_ecc_mode mode)
 	 * MRC_DONE and use the exact same map and reader as the sequencer. */
 	if (mode != HSWEP_ECC_CPU && !hswep_iosav_scrub(map, dev, mode))
 		return false;
-	if (!hswep_begin_normal() || !hswep_complete_handoff(dev))
+	if (!hswep_begin_normal() || !hswep_complete_handoff(dev, map))
 		return false;
 	if (mode == HSWEP_ECC_CPU) {
 		stopwatch_init(&sw);

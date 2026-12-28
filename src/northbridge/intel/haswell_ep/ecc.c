@@ -192,22 +192,30 @@ bool hswep_iosav_scrub(const struct hswep_memory_map *map, const struct hswep_de
 	return iosav_restore_registers(control, ARRAY_SIZE(control)) && ok;
 }
 
-/* Initialize every rank before NORMAL. CPU readback is diagnostic only. */
-bool hswep_boot_iosav(void)
+static bool initialize_ecc(const struct hswep_memory_map *map)
 {
 	const struct hswep_decoders *dev = hswep_current_decoders();
 	struct stopwatch sw;
 
-	if (read32(dev->imc + IMC_MCMTR) != (IMC_DDR4_TRAINING_MODE | IMC_ECC_ENABLE) ||
-	    !hswep_check_mca(HSWEP_MCA_DELTA))
+	if (read32(dev->imc + IMC_MCMTR) != training_mode(true))
 		return false;
 	stopwatch_init(&sw);
-	if (!hswep_iosav_scrub(hswep_current_map(), dev, HSWEP_ECC_ZERO)) {
+	if (!hswep_iosav_scrub(map, dev, HSWEP_ECC_ZERO)) {
 		printk(BIOS_ERR, "IMC IOSAV ECC initialization failed\n");
 		return false;
 	}
 	printk(BIOS_INFO, "IMC IOSAV ECC initialized in %u ms\n",
 	       (unsigned int)stopwatch_duration_msecs(&sw));
+	return true;
+}
+
+/* Both profiles must complete NORMAL and the CPU test before CBMEM. */
+bool hswep_finish_boot_memory(void)
+{
+	const struct hswep_memory_map *map = hswep_current_map();
+
+	if (!hswep_check_mca(HSWEP_MCA_DELTA) || (map->ecc && !initialize_ecc(map)))
+		return false;
 	if (!hswep_finish_memory() || !hswep_check_mca(HSWEP_MCA_DELTA)) {
 		hswep_abort_memory();
 		return false;
