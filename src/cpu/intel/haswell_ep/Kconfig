@@ -13,6 +13,16 @@ config CPU_INTEL_HASWELL_EP
 
 if CPU_INTEL_HASWELL_EP
 
+config HASWELL_EP_CPU_RATIO
+	bool "Allow boot-time turbo ratio selection"
+	default n
+	help
+	  Allow the cpu_ratio_mode option or the diagnostic console to
+	  request factory turbo or one additional bin per active-core
+	  count on an unlocked CPU with up to eight cores. Leave voltage
+	  and power limits unchanged.
+	  Console requests take priority for a single boot.
+
 config SMM_TSEG_SIZE
 	hex
 	default 0x800000

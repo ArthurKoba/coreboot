@@ -11,6 +11,8 @@
 #include <halt.h>
 #include <northbridge/intel/haswell_ep/pcu.h>
 
+#include "ratio.h"
+
 #define MSR_LT_LOCK_MEMORY	0x2e7
 
 static void pre_mp_init(void)
@@ -28,13 +30,8 @@ static void set_boot_ratio(void)
 
 	/* Use the fused maximum non-turbo P-state before the PCU leaves
 	 * reset. Keep the remaining performance-control fields intact. */
-	const uint32_t mask = 0xff00;
-	msr_t misc = rdmsr(IA32_MISC_ENABLE);
-	misc.lo |= SPEED_STEP_ENABLE_BIT;
-	wrmsr(IA32_MISC_ENABLE, misc);
-	msr_t perf = rdmsr(IA32_PERF_CTL);
-	perf.lo = (perf.lo & ~mask) | (rdmsr(MSR_PLATFORM_INFO).lo & mask);
-	wrmsr(IA32_PERF_CTL, perf);
+	msr_set(IA32_MISC_ENABLE, SPEED_STEP_ENABLE_BIT);
+	hswep_request_ratio(hswep_base_ratio());
 }
 
 static void cpu_init(struct device *dev)
@@ -56,12 +53,17 @@ static void post_mp_init(void)
 	if (CONFIG(BOOT_DEVICE_MEMORY_MAPPED))
 		mtrr_use_temp_range(CACHE_ROM_BASE, CACHE_ROM_SIZE, MTRR_TYPE_WRPROT);
 
-	if (!hswep_pcu_notify(PCU_PHASE_POWER) || !hswep_pcu_notify(PCU_PHASE_COMPLETE))
+	const bool ready = hswep_pcu_notify(PCU_PHASE_POWER) &&
+			   hswep_pcu_notify(PCU_PHASE_COMPLETE);
+	if (!ready)
 		printk(BIOS_ERR, "PCU power initialization incomplete\n");
 
 	/* Lock the IIO memory map after installing the permanent handler. */
 	msr_write(MSR_LT_LOCK_MEMORY, 1);
 	global_smi_enable();
+
+	if (CONFIG(HASWELL_EP_CPU_RATIO) && ready)
+		hswep_configure_ratio();
 }
 
 static int get_cpu_count(void)

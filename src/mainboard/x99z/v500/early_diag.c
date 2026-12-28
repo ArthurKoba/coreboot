@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <arch/io.h>
+#include <cbmem.h>
+#include <cpu/intel/haswell_ep/ratio.h>
 #include <console/console.h>
 #include <console/uart.h>
 #include <delay.h>
@@ -29,6 +31,7 @@ struct early_menu {
 	struct hswep_early_diag_line input;
 	uintptr_t base;
 	enum hswep_early_diag_stage attempted;
+	enum hswep_ratio_mode ratio;
 	bool trace_enabled;
 	bool udr_saved;
 	bool original_mark;
@@ -38,6 +41,8 @@ static void help(void)
 {
 	printk(BIOS_INFO, "EARLY DIAG commands: help ping reset identity status next step continue exit trace "
 	       "trace-on trace-off udr mark-on mark-off\n");
+	if (CONFIG(HASWELL_EP_CPU_RATIO))
+		printk(BIOS_INFO, "CPU: cpu | cpu stock | cpu turbo | cpu +1 (one boot)\n");
 	printk(BIOS_INFO, "CPU fan: fan | fan auto | fan full\n");
 	if (CONFIG(HASWELL_EP_DDR4_2400_RESEARCH_DIAGNOSTICS))
 		printk(BIOS_INFO, "EARLY DIAG DDR commands: pcu imc ddr-plan "
@@ -150,6 +155,15 @@ static void continue_boot(struct early_menu *menu)
 		return;
 	}
 	menu->udr_saved = false;
+	if (CONFIG(HASWELL_EP_CPU_RATIO) && menu->ratio != HSWEP_RATIO_DEFAULT) {
+		enum hswep_ratio_mode *request = cbmem_add(CBMEM_ID_HSWEP_RATIO,
+							     sizeof(*request));
+		if (!request) {
+			printk(BIOS_ERR, "CPU ratio handoff unavailable\n");
+			return;
+		}
+		*request = menu->ratio;
+	}
 	menu->attempted = HSWEP_DIAG_HANDOFF;
 	if (!hswep_early_diag_boot())
 		status(menu);
@@ -268,6 +282,31 @@ static void raw_status(void)
 	       r.initial_global, r.last_global, r.initial_channels, r.last_channels);
 }
 
+static void cpu_ratio_command(struct early_menu *menu, enum hswep_early_diag_command command)
+{
+	if (!CONFIG(HASWELL_EP_CPU_RATIO)) {
+		printk(BIOS_INFO, "CPU ratio control unavailable\n");
+		return;
+	}
+	if (command == HSWEP_DIAG_CPU_STOCK)
+		menu->ratio = HSWEP_RATIO_STOCK;
+	else if (command == HSWEP_DIAG_CPU_TURBO)
+		menu->ratio = HSWEP_RATIO_TURBO;
+	else if (command == HSWEP_DIAG_CPU_PLUS_ONE)
+		menu->ratio = HSWEP_RATIO_PLUS_ONE;
+
+	static const char *const names[] = {
+		[HSWEP_RATIO_STOCK] = "stock",
+		[HSWEP_RATIO_TURBO] = "turbo",
+		[HSWEP_RATIO_PLUS_ONE] = "+1",
+		[HSWEP_RATIO_DEFAULT] = "default",
+	};
+	const struct hswep_ratio_info info = hswep_ratio_info();
+	printk(BIOS_INFO, "CPU base=%u turbo1=%u programmable=%u bins=%u override=%u next=%s\n",
+	       info.base, info.turbo, info.programmable, info.bins, info.override_active,
+	       names[menu->ratio]);
+}
+
 static void dispatch(struct early_menu *menu, enum hswep_early_diag_command command)
 {
 	switch (command) {
@@ -284,6 +323,12 @@ static void dispatch(struct early_menu *menu, enum hswep_early_diag_command comm
 	case HSWEP_DIAG_IDENTITY:
 		printk(BIOS_INFO, "EARLY DIAG board=X99Z-V500 stage=pre-memory\n");
 		status(menu);
+		break;
+	case HSWEP_DIAG_CPU:
+	case HSWEP_DIAG_CPU_STOCK:
+	case HSWEP_DIAG_CPU_TURBO:
+	case HSWEP_DIAG_CPU_PLUS_ONE:
+		cpu_ratio_command(menu, command);
 		break;
 	case HSWEP_DIAG_FAN:
 	case HSWEP_DIAG_FAN_AUTO:
@@ -421,6 +466,7 @@ void mainboard_early_diag(struct hswep_trace_plan *trace)
 {
 	struct early_menu menu = {
 		.trace = trace,
+		.ratio = HSWEP_RATIO_DEFAULT,
 		.base = uart_platform_base(CONFIG_UART_FOR_CONSOLE),
 	};
 

@@ -19,6 +19,16 @@ static void test_commands(void **state)
 	(void)state;
 	struct hswep_early_diag_line line = { 0 };
 	enum hswep_early_diag_command command = HSWEP_DIAG_INVALID;
+	assert_int_equal(feed(&line, "cpu\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_CPU);
+	assert_int_equal(feed(&line, "cpu turbo\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_CPU_TURBO);
+	assert_int_equal(feed(&line, "cpu +1\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_CPU_PLUS_ONE);
+	assert_int_equal(feed(&line, "cpu +2\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+	assert_int_equal(feed(&line, "cpu stock\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_CPU_STOCK);
 	assert_int_equal(feed(&line, "fan\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_FAN);
 	assert_int_equal(feed(&line, "fan auto\n", &command), 1);
