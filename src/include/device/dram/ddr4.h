@@ -74,6 +74,7 @@ struct dimm_attr_ddr4_st {
 	u8 row_bits, column_bits, bank_address_bits, bank_group_bits;
 	u8 bus_extension_code;
 	bool monolithic, symmetric_ranks;
+	u16 max_speed_mts;
 };
 
 typedef u8 spd_ddr4_raw_data[SPD_SIZE_MAX_DDR4];

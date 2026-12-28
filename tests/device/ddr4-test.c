@@ -200,6 +200,8 @@ static void ddr4_rev10_rdimm_test(void **state)
 			0x01, 0x65, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
 		[240] = 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x54, 0xed,
+		[320] = 0x80, 0xce,
+		[350] = 0x80, 0xad,
 	};
 	struct dimm_attr_ddr4_st d = { 0 };
 	struct ddr4_spd_timings t;
@@ -208,6 +210,8 @@ static void ddr4_rev10_rdimm_test(void **state)
 	assert_int_equal(d.dimm_type, SPD_DDR4_DIMM_TYPE_RDIMM);
 	assert_int_equal(d.ranks, 2);
 	assert_int_equal(d.size_mb, 16384);
+	assert_int_equal(d.manufacturer_id, 0xce80);
+	assert_int_equal(d.max_speed_mts, 2133);
 	assert_int_equal(d.sdram_width, 0);
 	assert_true(d.ecc_extension);
 	assert_true(d.rcd.valid && d.rcd.mirrored);

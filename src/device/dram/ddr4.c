@@ -120,6 +120,15 @@ uint16_t ddr4_speed_mhz_to_reported_mts(uint16_t speed_mhz)
 	return 0;
 }
 
+/* JEDEC 21-C Annex L, base configuration bytes 17-45 and 117-125.
+ * Use the same MTB/FTB arithmetic as the Cavium BDK DDR4 initialization
+ * and keep the result independent of that controller's register layout.
+ */
+static int32_t ddr4_time_ps(unsigned int mtb, uint8_t fine)
+{
+	return (int32_t)mtb * 125 + (int8_t)fine;
+}
+
 /**
  * \brief Decode the raw SPD data
  *
@@ -242,23 +251,21 @@ int spd_decode_ddr4(struct dimm_attr_ddr4_st *dimm, spd_ddr4_raw_data spd)
 	dimm->monolithic = !(spd[6] & 0x80);
 	dimm->symmetric_ranks = !(spd[12] & 0x40);
 
-	/* make sure we have the manufacturing information block */
+	/* tCKAVGmin describes the module, independent of the selected IMC bin. */
+	const int32_t tck = ddr4_time_ps(spd[18], spd[125]);
+	const unsigned int mhz = tck > 0 ? 1000000 / tck : 0;
+	dimm->max_speed_mts = !spd[17] && mhz >= ddr4_speeds[DDR4_1600].min_clock_mhz &&
+		mhz <= ddr4_speeds[DDR4_3200].max_clock_mhz ?
+		ddr4_speed_mhz_to_reported_mts(mhz) : 0;
+
+	/* The module manufacturer can differ from the DRAM manufacturer. */
 	if (spd_bytes_used > 320) {
-		dimm->manufacturer_id = (spd[351] << 8) | spd[350];
+		dimm->manufacturer_id = (spd[321] << 8) | spd[320];
 		memcpy(dimm->part_number, &spd[329], SPD_DDR4_PART_LEN);
 		dimm->part_number[SPD_DDR4_PART_LEN] = 0;
 		memcpy(dimm->serial_number, &spd[325], sizeof(dimm->serial_number));
 	}
 	return SPD_STATUS_OK;
-}
-
-/* JEDEC 21-C Annex L, base configuration bytes 17-45 and 117-125.
- * Use the same MTB/FTB arithmetic as the Cavium BDK DDR4 initialization
- * and keep the result independent of that controller's register layout.
- */
-static int32_t ddr4_time_ps(unsigned int mtb, uint8_t fine)
-{
-	return (int32_t)mtb * 125 + (int8_t)fine;
 }
 
 static uint32_t ddr4_spd_word(const uint8_t *p)
@@ -466,7 +473,8 @@ enum cb_err spd_add_smbios17_ddr4(const u8 channel, const u8 slot, const u16 sel
 	dimm = &mem_info->dimm[mem_info->dimm_cnt];
 	if (info->size_mb) {
 		dimm->ddr_type = MEMORY_TYPE_DDR4;
-		dimm->ddr_frequency = selected_freq;
+		dimm->configured_speed_mts = selected_freq;
+		dimm->max_speed_mts = info->max_speed_mts;
 		dimm->dimm_size = info->size_mb;
 		dimm->channel_num = channel;
 		dimm->rank_per_dimm = info->ranks;
