@@ -631,7 +631,12 @@ static bool full_training(struct hswep_rcven_config *training,
 	return tx_centered == plan->channel_mask;
 }
 
-static struct hswep_ddr_limit ddr_limit = { .mts = 2666 };
+/* In the diagnostic console, only an explicit ddr-max requests an OC bin.
+ * A zero ceiling leaves the standard SPD/DMFC candidate unchanged.
+ */
+static struct hswep_ddr_limit ddr_limit = {
+	.mts = CONFIG(HASWELL_EP_DIAGNOSTICS) ? 0 : 2666,
+};
 
 void hswep_set_ddr_limit(const char *text)
 {
@@ -970,8 +975,7 @@ bool hswep_start_memory(struct hswep_trace_plan *trace, enum hswep_memory_target
 		board_reset();
 	}
 	if (wellsburg_arm_dram_reset(retry)) {
-		if (CONFIG(HASWELL_EP_DIAGNOSTICS) &&
-		    (ddr_limit.mts != 2666 || ddr_limit.wtr_s || ddr_limit.wtr_l))
+		if (CONFIG(HASWELL_EP_DIAGNOSTICS) && ddr_limit.mts)
 			printk(BIOS_INFO, "Repeat ddr-max %u %02u %02u before step after reset\n",
 			       ddr_limit.mts, ddr_limit.wtr_s, ddr_limit.wtr_l);
 		printk(BIOS_INFO, "PCU clock ratio changed, resetting to apply it\n");

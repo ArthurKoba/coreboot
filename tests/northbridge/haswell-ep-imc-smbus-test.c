@@ -2167,6 +2167,7 @@ static void test_udimm_oc(void **unused)
 		assert_int_equal(seq_csr[3][0x238 / 4], 0xc1903f);
 		assert_int_equal(seq_csr[3][0x240 / 4], (cases[i].exit_delay << 8) | 0x60);
 	}
+	assert_false(hswep_select_udimm_oc(&plan, &f.timing, unlocked, 0, 0xc1e, 0, &timings));
 	assert_false(hswep_select_udimm_oc(&plan, &f.timing, unlocked, 0, 0xc1e, 2133, &timings));
 	assert_int_equal(hswep_select_udimm_oc(&plan, &f.timing, unlocked, 0, 0xc1e,
 					      2400, &timings), 2400);
