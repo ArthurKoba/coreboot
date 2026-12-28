@@ -1,14 +1,20 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
+#include <arch/pci_io_cfg.h>
 #include <bootblock_common.h>
 #include <console/console.h>
 #include <device/pnp_ops.h>
 #include <halt.h>
 #include <stdint.h>
+#include <southbridge/intel/common/lpc_def.h>
 #include <southbridge/intel/wellsburg/gpio.h>
+#include <southbridge/intel/wellsburg/lpc.h>
 #include <superio/nuvoton/common/nuvoton.h>
 #include <superio/nuvoton/nct6779d/nct6779d.h>
 
+#include "hwm.h"
+
+#define SIO_HWM		PNP_DEV(0x2e, NCT6779D_HWM_FPLED)
 #define SIO_GLOBAL	PNP_DEV(0x2e, 0)
 #define SIO_COMA	PNP_DEV(0x2e, NCT6779D_SP1)
 
@@ -41,8 +47,22 @@ static const struct pch_gpio_masked_bank gpio_map[PCH_GPIO_BANKS] = {
 	  .input = 0x00000300 },
 };
 
+/* Make the monitor available during memory training. Leave pin mux,
+ * fan outputs and the second I/O range of the shared HWM/LED LDN alone.
+ */
+static void enable_hwm(void)
+{
+	pci_io_write_config32(LPC_DEV, LPC_GEN1_DEC, LPC_IO(HWM_BASE, 8));
+	nuvoton_pnp_enter_conf_state(SIO_HWM);
+	pnp_set_logical_device(SIO_HWM);
+	pnp_set_iobase(SIO_HWM, PNP_IDX_IO0, HWM_BASE);
+	pnp_unset_and_set_config(SIO_HWM, PNP_IDX_EN, 0, 1);
+	nuvoton_pnp_exit_conf_state(SIO_HWM);
+}
+
 void bootblock_mainboard_init(void)
 {
+	enable_hwm();
 	if (wellsburg_configure_gpio(gpio_map))
 		printk(BIOS_INFO, "X99Z-V500: PCH GPIO ready at %04x\n", WELLSBURG_GPIOBASE);
 	else
