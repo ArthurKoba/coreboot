@@ -18,6 +18,8 @@
 #include <northbridge/intel/haswell_ep/ddr_diag_menu.h>
 #endif
 
+#include "hwm.h"
+
 #define COMA_BASE 0x3f8
 #define UART_RX_ERRORS (UART8250_LSR_OE | UART8250_LSR_PE | UART8250_LSR_FE | UART8250_LSR_BI)
 
@@ -35,6 +37,7 @@ static void help(void)
 {
 	printk(BIOS_INFO, "EARLY DIAG commands: help ping reset identity status next step continue exit trace "
 	       "trace-on trace-off udr mark-on mark-off\n");
+	printk(BIOS_INFO, "CPU fan: fan | fan auto | fan full\n");
 	if (CONFIG(HASWELL_EP_DDR4_2400_RESEARCH_DIAGNOSTICS))
 		printk(BIOS_INFO, "EARLY DIAG DDR commands: pcu imc ddr-plan "
 		       "ddr-trace-on ddr-trace-off\n");
@@ -272,6 +275,13 @@ static void dispatch(struct early_menu *menu, enum hswep_early_diag_command comm
 	case HSWEP_DIAG_IDENTITY:
 		printk(BIOS_INFO, "EARLY DIAG board=X99Z-V500 stage=pre-memory\n");
 		status(menu);
+		break;
+	case HSWEP_DIAG_FAN:
+	case HSWEP_DIAG_FAN_AUTO:
+	case HSWEP_DIAG_FAN_FULL:
+		if (command != HSWEP_DIAG_FAN)
+			mainboard_hwm_set_full(command == HSWEP_DIAG_FAN_FULL);
+		mainboard_hwm_report();
 		break;
 	case HSWEP_DIAG_STATUS:
 		status(menu);

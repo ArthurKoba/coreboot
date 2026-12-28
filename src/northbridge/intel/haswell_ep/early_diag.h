@@ -44,6 +44,9 @@ enum hswep_early_diag_command {
 	HSWEP_DIAG_ROW_MODE,
 	HSWEP_DIAG_ROW_TEST,
 	HSWEP_DIAG_SOFT_PPR,
+	HSWEP_DIAG_FAN,
+	HSWEP_DIAG_FAN_AUTO,
+	HSWEP_DIAG_FAN_FULL,
 };
 
 struct hswep_trace_plan;

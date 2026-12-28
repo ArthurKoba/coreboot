@@ -5,6 +5,7 @@
 
 /* Nuvoton is a Winbond spin-off, so this code is for both */
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <superio/hwm5_conf.h>
 
@@ -33,6 +34,9 @@ static inline void nuvoton_hwm_select_bank(const u16 base, const u8 bank)
 #define NUVOTON_FAN_STEP_UP_TIME		0x03
 #define NUVOTON_FAN_STEP_DOWN_TIME		0x04
 
+#define NUVOTON_FAN_MANUAL_DUTY			0x09
+#define NUVOTON_FAN_STEP_ENABLE			0x20
+
 /* Duty change per step: [7:4] up, [3:0] down */
 #define NUVOTON_FAN_DUTY_PER_STEP		0x66
 
@@ -55,6 +59,8 @@ struct nuvoton_fan_curve {
 
 	/* Per-fan register bank (1 = SYSFAN, 2 = CPUFAN, ...) */
 	uint8_t bank;
+	/* Older controllers have a step enable bit instead of a step size. */
+	bool step_enable_only;
 
 	/* Temperature source (NUVOTON_FAN_SOURCE_*) */
 	uint8_t source;

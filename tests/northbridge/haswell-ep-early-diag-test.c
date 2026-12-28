@@ -18,6 +18,14 @@ static void test_commands(void **state)
 	(void)state;
 	struct hswep_early_diag_line line = { 0 };
 	enum hswep_early_diag_command command = HSWEP_DIAG_INVALID;
+	assert_int_equal(feed(&line, "fan\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_FAN);
+	assert_int_equal(feed(&line, "fan auto\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_FAN_AUTO);
+	assert_int_equal(feed(&line, "fan full\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_FAN_FULL);
+	assert_int_equal(feed(&line, "fan fullx\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
 	assert_int_equal(feed(&line, "step", &command), 0);
 	assert_int_equal(feed(&line, "\r\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_STEP);

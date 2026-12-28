@@ -7,7 +7,8 @@ void nuvoton_hwm_enable_peci(uint16_t base, uint8_t tjmax)
 {
 	/* Bank 7: PECI agent config. */
 	nuvoton_hwm_select_bank(base, 7);
-	pnp_write_hwm5_index(base, 0x01, 0x85);	/* PECI_En | Is_PECI30 | Routine_En */
+	/* Preserve reserved bits, including NCT6779D bit 4. */
+	pnp_unset_and_set_hwm5_index(base, 0x01, 0x02, 0x85);
 	pnp_write_hwm5_index(base, 0x02, 0x02);	/* Timing: 1.5 MHz, 75% duty */
 	pnp_write_hwm5_index(base, 0x03, 0x10);	/* Enable Agent 0 only */
 	pnp_write_hwm5_index(base, 0x04, 0x00);
@@ -71,8 +72,11 @@ void nuvoton_hwm_configure_fan(uint16_t base, const struct nuvoton_fan_curve *fa
 
 	pnp_write_hwm5_index(base, NUVOTON_FAN_STEP_UP_TIME, fan->step_up_time);
 	pnp_write_hwm5_index(base, NUVOTON_FAN_STEP_DOWN_TIME, fan->step_down_time);
-	pnp_write_hwm5_index(base, NUVOTON_FAN_DUTY_PER_STEP,
-			     (fan->duty_per_step_up << 4) | fan->duty_per_step_down);
+	if (fan->step_enable_only)
+		pnp_unset_and_set_hwm5_index(base, NUVOTON_FAN_STEP_ENABLE, 0, 1);
+	else
+		pnp_write_hwm5_index(base, NUVOTON_FAN_DUTY_PER_STEP,
+				     (fan->duty_per_step_up << 4) | fan->duty_per_step_down);
 
 	pnp_write_hwm5_index(base, NUVOTON_FAN_MODE_TEMP_TOLERANCE,
 			     (NUVOTON_FAN_MODE_SMARTFAN_IV << 4) | fan->temp_tolerance);

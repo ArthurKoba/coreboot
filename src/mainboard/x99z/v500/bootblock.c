@@ -47,17 +47,22 @@ static const struct pch_gpio_masked_bank gpio_map[PCH_GPIO_BANKS] = {
 	  .input = 0x00000300 },
 };
 
-/* Make the monitor available during memory training. Leave pin mux,
- * fan outputs and the second I/O range of the shared HWM/LED LDN alone.
- */
+/* Enable the monitor before entering the pre-memory menu. */
 static void enable_hwm(void)
 {
 	pci_io_write_config32(LPC_DEV, LPC_GEN1_DEC, LPC_IO(HWM_BASE, 8));
 	nuvoton_pnp_enter_conf_state(SIO_HWM);
+	/* Select PECI on pin 120 and LED functions on pins 39/40 when LPT is off. */
+	pnp_unset_and_set_config(SIO_GLOBAL, 0x2c, 1, 0);
+	pnp_unset_and_set_config(SIO_GLOBAL, 0x1b, 0, 1 << 6);
 	pnp_set_logical_device(SIO_HWM);
 	pnp_set_iobase(SIO_HWM, PNP_IDX_IO0, HWM_BASE);
 	pnp_unset_and_set_config(SIO_HWM, PNP_IDX_EN, 0, 1);
+	/* AAX99018 SioDxeInit: automatic S0 green / S3 yellow. */
+	pnp_unset_and_set_config(SIO_HWM, 0xf7, 0xef, 0x87);
+	pnp_unset_and_set_config(SIO_HWM, 0xf8, 0xef, 0x47);
 	nuvoton_pnp_exit_conf_state(SIO_HWM);
+	mainboard_hwm_init();
 }
 
 void bootblock_mainboard_init(void)
