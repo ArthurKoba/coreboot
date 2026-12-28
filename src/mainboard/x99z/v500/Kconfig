@@ -75,6 +75,14 @@ config X99Z_V500_PAUSE_BEFORE_POSTCAR
 	  and CBMEM. Stop at the first failure or wait for continue at handoff.
 	  This does not select destructive row tests or full-memory verification.
 
+config X99Z_V500_XHCI_DMA_TEST
+	bool "Exercise xHCI command and event DMA before payload handoff"
+	depends on X99Z_V500_EARLY_DIAG_BOOT_TO_MENU
+	help
+	  Bench only. Test coherent transfers on the Wellsburg xHCI controller
+	  with no USB transactions. Requires free low DRAM and a halted xHC.
+	  Stop before payload handoff on a failed transfer.
+
 # The board's POST display receives port 80h through the LPC route.
 config POST_IO_PORT
 	default 0x80
