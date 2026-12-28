@@ -482,6 +482,14 @@ void mainboard_early_diag(struct hswep_trace_plan *trace)
 			;
 	help();
 	status(&menu);
+	/* Direct entry skips the timed UART listener. Drop reset noise and
+	 * acknowledge sticky line errors before advertising the first prompt.
+	 * Preserve queued input following an explicit menu request.
+	 */
+	if (CONFIG(X99Z_V500_EARLY_DIAG_BOOT_TO_MENU)) {
+		outb(UART8250_FCR_FIFO_EN | UART8250_FCR_CLEAR_RCVR, menu.base + UART8250_FCR);
+		(void)inb(menu.base + UART8250_LSR);
+	}
 	printk(BIOS_INFO, "EARLY-DIAG>\n");
 
 	for (;;) {
