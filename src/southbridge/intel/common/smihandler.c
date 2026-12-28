@@ -290,14 +290,25 @@ static int mainboard_finalized = 0;
 
 static void southbridge_smi_apmc(void)
 {
+	static bool restore_power_button;
 	u8 reg8;
 
 	reg8 = apm_get_apmc();
 	switch (reg8) {
 	case APM_CNT_ACPI_DISABLE:
+		/* OSPM may mask fixed events before handing them back. Discard
+		 * a stale OS button event before rearming firmware delivery.
+		 */
+		if (restore_power_button) {
+			write_pmbase16(PM1_STS, PWRBTN_STS);
+			write_pmbase16(PM1_EN, read_pmbase16(PM1_EN) | PWRBTN_EN);
+			restore_power_button = false;
+		}
 		write_pmbase32(PM1_CNT, read_pmbase32(PM1_CNT) & ~SCI_EN);
 		break;
 	case APM_CNT_ACPI_ENABLE:
+		if (!(read_pmbase32(PM1_CNT) & SCI_EN))
+			restore_power_button = read_pmbase16(PM1_EN) & PWRBTN_EN;
 		write_pmbase32(PM1_CNT, read_pmbase32(PM1_CNT) | SCI_EN);
 		break;
 	case APM_CNT_FINALIZE:
@@ -325,6 +336,12 @@ static void southbridge_smi_apmc(void)
 static void southbridge_smi_pm1(void)
 {
 	u16 pm1_sts;
+
+	/* APM can transfer ownership in the same SMI as a pending PM1 event.
+	 * Leave the fixed event latched for the OS once SCI_EN is set.
+	 */
+	if (read_pmbase32(PM1_CNT) & SCI_EN)
+		return;
 
 	pm1_sts = reset_pm1_status();
 	dump_pm1_status(pm1_sts);

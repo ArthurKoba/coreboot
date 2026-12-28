@@ -7,6 +7,10 @@ config SOUTHBRIDGE_INTEL_WELLSBURG
 	select SOUTHBRIDGE_INTEL_COMMON_GPIO
 	select SOUTHBRIDGE_INTEL_COMMON_HPET
 	select SOUTHBRIDGE_INTEL_COMMON_PMBASE
+	select SOUTHBRIDGE_INTEL_COMMON_RTC
+	select RTC
+	select HAVE_SMI_HANDLER
+	select TCO_SPACE_NOT_YET_SPLIT
 	select ACPI_INTEL_HARDWARE_SLEEP_VALUES
 	select IOAPIC
 	select ACPI_COMMON_MADT_IOAPIC
@@ -37,7 +41,7 @@ config WELLSBURG_PM_WAKE_TRACE
 	depends on SOUTHBRIDGE_INTEL_WELLSBURG
 	help
 	  For a diagnostic build, log the early PM1/GPE and power context,
-	  and sample PM1 again before FADT SCI setup. No wake masks or sleep
+	  and sample PM1 again before publishing the FADT. No wake masks or sleep
 	  policy are changed. Leave disabled on normal builds.
 
 config WELLSBURG_USB_ROUTE_TRACE

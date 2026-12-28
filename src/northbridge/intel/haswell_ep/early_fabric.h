@@ -40,6 +40,8 @@
 #define UBOX_CPUBUSNO		0xd0
 #define IIO_MMCFG_BASE		0x90
 #define IIO_MMCFG_LIMIT		0x98
+#define IIO_TSEG_BASE		0xa8
+#define IIO_TSEG_LIMIT		0xac
 #define IIO_TOLM		0xd0
 #define IIO_TOHM		0xd4
 #define IIO_TOHM_HI		0xd8

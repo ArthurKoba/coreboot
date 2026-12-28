@@ -401,13 +401,15 @@ void hswep_abort_memory(void)
 
 uintptr_t cbmem_top_chipset(void)
 {
-	return (uintptr_t)memory_map.low_mib << 20;
+	return ((uintptr_t)memory_map.low_mib << 20) - CONFIG_SMM_TSEG_SIZE;
 }
 
 void fill_postcar_frame(struct postcar_frame *pcf)
 {
-	/* Cache the CBMEM allocation, stack, postcar and ramstage. */
-	postcar_frame_add_mtrr(pcf, cbmem_top() - 16 * MiB, 16 * MiB, MTRR_TYPE_WRBACK);
+	/* Cover CBMEM and TSEG with a single naturally aligned MTRR. */
+	const uintptr_t top = cbmem_top() + CONFIG_SMM_TSEG_SIZE;
+
+	postcar_frame_add_mtrr(pcf, top - 32 * MiB, 32 * MiB, MTRR_TYPE_WRBACK);
 }
 
 bool hswep_boot_ecc(bool checked)

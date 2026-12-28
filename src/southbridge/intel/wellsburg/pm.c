@@ -11,15 +11,18 @@
 #include <southbridge/intel/common/pmbase.h>
 #include <southbridge/intel/common/pmutil.h>
 #include <southbridge/intel/common/rcba.h>
+#include <southbridge/intel/common/tco.h>
 
 #include "lpc.h"
 #include "pm.h"
 
 #define PMCON2_DRAM_INIT	(1 << 7)
 #define PMCON2_W1C		0x1f
+#define PMCON1_PWRBTN_LVL	(1 << 9)
 #define PMCON1_FIELD1	(1 << 11)
 #define PMBASE_RTE	1
 #define RCBA_PRSTS	0x3310
+#define PRSTS_FIELD1	(1 << 4)
 #define RCBA_PM_CFG	0x3318
 #define PM_CFG_FIELD1_MASK	(7u << 24)
 #define PM_CFG_FIELD1_VALUE	(5u << 24)
@@ -59,9 +62,8 @@ static void wellsburg_log_early_wake(uint32_t pm_cfg)
 
 /*
  * C610/X99 PCH datasheet 330788-003, sections 12.1.13-14, 12.9.1.1
- * and 10.1.50. Only initialize the ACPI I/O aperture and the two
- * required PM fields. Leave reset evidence, SMI enables, wake sources,
- * power-failure policy and sleep signal timing untouched.
+ * and 10.1.49-50. Keep the wake snapshot ahead of changes
+ * to status and interrupt enables.
  */
 bool wellsburg_init_pm(void)
 {
@@ -118,8 +120,28 @@ bool wellsburg_init_pm(void)
 	}
 
 	ready = wellsburg_pm_timer_ready();
-	if (CONFIG(WELLSBURG_PM_WAKE_TRACE) && ready)
+	if (!ready)
+		goto out;
+	if (CONFIG(WELLSBURG_PM_WAKE_TRACE))
 		wellsburg_log_early_wake(cfg);
+
+	/* The second TCO timeout can reset the system even before ramstage. */
+	tco_halt_timer();
+
+	/* PM1_EN survives S5. Leave the button latched for polling until
+	 * the permanent handler is installed. Respect an active SCI or SMI.
+	 */
+	const uint16_t en = read_pmbase16(PM1_EN);
+	if ((en & PWRBTN_EN) && !(read_pmbase32(PM1_CNT) & SCI_EN) &&
+	    !(read_pmbase32(SMI_EN) & GBL_SMI_EN))
+		write_pmbase16(PM1_EN, en & ~PWRBTN_EN);
+
+	/*
+	 * As on Lynx Point, acknowledge PRSTS Field 1 after sampling wake
+	 * status. Leaving it set across a reset causes immediate wake from
+	 * soft-off on Wellsburg. Do not acknowledge other W1C sources.
+	 */
+	write32(DEFAULT_RCBA + RCBA_PRSTS, PRSTS_FIELD1);
 out:
 	outl(saved, PCI_IO_CONFIG_INDEX);
 	return ready;
@@ -146,31 +168,12 @@ bool wellsburg_pm_timer_ready(void)
 	return false;
 }
 
-bool wellsburg_enable_sci(void)
+/* GEN_PMCON_1 reflects the debounced active-low PWRBTN# pin. */
+bool wellsburg_power_button_released(void)
 {
-	uint32_t cnt = read_pmbase32(PM1_CNT);
+	const uint16_t value = pci_s_read_config16(LPC_DEV, D31F0_GEN_PMCON_1);
 
-	if (cnt == UINT32_MAX)
-		return false;
-	/*
-	 * Retain evidence normally discarded below. SLP_TYP may be stale:
-	 * this is a register snapshot, not proof of an S5 power transition.
-	 */
-	if (CONFIG(WELLSBURG_PM_WAKE_TRACE) ||
-	    (cnt & SLP_TYP) == (SLP_TYP_S5 << SLP_TYP_SHIFT)) {
-		const uint16_t status = read_pmbase16(PM1_STS);
-		const uint16_t enable = read_pmbase16(PM1_EN);
-
-		printk(BIOS_INFO, "Wellsburg: pre-FADT PM1 CNT=%08x STS=%04x EN=%04x\n",
-		       cnt, status, enable);
-	}
-	/* Clear stale sleep requests. Do not replay a global lock release. */
-	if ((cnt & (SCI_EN | SLP_TYP | SLP_EN)) != SCI_EN) {
-		cnt &= ~(SLP_TYP | SLP_EN | GBL_RLS);
-		write_pmbase32(PM1_CNT, cnt | SCI_EN);
-		cnt = read_pmbase32(PM1_CNT);
-	}
-	return (cnt & (SCI_EN | SLP_TYP | SLP_EN)) == SCI_EN;
+	return value != UINT16_MAX && (value & PMCON1_PWRBTN_LVL);
 }
 
 /* C610/X99 PCH datasheet 12.9.1.2. DRAM_INIT survives PLTRST# until

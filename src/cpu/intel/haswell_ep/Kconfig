@@ -13,6 +13,10 @@ config CPU_INTEL_HASWELL_EP
 
 if CPU_INTEL_HASWELL_EP
 
+config SMM_TSEG_SIZE
+	hex
+	default 0x800000
+
 config DCACHE_RAM_BASE
 	default 0xfe100000
 

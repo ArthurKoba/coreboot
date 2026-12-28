@@ -26,9 +26,7 @@ void watchdog_off(void)
 	pci_write_config16(dev, PCI_COMMAND, value);
 
 	/* Disable the watchdog timer. */
-	value = read_pmbase16(PMBASE_TCO_OFFSET + TCO1_CNT);
-	value |= TCO1_TMR_HLT;
-	write_pmbase16(PMBASE_TCO_OFFSET + TCO1_CNT, value);
+	tco_halt_timer();
 
 	/* Clear TCO timeout status. */
 	write_pmbase16(PMBASE_TCO_OFFSET + TCO1_STS, TCO1_STS_TIMEOUT);

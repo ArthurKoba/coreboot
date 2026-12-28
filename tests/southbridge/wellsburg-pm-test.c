@@ -5,6 +5,7 @@
 
 #define LPC_DEV		PCI_DEV(0, 31, 0)
 #define RCBA		0xfed1c000u
+#define PRSTS_ADDR	(RCBA + 0x3310)
 #define PM_CFG_ADDR	(RCBA + 0x3318)
 #define SAVED_CF8	0x80028000u
 
@@ -17,10 +18,11 @@ enum pm_write {
 
 static struct {
 	uint32_t id, rcba, pmbase, gpiobase, cfg, selector, timer;
-	uint16_t pmcon1;
+	uint16_t pmcon1, tco1_cnt, pm1_en;
+	uint32_t pm1_cnt, smi_en;
 	uint8_t acpi, pmcon2;
 	bool dram_bit_locked;
-	unsigned int writes, timer_reads, restore;
+	unsigned int writes, timer_reads, restore, prsts_acks;
 	enum pm_write locked, last_write;
 	bool stalled, invalid_timer;
 } hw;
@@ -131,6 +133,13 @@ uint32_t read32(const volatile void *addr)
 
 void write32(volatile void *addr, uint32_t value)
 {
+	if ((uintptr_t)addr == PRSTS_ADDR) {
+		assert_int_equal(hw.rcba, RCBA | 1);
+		assert_int_equal(value, 1 << 4);
+		assert_true(hw.timer_reads >= 2 && !hw.stalled && !hw.invalid_timer);
+		hw.prsts_acks++;
+		return;
+	}
 	assert_int_equal((uintptr_t)addr, PM_CFG_ADDR);
 	assert_int_equal(hw.acpi, 0x80);
 	assert_int_equal(value, (hw.cfg & ~0x07000000u) | 0x05000000u);
@@ -139,10 +148,37 @@ void write32(volatile void *addr, uint32_t value)
 		hw.cfg = value;
 }
 
+uint16_t inw(uint16_t port)
+{
+	if (port == 0x402)
+		return hw.pm1_en;
+	assert_int_equal(port, 0x468);
+	assert_int_equal(hw.pmbase, 0x401);
+	assert_int_equal(hw.acpi, 0x80);
+	assert_true(hw.timer_reads >= 2 && !hw.stalled && !hw.invalid_timer);
+	return hw.tco1_cnt;
+}
+
+void outw(uint16_t value, uint16_t port)
+{
+	if (port == 0x402) {
+		assert_int_equal(value, hw.pm1_en & ~0x100);
+		hw.pm1_en = value;
+		return;
+	}
+	assert_int_equal(port, 0x468);
+	assert_int_equal(value, hw.tco1_cnt | (1 << 11));
+	hw.tco1_cnt = value;
+}
+
 uint32_t inl(uint16_t port)
 {
 	if (port == PCI_IO_CONFIG_INDEX)
 		return hw.selector;
+	if (port == 0x404)
+		return hw.pm1_cnt;
+	if (port == 0x430)
+		return hw.smi_en;
 	assert_int_equal(port, 0x408);
 	assert_int_equal(hw.pmbase, 0x401);
 	assert_int_equal(hw.acpi, 0x80);
@@ -175,6 +211,8 @@ static void test_cold(void **unused)
 	reset_hw();
 	assert_true(wellsburg_init_pm());
 	assert_int_equal(hw.writes, 4);
+	assert_int_equal(hw.tco1_cnt, 0x0800);
+	assert_int_equal(hw.prsts_acks, 1);
 	assert_int_equal(hw.pmbase, 0x401);
 	assert_int_equal(hw.acpi, 0x80);
 	assert_int_equal(hw.cfg, 0x058f0020);
@@ -191,12 +229,36 @@ static void test_existing(void **unused)
 	hw.cfg = 0x05bf0310;
 	hw.pmcon1 = 0x4a23;
 	hw.timer = 0xfffffe;
+	hw.tco1_cnt = 0x0200;
 	assert_true(wellsburg_init_pm());
 	assert_int_equal(hw.writes, 0);
 	assert_int_equal(hw.timer, 0);
+	assert_int_equal(hw.tco1_cnt, 0x0a00);
+	assert_int_equal(hw.prsts_acks, 1);
 	assert_int_equal(hw.cfg, 0x05bf0310);
 	assert_int_equal(hw.pmcon1, 0x4a23);
 	assert_selector_restored();
+}
+
+static void test_button_after_s5(void **unused)
+{
+	reset_hw();
+	hw.pm1_en = 0x4100;
+	hw.pm1_cnt = 0x1c00;
+	assert_true(wellsburg_init_pm());
+	assert_int_equal(hw.pm1_en, 0x4000);
+
+	reset_hw();
+	hw.pm1_en = 0x0100;
+	hw.pm1_cnt = 1;
+	assert_true(wellsburg_init_pm());
+	assert_int_equal(hw.pm1_en, 0x0100);
+
+	reset_hw();
+	hw.pm1_en = 0x0100;
+	hw.smi_en = 0x23;
+	assert_true(wellsburg_init_pm());
+	assert_int_equal(hw.pm1_en, 0x0100);
 }
 
 static void test_partial(void **unused)
@@ -223,6 +285,7 @@ static void assert_rejected(void)
 {
 	assert_false(wellsburg_init_pm());
 	assert_int_equal(hw.writes, 0);
+	assert_int_equal(hw.prsts_acks, 0);
 	assert_int_equal(hw.timer_reads, 0);
 	assert_selector_restored();
 }
@@ -299,6 +362,7 @@ int main(void)
 		cmocka_unit_test(test_dram_clock_reset),
 		cmocka_unit_test(test_cold),
 		cmocka_unit_test(test_existing),
+		cmocka_unit_test(test_button_after_s5),
 		cmocka_unit_test(test_partial),
 		cmocka_unit_test(test_unqualified),
 		cmocka_unit_test(test_readback_failure),

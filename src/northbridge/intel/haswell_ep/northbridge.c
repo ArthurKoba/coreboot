@@ -5,13 +5,39 @@
 #include <cbmem.h>
 #include <console/console.h>
 #include <cpu/x86/lapic.h>
-#include <cpu/x86/mtrr.h>
+#include <cpu/x86/smm.h>
 #include <device/device.h>
 #include <device/pci.h>
 #include <device/pci_ids.h>
 #include <halt.h>
 #include "early_fabric.h"
 #include "pci_root.h"
+
+/* Xeon E5 v3 vol. 2, section 6.6.21. IIO blocks DMA to the inclusive
+ * range in MiB. The CPU side is covered by SMRR during SMM relocation.
+ */
+_Static_assert(!(CONFIG_SMM_TSEG_SIZE & (CONFIG_SMM_TSEG_SIZE - 1)) &&
+	       CONFIG_SMM_TSEG_SIZE >= MiB && CONFIG_SMM_TSEG_SIZE <= 16 * MiB,
+	       "TSEG must fit the postcar cache window");
+
+void smm_region(uintptr_t *start, size_t *size)
+{
+	*start = cbmem_top();
+	*size = CONFIG_SMM_TSEG_SIZE;
+}
+
+static void program_tseg(const struct device *dev, uintptr_t top)
+{
+	const uint32_t mask = ~(MiB - 1);
+	const uint32_t base = top - CONFIG_SMM_TSEG_SIZE;
+	const uint32_t limit = top - MiB;
+
+	pci_write_config32(dev, IIO_TSEG_BASE, base);
+	pci_write_config32(dev, IIO_TSEG_LIMIT, limit);
+	if ((pci_read_config32(dev, IIO_TSEG_BASE) & mask) != base ||
+	    (pci_read_config32(dev, IIO_TSEG_LIMIT) & mask) != limit)
+		die("Haswell-EP: IIO TSEG configuration failed\n");
+}
 
 /* IIO TOLM/TOHM hold inclusive limits with 64 MiB granularity. */
 static void domain_read_resources(struct device *domain)
@@ -26,8 +52,12 @@ static void domain_read_resources(struct device *domain)
 	uint64_t high = (uint64_t)pci_read_config32(dev, IIO_TOHM_HI) << 32 |
 			(pci_read_config32(dev, IIO_TOHM) & mask);
 	high += IIO_BLOCK_SIZE;
-	if (top != cbmem_top() || top > HSWEP_ECAM_BASE || high < 4ULL * GiB)
+	if (top != cbmem_top() + CONFIG_SMM_TSEG_SIZE || top > HSWEP_ECAM_BASE ||
+	    high < 4ULL * GiB)
 		die("Inconsistent IIO memory limits\n");
+
+	/* Install DMA protection before CPU initialization locks the map. */
+	program_tseg(dev, top);
 
 	/* Keep PCI producer windows above ECAM and remapped DRAM in _CRS. */
 	pci_domain_read_resources(domain);
@@ -37,7 +67,8 @@ static void domain_read_resources(struct device *domain)
 	unsigned int index = 0x100;
 	ram_range(domain, index++, 0, 0xa0000);
 	mmio_from_to(domain, index++, 0xa0000, 1 * MiB);
-	ram_from_to(domain, index++, 1 * MiB, top);
+	ram_from_to(domain, index++, 1 * MiB, cbmem_top());
+	reserved_ram_from_to(domain, index++, cbmem_top(), top);
 	if (high > 4ULL * GiB)
 		upper_ram_end(domain, index++, high);
 	mmio_from_to(domain, index++, HSWEP_ECAM_BASE, HSWEP_ECAM_END);
@@ -47,9 +78,6 @@ static void domain_read_resources(struct device *domain)
 
 static void iio_init(struct device *dev)
 {
-	x86_setup_mtrrs_with_detect();
-	x86_mtrr_check();
-
 	/* Reset blocks PCH bus-master requests but still permits CPU access
 	 * to PCH registers. Release the DMI port once DRAM is ready. */
 	const struct device *dmi = pcidev_path_behind(dev->upstream, PCI_DEVFN(0, 0));
@@ -61,9 +89,6 @@ static void iio_init(struct device *dev)
 	} else {
 		printk(BIOS_ERR, "Haswell-EP DMI function unavailable at 00:00.0\n");
 	}
-
-	/* This BSP-only port does not run the common MP initialization path. */
-	setup_lapic_interrupts();
 }
 
 static struct device_operations iio_ops = {

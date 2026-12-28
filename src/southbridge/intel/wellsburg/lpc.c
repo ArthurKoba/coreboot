@@ -9,6 +9,7 @@
 #include <southbridge/intel/common/lpc_def.h>
 #include <southbridge/intel/common/pmutil.h>
 #include <southbridge/intel/common/rcba.h>
+#include <southbridge/intel/common/rtc.h>
 
 #include "gpio.h"
 #include "lpc.h"
@@ -38,6 +39,7 @@ static void lpc_init(struct device *dev)
 	(void)RCBA16(OIC);
 	ioapic_setup_gsi0(IO_APIC_ADDR);
 	enable_hpet();
+	sb_rtc_init();
 }
 
 static struct device_operations lpc_ops = {

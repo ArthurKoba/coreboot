@@ -434,16 +434,6 @@ out:
 	return ready;
 }
 
-/* C610/X99 PCH 330788-003, section 12.9.1.1: debounced PWRBTN# level. */
-static bool lab_button_released(void)
-{
-	const uint32_t saved = inl(PCI_IO_CONFIG_INDEX);
-	uint16_t value = pci_io_read_config16(PCI_DEV(0, 31, 0), 0xa0);
-
-	outl(saved, PCI_IO_CONFIG_INDEX);
-	return value != UINT16_MAX && (value & (1 << 9));
-}
-
 /* Require a continuous released interval; do not enter S5 on a held button.
  * A prolonged hold remains the PCH's hardware override, not a software request.
  */
@@ -452,7 +442,7 @@ static bool lab_wait_button_release(void)
 	unsigned int stable = 0;
 
 	for (unsigned int i = 0; i < 300; i++) {
-		if (lab_button_released()) {
+		if (wellsburg_power_button_released()) {
 			if (++stable == 5)
 				return true;
 		} else {
@@ -532,7 +522,7 @@ static void lab_request_s5(bool disable_pcie_wake, bool prepare_sio)
 	lab_pm_snapshot();
 	/* Clear only recorded stale button/override events. */
 	outw(PWRBTN_STS | (1 << 11), LAB_PMBASE);
-	if (!lab_clear_transition_status() || !lab_button_released() ||
+	if (!lab_clear_transition_status() || !wellsburg_power_button_released() ||
 	    (inw(LAB_PMBASE) & (PWRBTN_STS | (1 << 11))))
 		goto abort;
 
@@ -557,7 +547,7 @@ static void lab_request_s5(bool disable_pcie_wake, bool prepare_sio)
 	printk(BIOS_INFO, "LAB PM requesting S5 (PCIe mask test=%u SIO test=%u)\n",
 	       disable_pcie_wake, prepare_sio);
 	uart_tx_flush(CONFIG_UART_FOR_CONSOLE);
-	if (!lab_button_released() || (inw(LAB_PMBASE) & PWRBTN_STS))
+	if (!wellsburg_power_button_released() || (inw(LAB_PMBASE) & PWRBTN_STS))
 		goto abort;
 	/* Use the common Intel ACPI shutdown entry after qualifying PMBASE.
 	 * Early poweroff is a lab test, not the normal SMM/OS sleep path.

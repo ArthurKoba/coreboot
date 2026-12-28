@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <acpi/acpi.h>
-#include <cpu/x86/smm.h>
+#include <console/console.h>
 #include <halt.h>
 #include <southbridge/intel/common/pmbase.h>
 #include <southbridge/intel/common/pmutil.h>
@@ -13,10 +13,9 @@ void acpi_fill_fadt(acpi_fadt_t *fadt)
 	/* Never advertise an unusable timer to a client polling it for delays. */
 	if (!wellsburg_pm_timer_ready())
 		die("Wellsburg: ACPI PM timer unavailable before FADT\n");
-	if (!permanent_smi_handler()) {
-		if (!wellsburg_enable_sci())
-			die("Wellsburg: ACPI SCI enable failed\n");
-	}
+	if (CONFIG(WELLSBURG_PM_WAKE_TRACE))
+		printk(BIOS_INFO, "Wellsburg: pre-FADT PM1 CNT=%08x STS=%04x EN=%04x\n",
+		       read_pmbase32(PM1_CNT), read_pmbase16(PM1_STS), read_pmbase16(PM1_EN));
 
 	const uint16_t base = lpc_get_pmbase();
 

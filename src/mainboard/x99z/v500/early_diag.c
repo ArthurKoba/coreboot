@@ -7,6 +7,8 @@
 #include <drivers/uart/uart8250reg.h>
 #include <halt.h>
 #include <reset.h>
+#include <southbridge/intel/common/pmutil.h>
+#include <southbridge/intel/wellsburg/pm.h>
 #include <northbridge/intel/haswell_ep/early_diag.h>
 #include <northbridge/intel/haswell_ep/raw_diag.h>
 #if CONFIG(HASWELL_EP_SPPR_DRY_RUN)
@@ -345,6 +347,24 @@ static void dispatch(struct early_menu *menu, enum hswep_early_diag_command comm
 	}
 }
 
+/* No SMI or OS power manager runs while parked in the pre-memory menu.
+ * The PCH latches a press even with PM1_EN clear. Wait for release so the
+ * same press cannot wake the board, and leave the long hold to hardware.
+ */
+static void poll_power_button(void)
+{
+	const uint16_t status = inw(WELLSBURG_PMBASE + PM1_STS);
+
+	if (status == UINT16_MAX || !(status & PWRBTN_STS) ||
+	    !wellsburg_power_button_released())
+		return;
+
+	printk(BIOS_INFO, "EARLY DIAG power button PM1_STS=%04x, requesting S5\n", status);
+	uart_tx_flush(CONFIG_UART_FOR_CONSOLE);
+	outw(PWRBTN_STS | WAK_STS, WELLSBURG_PMBASE + PM1_STS);
+	poweroff();
+}
+
 void mainboard_early_diag(struct hswep_trace_plan *trace)
 {
 	struct early_menu menu = {
@@ -352,6 +372,11 @@ void mainboard_early_diag(struct hswep_trace_plan *trace)
 		.base = uart_platform_base(CONFIG_UART_FOR_CONSOLE),
 	};
 
+	const bool pm_ready = wellsburg_pm_timer_ready();
+
+	/* Discard the press that powered on the board, before any training. */
+	if (pm_ready)
+		outw(PWRBTN_STS, WELLSBURG_PMBASE + PM1_STS);
 	if (!menu.base)
 		die("EARLY DIAG console unavailable");
 	if (CONFIG(X99Z_V500_PAUSE_BEFORE_POSTCAR))
@@ -363,6 +388,8 @@ void mainboard_early_diag(struct hswep_trace_plan *trace)
 
 	for (;;) {
 		enum hswep_early_diag_command command;
+		if (pm_ready)
+			poll_power_button();
 		const uint8_t us = inb(menu.base + UART8250_LSR);
 		if (us == 0xff)
 			die("EARLY DIAG lost console");

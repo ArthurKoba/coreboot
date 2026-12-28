@@ -166,6 +166,10 @@ static void smm_place_entry_code(const unsigned int num_cpus)
 	unsigned int i;
 	size_t size;
 
+	/* A uniprocessor build has no additional entry stubs to copy. */
+	if (ARRAY_SIZE(cpus) == 1)
+		return;
+
 	/* start at 1, the first CPU stub code is already there */
 	size = region_sz(&cpus[0].stub_code);
 	for (i = 1; i < num_cpus; i++) {
