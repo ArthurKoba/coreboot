@@ -27,6 +27,13 @@ static void probe_store(uintptr_t line)
 		".endr\n" :: "r"(line), "r"(value) : "memory");
 }
 
+/* Vary every beat of a burst to exercise DQ transitions as well as addresses.
+ * The odd multiplier maps each aligned word to a distinct 32-bit pattern. */
+static uint32_t data_pattern(uintptr_t address)
+{
+	return (address >> 2) * 0x9e3779b9u ^ PATTERN;
+}
+
 /* The WC range is temporary. Read through the original UC mapping only
  * after all 16 dwords have reached the same cache-line transaction. */
 static bool write_window(uintptr_t start, size_t step)
@@ -35,7 +42,12 @@ static bool write_window(uintptr_t start, size_t step)
 	if (index < 0)
 		return false;
 	for (uintptr_t line = start; line < start + WINDOW_SIZE; line += step) {
-		probe_store(line);
+		if (step == LINE_BYTES) {
+			for (unsigned int i = 0; i < LINE_BYTES; i += 4)
+				write32((void *)(line + i), data_pattern(line + i));
+		} else {
+			probe_store(line);
+		}
 		asm volatile ("mfence" ::: "memory");
 	}
 	clear_var_mtrr(index);
@@ -49,10 +61,12 @@ static bool check_window(uintptr_t start, size_t step)
 	for (uintptr_t line = start; line < start + WINDOW_SIZE; line += step) {
 		for (unsigned int i = 0; i < LINE_BYTES; i += 4) {
 			uint32_t actual = read32((void *)(line + i));
-			uint32_t delta = actual ^ (line ^ PATTERN);
+			uint32_t expected = step == LINE_BYTES ? data_pattern(line + i) :
+				(line ^ PATTERN);
+			uint32_t delta = actual ^ expected;
 			if (delta && !errors)
-				printk(BIOS_ERR, "MAP mismatch %08lx decoded=%08x\n",
-				       (unsigned long)(line + i), actual ^ PATTERN);
+				printk(BIOS_ERR, "MAP mismatch %08lx expected=%08x actual=%08x\n",
+				       (unsigned long)(line + i), expected, actual);
 			errors += delta != 0;
 			diff[(i / 4) % 2] |= delta;
 		}

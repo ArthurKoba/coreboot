@@ -8,10 +8,40 @@
 /* Two transfers per clock at the 133 1/3 MHz reference. */
 #define HSWEP_DDR_PERIOD_PS 15000u
 
+/* AAX99018 FFE11700 rounds DRAM CK up to a 100 MHz uncore ratio. */
+static inline unsigned int hswep_uncore_floor(unsigned int mts)
+{
+	return (mts + 199) / 200;
+}
+
 static inline uint8_t hswep_pack_timing_20c(unsigned int recovery, unsigned int command_gap)
 {
 	/* AAX99018 FFE5EDDB and FFE5E02B (mode 1): saturate both fields. */
 	return (recovery > 31 ? 31 : recovery) | ((command_gap > 7 ? 7 : command_gap) << 5);
+}
+
+/* Family 0, DDR4. The PCU, scheduler, PHY and training use the same bin. */
+struct hswep_ddr4_bin {
+	uint16_t mts, interval;
+	uint8_t ratio, cwl, pi_step, spacing, exit_delay, recovery, command_gap;
+	uint8_t rcven_rt, rcven_io;
+	uint32_t ddrio_11c;
+};
+
+const struct hswep_ddr4_bin *hswep_ddr4_bin_for_rate(unsigned int mts);
+bool hswep_udimm_oc_timings(const struct ddr4_spd_timings *common,
+	const struct hswep_ddr4_bin *bin, unsigned int max_cl, struct ddr4_cycle_minima *out);
+
+/* AAX99018 FFE11589: only DMFC code 8 has no frequency ceiling. */
+static inline unsigned int hswep_ddr4_oc_ceiling(uint32_t capid1, uint32_t limit)
+{
+	const unsigned int min = (limit >> 8) & 0x7f;
+	const unsigned int max = limit & 0x7f;
+
+	if (((capid1 >> 26) & 0xf) != 8 || limit == UINT32_MAX ||
+	    min > max || max < hswep_uncore_floor(2400))
+		return 0;
+	return max >= hswep_uncore_floor(2666) ? 2666 : 2400;
 }
 
 struct hswep_ddr4_2400_draft {
@@ -46,6 +76,7 @@ struct hswep_ddr4_draft {
 	struct ddr4_cycle_minima timings;
 	uint32_t ddrio_11c, rcd_policy_required;
 	uint16_t mts, interval, timing_218;
+	uint8_t uncore_min;
 	uint8_t ratio, reference, pi_step, spacing, exit_delay, timing_20c;
 	uint8_t timing_238, timing_240, rank_interval[3];
 	uint8_t stock_cwl, stock_mr2_cwl, rcd_coarse, rcd_fine, rcd_adder, rcven_rt, rcven_io;
@@ -112,7 +143,7 @@ enum hswep_ddr4_apply_phase {
 	HSWEP_DDR4_PHASE_IMC_RANK_WIDTH_AND_IOSAV,
 	HSWEP_DDR4_PHASE_DIMM_RESET_WITH_CKE_LOW,
 	HSWEP_DDR4_PHASE_RCD_BEFORE_CKE,
-	HSWEP_DDR4_PHASE_CKE_AND_RCD_FINISH,
+	HSWEP_DDR4_PHASE_CKE, /* Also finish RCD programming on registered DIMMs. */
 	HSWEP_DDR4_PHASE_DRAM_MRS_AND_ZQ,
 	HSWEP_DDR4_PHASE_RX_CALIBRATION_AND_POST_PHY,
 	HSWEP_DDR4_PHASE_RCVEN_START,
@@ -133,6 +164,7 @@ enum hswep_ddr4_apply_status {
 };
 
 enum hswep_ddr4_apply_status hswep_ddr4_build_dry_plan(
-	unsigned int mts, uint32_t evidence, struct hswep_ddr4_apply_plan *out);
+	unsigned int mts, enum spd_dimm_type_ddr4 type, uint32_t evidence,
+	struct hswep_ddr4_apply_plan *out);
 
 #endif

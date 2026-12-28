@@ -33,17 +33,26 @@ config ECAM_MMCONF_BASE_ADDRESS
 config ECAM_MMCONF_BUS_NUMBER
 	default 256
 
+config HASWELL_EP_DDR4_UDIMM_OC
+	bool "Allow DDR4-2400/2666 on unlocked Haswell-EP with 1R x8 UDIMMs"
+	default n
+	help
+	  Try the highest common SPD rate up to 2666 MT/s on CPUs without a
+	  DMFC ceiling. Requires a supported unbuffered population and enough
+	  uncore headroom. These rates exceed the standard CPU specification.
+	  Always perform full training at these rates.
+
 config HASWELL_EP_DIAGNOSTICS
 	bool
 
 if HASWELL_EP_DIAGNOSTICS
 
 config HASWELL_EP_DDR4_2400_RESEARCH_DIAGNOSTICS
-	bool "Log DDR4-2400 research inputs without changing memory settings"
+	bool "Log DDR4-2400/2666 research inputs without changing memory settings"
 	default n
 	help
-	  Log read-only capability and clock inputs, planned mode words, and
-	  offline CAPID4/CAPID5 DDRIO column predictions for the selected rate.
+	  Log capability and clock inputs, planned mode words and the
+	  CAPID4-based DDRIO phase table selection.
 	  This does not change settings or verify memory calibration.
 
 config HASWELL_EP_SPPR_LAB
@@ -77,7 +86,7 @@ config HASWELL_EP_DDR4_2400_DRAFT
 	bool "Print the DDR4-2400/2666 research plan without applying it"
 	default n
 	help
-	  Report common candidate fields for supported RDIMM topologies. This does
+	  Report candidate fields for supported UDIMMs and RDIMMs. This does
 	  not change the standard DDR4 speed, PHY, RCD or training settings.
 
 endif

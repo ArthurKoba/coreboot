@@ -18,7 +18,9 @@
 #include <southbridge/intel/wellsburg/pm.h>
 
 #include <string.h>
+#include "ddr4_profile.h"
 #include "ecc.h"
+#include "early_diag.h"
 #include "early_fabric.h"
 #include "pcu.h"
 #include "romstage.h"
@@ -126,8 +128,7 @@ bool hswep_read_memory_caps(struct hswep_memory_caps *caps)
 	if (c.capid1 == UINT32_MAX || c.capid3 == UINT32_MAX)
 		return false;
 
-	/* DMFC[3] permits overclocking. For initial bring-up consider only
-	   the documented standard rates, even if overclocking is permitted. */
+	/* Standard limit. OC requires a separate population and uncore check. */
 	switch ((c.capid1 >> 26) & 0xf) {
 	case 3: c.max_mts = 2133; break;
 	case 4: c.max_mts = 1866; break;
@@ -161,10 +162,7 @@ const struct hswep_spd_inventory *hswep_spd_inventory(void)
 	return &inventory;
 }
 
-/* Derive a candidate from the observed endpoints, never program a clock
- * from this incomplete inventory. DPC, board routing, IMC timing field
- * widths, JEDEC nCK limits and training are not yet qualified.
- */
+/* Keep the standard candidate until the board has qualified every DIMM. */
 static void report_timing_candidate(void)
 {
 	struct hswep_memory_caps caps;
@@ -633,6 +631,15 @@ static bool full_training(struct hswep_rcven_config *training,
 	return tx_centered == plan->channel_mask;
 }
 
+static struct hswep_ddr_limit ddr_limit = { .mts = 2666 };
+
+void hswep_set_ddr_limit(const char *text)
+{
+	if (CONFIG(HASWELL_EP_DIAGNOSTICS) && hswep_parse_ddr_limit(text, &ddr_limit))
+		printk(BIOS_INFO, "DDR limit %u MT/s WTR floors %u/%u until reset\n",
+		       ddr_limit.mts, ddr_limit.wtr_s, ddr_limit.wtr_l);
+}
+
 static bool replayed;
 static bool force_training;
 static bool diagnostic_training;
@@ -660,10 +667,24 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 			return false;
 		cfg.channel[ch] = (void *)HSWEP_ECAM_FN(bus, 19, ch + 2);
 	}
+	if (CONFIG(HASWELL_EP_DDR4_UDIMM_OC)) {
+		const unsigned int rate = hswep_select_udimm_oc(&plan, &inventory.common_timings,
+			caps.capid1, caps.capid3, rdmsr(HSWEP_UNCORE_RATIO_LIMIT_MSR).lo,
+			ddr_limit.mts, &inventory.candidate);
+		if (rate) {
+			inventory.candidate_mts = rate;
+			caps.max_mts = rate;
+			printk(BIOS_INFO, "IMC UDIMM OC: DDR4-%u CL=%u CWL=%u tCK=%u ps\n",
+			       rate, inventory.candidate.cas, hswep_ddr4_bin_for_rate(rate)->cwl,
+			       inventory.candidate.tck_ps);
+		}
+	}
+	const bool custom_wtr = CONFIG(HASWELL_EP_DIAGNOSTICS) &&
+		hswep_apply_wtr_floors(&ddr_limit, &inventory.candidate);
 	/* Reject unsupported populations before changing any controller state. */
 	struct hswep_ddr4_policy policy;
 	const uint32_t cpu_id = cpuid_eax(1);
-	if (cpu_id != 0x306f2 || !mainboard_ddr4_policy(slots, &policy)) {
+	if (cpu_id != 0x306f2 || !mainboard_ddr4_policy(slots, inventory.candidate_mts, &policy)) {
 		printk(BIOS_ERR, "Haswell-EP common DDRIO profile unavailable\n");
 		return false;
 	}
@@ -813,6 +834,7 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 		struct hswep_rcven_config training = {
 			.global = cfg.global, .ras = ras, .channel_mask = plan.channel_mask,
 			.mts = inventory.candidate_mts,
+			.read_dqs_offset = policy.read_dqs_offset,
 			.ubox_b0 = read_config(PCI_DEV(bus, 16, 5), 0xb0),
 		};
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
@@ -865,7 +887,7 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 		       plan.channel_mask, rx_channels);
 		struct stopwatch sw;
 		stopwatch_init(&sw);
-		const bool cacheable = !diagnostics &&
+		const bool cacheable = !diagnostics && !custom_wtr &&
 			target != HSWEP_ROWS &&
 			rx_channels == plan.channel_mask &&
 			hswep_prepare_training_cache(slots, &inventory, &caps, cpu_id, capid4,
@@ -948,6 +970,10 @@ bool hswep_start_memory(struct hswep_trace_plan *trace, enum hswep_memory_target
 		board_reset();
 	}
 	if (wellsburg_arm_dram_reset(retry)) {
+		if (CONFIG(HASWELL_EP_DIAGNOSTICS) &&
+		    (ddr_limit.mts != 2666 || ddr_limit.wtr_s || ddr_limit.wtr_l))
+			printk(BIOS_INFO, "Repeat ddr-max %u %02u %02u before step after reset\n",
+			       ddr_limit.mts, ddr_limit.wtr_s, ddr_limit.wtr_l);
 		printk(BIOS_INFO, "PCU clock ratio changed, resetting to apply it\n");
 		board_reset();
 	}

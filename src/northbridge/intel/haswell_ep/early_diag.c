@@ -3,6 +3,7 @@
 #include <northbridge/intel/haswell_ep/early_diag.h>
 #include <northbridge/intel/haswell_ep/raw_diag.h>
 #include <commonlib/bsd/helpers.h>
+#include <device/dram/ddr4.h>
 #include <drivers/uart/uart8250reg.h>
 #include <string.h>
 
@@ -94,6 +95,51 @@ bool hswep_early_diag_raw_request(const char *text, struct hswep_raw_diag_reques
 	return true;
 }
 
+/* ddr-max MT/s [SS LL] sets a ceiling and optional tWTR floors for one boot. */
+bool hswep_parse_ddr_limit(const char *text, struct hswep_ddr_limit *limit)
+{
+	if (!text || !limit || strncmp(text, "ddr-max ", 8))
+		return false;
+	const size_t len = strlen(text);
+	if (len != 12 && len != 18)
+		return false;
+	struct hswep_ddr_limit result = { 0 };
+	for (unsigned int i = 8; i < len; i++) {
+		if (i == 12 || i == 15) {
+			if (text[i] != ' ')
+				return false;
+			continue;
+		}
+		if (text[i] < '0' || text[i] > '9')
+			return false;
+		unsigned int digit = text[i] - '0';
+		if (i < 12)
+			result.mts = result.mts * 10 + digit;
+		else if (i < 15)
+			result.wtr_s = result.wtr_s * 10 + digit;
+		else
+			result.wtr_l = result.wtr_l * 10 + digit;
+	}
+	if ((result.mts != 2133 && result.mts != 2400 && result.mts != 2666) ||
+	    result.wtr_s > 15 || result.wtr_l > 15 || result.wtr_s > result.wtr_l)
+		return false;
+	*limit = result;
+	return true;
+}
+
+/* Apply after rate selection, including a fallback to a standard SPD bin.
+ * Manually increased turnarounds are not represented in the training key.
+ */
+bool hswep_apply_wtr_floors(const struct hswep_ddr_limit *limit, struct ddr4_cycle_minima *t)
+{
+	uint32_t *m = t->minimum;
+	if (m[DDR4_TWTR_S] >= limit->wtr_s && m[DDR4_TWTR_L] >= limit->wtr_l)
+		return false;
+	m[DDR4_TWTR_S] = MAX(m[DDR4_TWTR_S], (uint32_t)limit->wtr_s);
+	m[DDR4_TWTR_L] = MAX(m[DDR4_TWTR_L], (uint32_t)limit->wtr_l);
+	return true;
+}
+
 static enum hswep_early_diag_command parse_command(const char *text)
 {
 	static const struct {
@@ -109,6 +155,7 @@ static enum hswep_early_diag_command parse_command(const char *text)
 		{ "fan auto", HSWEP_DIAG_FAN_AUTO },
 		{ "fan full", HSWEP_DIAG_FAN_FULL },
 		{ "memtest", HSWEP_DIAG_MEMTEST },
+		{ "memtest-full", HSWEP_DIAG_MEMTEST_FULL },
 		{ "ecc-test", HSWEP_DIAG_ECC_TEST },
 		{ "ecc-pattern", HSWEP_DIAG_ECC_PATTERN },
 		{ "ecc-cpu", HSWEP_DIAG_ECC_CPU },
@@ -133,6 +180,9 @@ static enum hswep_early_diag_command parse_command(const char *text)
 		{ "ddr-trace-on", HSWEP_DIAG_DDR_TRACE_ON },
 		{ "ddr-trace-off", HSWEP_DIAG_DDR_TRACE_OFF },
 	};
+	struct hswep_ddr_limit limit;
+	if (hswep_parse_ddr_limit(text, &limit))
+		return HSWEP_DIAG_DDR_LIMIT;
 	if (!strncmp(text, "row-test ", 9) && strlen(text) == 18)
 		return HSWEP_DIAG_ROW_TEST;
 	if (!strncmp(text, "sppr ", 5) && strlen(text) == 16)

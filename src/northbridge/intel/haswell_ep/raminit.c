@@ -235,15 +235,31 @@ bool hswep_configure_imc_geometry(const struct hswep_imc_config *config,
 #define PCU_CLOCK_REFERENCE_MASK 0xf00u
 
 
+const struct hswep_ddr4_bin *hswep_ddr4_bin_for_rate(unsigned int mts)
+{
+	/* AAX99018 indices 04h..0Eh. Use DDR4-2666 CWL set A (14).
+	 * The alternate CWL of 18 fails under write-back traffic even
+	 * when IOSAV passes. Keep MR2 and TC_PRIMARY on the same bin.
+	 */
+	static const struct hswep_ddr4_bin bins[] = {
+		/* MT/s  int  ratio CWL PI gap exit rec cmd  RT IO  DDRIO 11c */
+		{ 1333, 334, 10,  9, 12, 4,  7, 16, 5, 73, 4, 0x08006ada },
+		{ 1600, 400, 12,  9, 10, 4,  8, 20, 5, 73, 4, 0x080062b8 },
+		{ 1866, 468, 14, 10,  9, 5, 10, 23, 6, 73, 4, 0x08005e97 },
+		{ 2133, 534, 16, 11,  8, 6, 11, 26, 7, 73, 4, 0x08005a96 },
+		{ 2400, 600, 18, 16,  7, 6, 13, 29, 8, 83, 4, 0x08005675 },
+		{ 2666, 667, 20, 14,  6, 7, 14, 32, 8, 83, 6, 0x08005675 },
+	};
+	for (unsigned int i = 0; i < ARRAY_SIZE(bins); i++)
+		if (bins[i].mts == mts)
+			return &bins[i];
+	return NULL;
+}
+
 static unsigned int mem_clock_ratio(unsigned int mts)
 {
-	switch (mts) {
-	case 1333: return 10;
-	case 1600: return 12;
-	case 1866: return 14;
-	case 2133: return 16;
-	default: return 0;
-	}
+	const struct hswep_ddr4_bin *bin = hswep_ddr4_bin_for_rate(mts);
+	return bin ? bin->ratio : 0;
 }
 
 enum hswep_clock_request_result hswep_request_mem_clock(
@@ -268,11 +284,11 @@ enum hswep_clock_request_result hswep_request_mem_clock(
 	if (old == UINT32_MAX || (old & PCU_CLOCK_REFERENCE_MASK))
 		return HSWEP_CLOCK_UNAVAILABLE;
 	uint32_t previous = old & PCU_CLOCK_RATIO_MASK;
-	/* Accept the reference's even 133 MHz ratios through DDR4-2400,
-	 * including the earlier laboratory request of 8. Only the new
-	 * request is limited by the selected SPD/DMFC profile.
+	/* AAX99018 FFDF55EC uses even ratios 6..24 with reference 0.
+	 * A retained overclock must not block a return to a standard rate.
+	 * mem_clock_ratio() separately restricts new requests.
 	 */
-	if (previous && (previous < 6 || previous > 18 || (previous & 1)))
+	if (previous && (previous < 6 || previous > 24 || (previous & 1)))
 		return HSWEP_CLOCK_UNAVAILABLE;
 	target = (old & ~PCU_CLOCK_RATIO_MASK) | ratio;
 	if (target == old)
@@ -333,7 +349,7 @@ bool hswep_prepare_uncore_ratio(volatile void *pcu, volatile void *imc,
 	 */
 	const unsigned int minimum = (current >> 8) & 0x7f;
 	const unsigned int maximum = current & 0x7f;
-	const unsigned int required = DIV_ROUND_UP(mts, 200);
+	const unsigned int required = hswep_uncore_floor(mts);
 	if (!maximum || minimum > maximum || required > maximum)
 		return false;
 	if (minimum >= required) {
@@ -372,51 +388,15 @@ bool hswep_timing_candidate(const struct ddr4_spd_timings *spd, unsigned int mts
 					allowed_cas, 18000, out);
 }
 
-/* Family 0, DDR4. The phase step and controller fields use the same
- * frequency index (4/6/8/10 in the full memory ratio table).
- */
-struct ddr4_bin {
-	uint16_t mts, interval;
-	uint8_t pi_step, spacing, exit_delay, recovery, command_gap;
-};
-
-static const struct ddr4_bin *ddr4_bin_for_rate(unsigned int mts)
-{
-	static const struct ddr4_bin bins[] = {
-		{ 1333, 334, 12, 4,  7, 16, 5 },
-		{ 1600, 400, 10, 4,  8, 20, 5 },
-		{ 1866, 468,  9, 5, 10, 23, 6 },
-		{ 2133, 534,  8, 6, 11, 26, 7 },
-	};
-	for (unsigned int i = 0; i < ARRAY_SIZE(bins); i++)
-		if (bins[i].mts == mts)
-			return &bins[i];
-	return NULL;
-}
-
 #define HSWEP_TC_PRIMARY_MASK 0xf9fffe1fu
 
 bool hswep_primary_timing_value(const struct ddr4_cycle_minima *timings,
 				unsigned int mts, uint32_t *value)
 {
-	unsigned int cwl;
-	const unsigned int ratio = mem_clock_ratio(mts);
+	const struct hswep_ddr4_bin *bin = hswep_ddr4_bin_for_rate(mts);
 
-	switch (mts) {
-	case 1333:
-	case 1600:
-		cwl = 9;
-		break;
-	case 1866:
-		cwl = 10;
-		break;
-	case 2133:
-		cwl = 11;
-		break;
-	default:
-		return false;
-	}
-	if (!timings || !value || timings->tck_ps != DIV_ROUND_CLOSEST(HSWEP_DDR_PERIOD_PS, ratio) ||
+	if (!bin || !timings || !value ||
+	    timings->tck_ps != DIV_ROUND_CLOSEST(HSWEP_DDR_PERIOD_PS, bin->ratio) ||
 	    timings->cas < 9 || timings->cas > 24 ||
 	    timings->minimum[DDR4_TAA] != timings->cas)
 		return false;
@@ -431,7 +411,7 @@ bool hswep_primary_timing_value(const struct ddr4_cycle_minima *timings,
 		ras = rc - rp;
 	if (ras > 63)
 		return false;
-	*value = rcd | ((uint32_t)timings->cas << 9) | (cwl << 14) |
+	*value = rcd | ((uint32_t)timings->cas << 9) | (bin->cwl << 14) |
 		(ras << 19) | (rp << 27);
 	return true;
 }
@@ -483,6 +463,54 @@ bool hswep_extended_timing_values(const struct ddr4_cycle_minima *t,
 	return true;
 }
 
+/* Use the same CAS range and IMC field limits for the draft and the live plan. */
+bool hswep_udimm_oc_timings(const struct ddr4_spd_timings *common,
+	const struct hswep_ddr4_bin *bin, unsigned int max_cl, struct ddr4_cycle_minima *out)
+{
+	struct ddr4_cycle_minima timings;
+	uint32_t secondary, bg, refresh;
+
+	if (!bin || !out || bin->cwl > max_cl || max_cl > 24)
+		return false;
+	const uint64_t cas = (1ull << (max_cl + 1)) - (1ull << bin->cwl);
+	if (!hswep_timing_candidate(common, bin->mts, cas, &timings) ||
+	    !hswep_extended_timing_values(&timings, bin->mts, &secondary, &bg, &refresh))
+		return false;
+	*out = timings;
+	return true;
+}
+
+unsigned int hswep_select_udimm_oc(const struct hswep_imc_geometry *plan,
+	const struct ddr4_spd_timings *common, uint32_t capid1, uint32_t capid3,
+	uint32_t uncore, unsigned int max_mts, struct ddr4_cycle_minima *out)
+{
+	static const unsigned int rates[] = { 2666, 2400 };
+	const unsigned int ceiling = MIN(max_mts, hswep_ddr4_oc_ceiling(capid1, uncore));
+	const unsigned int max_cl = capid3 & (1u << 19) ? 14 : 24;
+
+	if (!plan || !common || !out || !ceiling || !plan->channel_mask ||
+	    plan->channel_mask >= (1u << HSWEP_CHANNELS) || plan->ecc ||
+	    (capid3 & ((1u << 14) | plan->channel_mask)))
+		return 0;
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+		if (!(plan->channel_mask & (1u << ch)))
+			continue;
+		const struct hswep_dimm_geometry *slot = plan->slot[ch];
+		if (slot[0].rcd.valid || slot[0].rank_mask != 1 ||
+		    (slot[0].mtr & DIMMMTR_WIDTH) != (1u << 7) ||
+		    slot[1].rank_mask || slot[2].rank_mask)
+			return 0;
+	}
+
+	/* Complete all field-width checks before changing geometry or the PCU. */
+	for (unsigned int i = 0; i < ARRAY_SIZE(rates); i++) {
+		const struct hswep_ddr4_bin *bin = hswep_ddr4_bin_for_rate(rates[i]);
+		if (rates[i] <= ceiling && hswep_udimm_oc_timings(common, bin, max_cl, out))
+			return rates[i];
+	}
+	return 0;
+}
+
 bool hswep_program_timings(const struct hswep_imc_config *config,
 	volatile void *const csr[HSWEP_CHANNELS], unsigned int channel_mask,
 	const struct ddr4_cycle_minima *timings, unsigned int mts, bool rdimm)
@@ -490,10 +518,11 @@ bool hswep_program_timings(const struct hswep_imc_config *config,
 	static const uint32_t ids[HSWEP_CHANNELS] = {
 		0x2fb08086, 0x2fb18086, 0x2fb48086, 0x2fb58086,
 	};
-	const struct ddr4_bin *bin = ddr4_bin_for_rate(mts);
+	const struct hswep_ddr4_bin *bin = hswep_ddr4_bin_for_rate(mts);
 	uint32_t primary, secondary, bg, refresh;
 	if (!config || !config->global || ((uintptr_t)config->global & 0xfff) ||
 	    !csr || !channel_mask || (channel_mask & ~0xfu) || !bin ||
+	    (rdimm && mts > 2133) ||
 	    !hswep_primary_timing_value(timings, mts, &primary) ||
 	    !hswep_extended_timing_values(timings, mts, &secondary, &bg, &refresh) ||
 	    read32(config->global) != HSWEP_IMC0_ID ||
@@ -508,15 +537,17 @@ bool hswep_program_timings(const struct hswep_imc_config *config,
 	const uint32_t t208 = 0x00100b63, t298 = 0x000218c6;
 	const uint32_t pair = (t208 & 7) | ((t208 >> 3) & 0x38);
 	const uint32_t t290 = pair | ((t298 & 31) << 6) | ((t208 >> 7) & 0x3800);
-	const uint32_t profile = mts == 2133 ? 0x00800000 : 0;
+	const uint32_t profile = mts >= 2133 ? 0x00800000 : 0;
 	/* AAX99018 FFE5E7CB, DDR4 without the optional extended interval.
 	 * FFDF5968 uses the same nCK values as the exit delay at 0x218.
 	 * FFE5E6A1 copies the preserved low nibble to the companion CSR.
 	 */
 	const uint32_t exit_code = rdimm ? 31 : bin->exit_delay;
-	const uint32_t exit_mode = mts == 2133 ? 0x60 : 0x40;
+	const uint32_t exit_mode = mts >= 2133 ? 0x60 : 0x40;
 	const struct { unsigned int reg; uint32_t mask, value; } fields[] = {
 		{ HSWEP_TC_REFRESH, UINT32_MAX, refresh },
+		/* FFE5EDDB: one rank has no inter-rank refresh delay. */
+		{ 0x224, rdimm ? 0 : 0x3ff, 3 },
 		{ 0x700, 0x80000, 0x80000 },
 		{ 0x290, 0xffff, t290 },
 		{ 0x294, 0x3f, pair },
@@ -525,14 +556,14 @@ bool hswep_program_timings(const struct hswep_imc_config *config,
 		{ HSWEP_TC_PRIMARY, HSWEP_TC_PRIMARY_MASK, primary },
 		{ HSWEP_TC_BANK_GROUP, HSWEP_TC_BANK_GROUP_MASK, bg },
 		{ HSWEP_TC_SECONDARY, HSWEP_TC_SECONDARY_MASK | 0xc0000f00 |
-			(mts == 2133 ? 0xc00000 : 0),
+			(mts >= 2133 ? 0xc00000 : 0),
 			secondary | 0xc0000000 | profile | (bin->spacing << 8) },
 		{ 0x20c, 0xff, hswep_pack_timing_20c(bin->recovery, bin->command_gap) },
 		{ 0x210, ~0xffc00000u, 0x4883f },
 		{ 0x218, ~0x04000000u, 0xc2000000 | (bin->exit_delay << 12) |
-			(mts == 2133 ? 0x300 : 0x255) },
+			(mts >= 2133 ? 0x300 : 0x255) },
 		{ 0x220, 0xffff, 0x8080 },
-		{ 0x238, ~0xe0000000u, 0xc19008 },
+		{ 0x238, ~0xe0000000u, 0xc19000 | (mts >= 2400 ? 0x3f : 8) },
 		{ 0x240, 0x1ff0, (exit_code << 8) | exit_mode },
 		{ 0x23c, 0x1fff0000, bin->exit_delay << 16 },
 		{ 0x244, 0xf, 0 },
@@ -548,6 +579,8 @@ bool hswep_program_timings(const struct hswep_imc_config *config,
 			return false;
 		uint32_t exit_low = 0;
 		for (unsigned int i = 0; i < ARRAY_SIZE(fields); i++) {
+			if (!fields[i].mask)
+				continue;
 			uint32_t old = read32(base + fields[i].reg);
 			if (old == UINT32_MAX)
 				return false;
@@ -585,6 +618,8 @@ bool hswep_program_timings(const struct hswep_imc_config *config,
 			continue;
 		volatile uint8_t *base = csr[ch];
 		for (unsigned int i = 0; i < ARRAY_SIZE(fields); i++) {
+			if (!fields[i].mask)
+				continue;
 			write32(base + fields[i].reg, target[ch][i]);
 			uint32_t actual = read32(base + fields[i].reg);
 			printk(BIOS_INFO, "IMC CH%u timing %03x %08x -> %08x\n", ch, fields[i].reg, target[ch][i], actual);
@@ -616,14 +651,10 @@ bool hswep_ddrio_common_init(volatile void *imc,
 	static const uint32_t ids[] = { HSWEP_DDRIO_PAIR0_ID, HSWEP_DDRIO_PAIR1_ID };
 	static const uint16_t regs[] = { 0x114, 0x118, 0x11c, 0x120, 0x124, 0x128,
 					0x130, 0x134, 0x138, 0x13c, 0x140, 0x12c };
-	uint32_t before[2][ARRAY_SIZE(regs)], freq_ctl;
-	switch (mts) {
-	case 1333: freq_ctl = 0x08006ada; break;
-	case 1600: freq_ctl = 0x080062b8; break;
-	case 1866: freq_ctl = 0x08005e97; break;
-	case 2133: freq_ctl = 0x08005a96; break;
-	default: return false;
-	}
+	uint32_t before[2][ARRAY_SIZE(regs)];
+	const struct hswep_ddr4_bin *bin = hswep_ddr4_bin_for_rate(mts);
+	if (!bin || (rdimm && mts > 2133))
+		return false;
 
 	if (!imc || !pair || ((uintptr_t)imc & 0xfff) ||
 	    read32(imc) != HSWEP_IMC0_ID ||
@@ -639,7 +670,7 @@ bool hswep_ddrio_common_init(volatile void *imc,
 			if (before[p][i] == UINT32_MAX)
 				return false;
 		}
-		if (before[p][1] || before[p][2] || before[p][3] ||
+		if (before[p][1] || before[p][3] ||
 		    before[p][6] != 0xe0000000 || before[p][7] != 0x400e4500 ||
 		    before[p][8] || before[p][9] != (p ? 0u : 0x4000u))
 			return false;
@@ -650,6 +681,9 @@ bool hswep_ddrio_common_init(volatile void *imc,
 			printk(BIOS_INFO, " %03x=%08x", regs[i], before[p][i]);
 		printk(BIOS_INFO, "\n");
 	}
+
+	/* FFE1AA29/36: both routes inherit the preserved fields of route 0. */
+	const uint32_t freq_ctl = (before[0][2] & 0xf81f8000) | bin->ddrio_11c;
 
 	/* Both common windows are updated in lockstep. The reference pulses
 	 * bit 0 twice after selecting the common 0x118 setting.
@@ -1122,7 +1156,7 @@ bool hswep_jedec_init(const struct hswep_imc_config *config, volatile void *ras,
 	if (!config || !config->global || !ras || !csr || !plan || !mr ||
 	    ((uintptr_t)config->global & 0xfff) || ((uintptr_t)ras & 0xfff) ||
 	    !plan->channel_mask || (plan->channel_mask & ~0xfu) ||
-	    (mts != 1333 && mts != 1600 && mts != 1866 && mts != 2133) ||
+	    !hswep_ddr4_bin_for_rate(mts) || (plan->ecc && mts > 2133) ||
 	    read32(config->global) != HSWEP_IMC0_ID || read32(ras) != IMC_RAS_ID)
 		return false;
 	volatile uint8_t *global = config->global;
@@ -1248,8 +1282,10 @@ bool hswep_jedec_init(const struct hswep_imc_config *config, volatile void *ras,
 				if (!iosav_mrs(ras, base, ch, &target, cmd))
 					return false;
 				udelay(1);
-				/* Registered DDR4 Vref entry, latch, then exit. */
-				if (order[i] != 6 || !target.rcd)
+				/* MR6 with A7 clear alone does not calibrate VrefDQ.
+				 * Enter training, latch the code, then exit with the same
+				 * range and code on each rank, including UDIMMs. */
+				if (order[i] != 6)
 					continue;
 				for (unsigned int j = 0; j < 3; j++) {
 					uint32_t vref = cmd | (j < 2 ? 0x80 : 0);
@@ -1398,7 +1434,7 @@ bool hswep_ddrio_lane_init(volatile void *imc,
 		{ 0x2f0, 0x08000400, UINT32_MAX },
 		{ 0x2f4, 0x42009e0f | (termination << 6), UINT32_MAX },
 		/* FFE12447 selects extended delay at ratio index 10. */
-		{ 0x2ac, mts == 2133 ? 0x00067f84 : 4, UINT32_MAX },
+		{ 0x2ac, mts >= 2133 ? 0x00067f84 : 4, UINT32_MAX },
 		{ 0x2d4, 0x4802a613, UINT32_MAX },
 		{ 0x2d8, 0x10412010, UINT32_MAX },
 	};
@@ -1428,7 +1464,7 @@ bool hswep_ddrio_lane_init(volatile void *imc,
 	uint32_t ca_target[HSWEP_CHANNELS][ARRAY_SIZE(ca)];
 
 	if (!imc || !ddrio || ((uintptr_t)imc & 0xfff) ||
-	    !ddr4_bin_for_rate(mts) || !termination || !channel_mask || (channel_mask & ~0xfu) ||
+	    !hswep_ddr4_bin_for_rate(mts) || !termination || !channel_mask || (channel_mask & ~0xfu) ||
 	    read32(imc) != HSWEP_IMC0_ID ||
 	    !training_mode_valid(imc) ||
 	    read32((volatile uint8_t *)imc + IMC_INIT_STATE) != IMC_PHY_ACTIVE)
@@ -1465,7 +1501,7 @@ bool hswep_ddrio_lane_init(volatile void *imc,
 			if (ca[i].reg == 0xa10) {
 				if (ddrio[ch].rcd)
 					ca_target[ch][i] |= 1u << 16;
-				if (mts != 2133)
+				if (mts < 2133)
 					ca_target[ch][i] &= ~0x800u;
 			}
 		}
@@ -1476,7 +1512,7 @@ bool hswep_ddrio_lane_init(volatile void *imc,
 				if (before[ch][lane][i] == UINT32_MAX)
 					return false;
 			}
-			if (!ddrio_seed_lane(base, &ddrio[ch], mts == 2133, SEED_PREFLIGHT))
+			if (!ddrio_seed_lane(base, &ddrio[ch], mts >= 2133, SEED_PREFLIGHT))
 				return false;
 		}
 	}
@@ -1513,7 +1549,7 @@ bool hswep_ddrio_lane_init(volatile void *imc,
 					fields[i].value;
 				write32(base + fields[i].reg, target);
 			}
-			ddrio_seed_lane(base, &ddrio[ch], mts == 2133, SEED_WRITE);
+			ddrio_seed_lane(base, &ddrio[ch], mts >= 2133, SEED_WRITE);
 		}
 		volatile uint8_t *command = ddrio[ch].group[1];
 		for (unsigned int i = 0; i < ARRAY_SIZE(ca); i++)
@@ -1538,7 +1574,7 @@ bool hswep_ddrio_lane_init(volatile void *imc,
 					ok = false;
 				}
 			}
-			if (!ddrio_seed_lane(base, &ddrio[ch], mts == 2133, SEED_VERIFY))
+			if (!ddrio_seed_lane(base, &ddrio[ch], mts >= 2133, SEED_VERIFY))
 				ok = false;
 		}
 		volatile uint8_t *command = ddrio[ch].group[1];
@@ -1652,7 +1688,7 @@ enum phase_group { PHASE_CONTROL, PHASE_COMMAND, PHASE_CLOCK };
 
 static bool program_pin(volatile uint8_t *global, volatile uint8_t *base,
 			enum phase_group kind, const struct phase_entry *pin,
-			unsigned int column, const struct ddr4_bin *bin)
+			unsigned int column, const struct hswep_ddr4_bin *bin)
 {
 	static const uint16_t control_offsets[] = { 0x818, 0x834, 0x838 };
 	static const uint16_t control_wrap[2][11] = {
@@ -1666,7 +1702,7 @@ static bool program_pin(volatile uint8_t *global, volatile uint8_t *base,
 	const unsigned int id = pin->signal, g = pin->group;
 	const unsigned int group_offset = 0x600 * g;
 	const bool clock = kind == PHASE_CLOCK;
-	const bool extended = bin->mts == 2133;
+	const bool extended = bin->mts >= 2133;
 	unsigned int reg, shift, companion, reference, ref_shift = 0, bias, toggle;
 	if (clock) {
 		reg = 0xa0c;
@@ -1743,7 +1779,7 @@ bool hswep_ddrio_set_phases(volatile void *imc,
 	const struct hswep_ddrio_feedback_config ddrio[HSWEP_CHANNELS],
 	unsigned int mask, unsigned int mts, uint32_t capid4)
 {
-	const struct ddr4_bin *bin = ddr4_bin_for_rate(mts);
+	const struct hswep_ddr4_bin *bin = hswep_ddr4_bin_for_rate(mts);
 	volatile uint8_t *global = imc;
 	if (!global || ((uintptr_t)global & 0xfff) || !ddrio || !bin || capid4 == UINT32_MAX ||
 	    !routed_channels(mask))
@@ -1756,6 +1792,8 @@ bool hswep_ddrio_set_phases(volatile void *imc,
 		!= RCOMP_FIRST_DONE)
 		return false;
 
+	/* AAX99018 FFE050AD saves D30:F3 94h at context +226a4h.
+	 * FFE5A568 ignores bit 8 on family 0. */
 	const unsigned int sku = (capid4 >> 6) & 3;
 	const unsigned int column = sku < 2 ? 2 - sku : 0;
 	const uint32_t mode = rdimm ? 0x11800 : 0x11b00;
@@ -1779,7 +1817,7 @@ bool hswep_ddrio_set_phases(volatile void *imc,
 	bool calibrated = true;
 	for (unsigned int ch = 1; ch < HSWEP_CHANNELS; ch += 2)
 		if (mask & (1u << ch))
-			calibrated &= ddrio_calibrate_phase(global, &ddrio[ch], ch, mts == 2133);
+			calibrated &= ddrio_calibrate_phase(global, &ddrio[ch], ch, mts >= 2133);
 	if (!calibrated)
 		return false;
 
@@ -1837,7 +1875,7 @@ bool hswep_ddrio_calibrate_rx(const struct hswep_rcven_config *cfg, uint32_t mr5
 	volatile uint8_t *pair[2];
 	if (!cfg || !channels || !routed_channels(cfg->channel_mask) || !cfg->global || !cfg->ras ||
 	    ((uintptr_t)cfg->global & 0xfff) || ((uintptr_t)cfg->ras & 0xfff) ||
-	    (mr5 & ~0x3fffu) != 0x500000 || !ddr4_bin_for_rate(cfg->mts) ||
+	    (mr5 & ~0x3fffu) != 0x500000 || !hswep_ddr4_bin_for_rate(cfg->mts) ||
 	    read32(cfg->global) != HSWEP_IMC0_ID || read32(cfg->ras) != IMC_RAS_ID ||
 	    !iosav_idle(cfg->ras))
 		return false;
@@ -2426,6 +2464,7 @@ struct rcven_channel {
 };
 
 struct rcven_training {
+	const struct hswep_ddr4_bin *bin;
 #if CONFIG(NORTHBRIDGE_INTEL_HASWELL_EP_RCVEN_REPORT)
 	struct {
 		const char *stage;
@@ -2584,15 +2623,14 @@ static bool rcven_enter_mpr(struct rcven_training *t, unsigned int ch, unsigned 
 	return true;
 }
 
-static bool rcven_seed(struct rcven_channel *c, unsigned int ch, unsigned int ranks)
+static bool rcven_seed(struct rcven_channel *c, unsigned int ch, unsigned int ranks,
+		       const struct hswep_ddr4_bin *bin)
 {
-	/* Through 2133 MT/s RT=73, IO=4. Single HA adds a tick on the far
-	 * pair and extended PI mode adds two on both.
-	 */
+	/* Single HA adds a tick on the far pair and extended PI adds two. */
 	uint32_t rt = c->rt, io = c->io;
 	for (unsigned int r = 0; r < ranks; r++) {
-		rt = (rt & ~(0xffu << (8 * r))) | (0x49u << (8 * r));
-		io = (io & ~(0xfu << (4 * r))) | (4u << (4 * r));
+		rt = (rt & ~(0xffu << (8 * r))) | ((uint32_t)bin->rcven_rt << (8 * r));
+		io = (io & ~(0xfu << (4 * r))) | ((uint32_t)bin->rcven_io << (4 * r));
 	}
 	uint32_t comp = (c->comp & ~0xffu) | (0xe + 2 + (ch >= 2));
 	return imc_write_checked(c->aux + RCVEN_RANK_RT, rt) &&
@@ -3039,7 +3077,7 @@ static bool mpr_compare(struct rcven_training *t, struct rcven_channel *c,
 /* FFE56849 uses the lower midpoint of the inclusive circular interval.
  * CSR 56c interleaves the two nibbles of each physical byte. */
 static bool mpr_centers(const struct mpr_measurement *scan, unsigned int bits,
-			struct hswep_mpr_result *result)
+			int offset, struct hswep_mpr_result *result)
 {
 	for (unsigned int bit = 0; bit < bits; bit++) {
 		uint32_t pass[(HSWEP_MPR_STEPS + 31) / 32] = { 0 };
@@ -3049,11 +3087,16 @@ static bool mpr_centers(const struct mpr_measurement *scan, unsigned int bits,
 		uint16_t start, width;
 		if (!circular_window(pass, HSWEP_MPR_STEPS, &start, &width))
 			continue;
+		/* Keep the board correction inside this nibble's measured eye,
+		 * even when the passing interval straddles the phase wrap. */
+		const int sample = (width - 1) / 2 + offset;
+		if (sample < 0 || sample >= width)
+			continue;
 		/* No qualified window leaves min_width at zero. */
 		if (!result->valid || width < result->min_width)
 			result->min_width = width;
 		result->valid |= 1u << bit;
-		result->center[bit] = (start + (width - 1) / 2) % HSWEP_MPR_STEPS;
+		result->center[bit] = (start + sample) % HSWEP_MPR_STEPS;
 	}
 	return result->valid == (1u << bits) - 1;
 }
@@ -3123,7 +3166,7 @@ static enum mpr_status run_read_mpr(const struct hswep_rcven_config *cfg, unsign
 		  mpr_scan(&t, ch, rank, expected, out);
 	enum mpr_status status = ok ? MPR_COMPLETE : MPR_INCOMPLETE;
 	if (ok && result) {
-		if (!mpr_centers(out, 2 * ddrio_lanes(&c->ddrio), result))
+		if (!mpr_centers(out, 2 * ddrio_lanes(&c->ddrio), cfg->read_dqs_offset, result))
 			status = MPR_MISSED;
 		else if (!mpr_compare(&t, c, rank, result->center, &result->errors))
 			status = MPR_INCOMPLETE;
@@ -3862,7 +3905,8 @@ static bool rcven_train_ranks(struct rcven_training *t, const uint32_t mr[7],
 			}
 
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
-		if ((t->mask & (1u << ch)) && !rcven_seed(&t->channel[ch], ch, t->ranks)) {
+		if ((t->mask & (1u << ch)) &&
+		    !rcven_seed(&t->channel[ch], ch, t->ranks, t->bin)) {
 			rcven_report_stage(t, "seed", ch, -1);
 			return false;
 		}
@@ -4001,14 +4045,15 @@ enum hswep_rcven_result hswep_train_receive_enable(
 	const struct hswep_rcven_config *config, const uint32_t mr[7],
 	struct hswep_trace_plan *trace, uint8_t aligned[HSWEP_CHANNELS])
 {
-	struct rcven_training t = { 0 };
+	struct rcven_training t = {
+		.bin = config ? hswep_ddr4_bin_for_rate(config->mts) : NULL,
+	};
 	const uint32_t normal = IMC_CS_OE_ENABLE | IMC_DCLK_ENABLE |
 				IMC_DIMM_RESET_N | IMC_REFRESH_ENABLE;
 	if (!config || !config->global || !config->ras || !mr || !aligned ||
 	    !config->channel_mask || (config->channel_mask & ~0xfu) ||
 	    ((uintptr_t)config->global & 0xfff) || ((uintptr_t)config->ras & 0xfff) ||
-	    (config->mts != 1333 && config->mts != 1600 &&
-	     config->mts != 1866 && config->mts != 2133) ||
+	    !t.bin ||
 	    (mr[3] >> 20) != 3 || (mr[3] & 4) || (mr[4] >> 20) != 4 ||
 	    (mr[4] & (1u << 10)))
 		return rcven_report_rejected("inputs", -1);

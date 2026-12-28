@@ -43,6 +43,8 @@ enum hswep_early_diag_command {
 	HSWEP_DIAG_RAW,
 	HSWEP_DIAG_RAW_STATUS,
 	HSWEP_DIAG_MEMTEST,
+	HSWEP_DIAG_MEMTEST_FULL,
+	HSWEP_DIAG_DDR_LIMIT,
 	HSWEP_DIAG_ECC_TEST,
 	HSWEP_DIAG_ECC_PATTERN,
 	HSWEP_DIAG_ECC_CPU,
@@ -67,7 +69,14 @@ bool mainboard_early_diag_extended_window(void);
 void mainboard_early_diag(struct hswep_trace_plan *trace);
 void mainboard_early_diag_sppr_preview(const char *args, unsigned int length);
 enum hswep_early_diag_stage hswep_early_diag_current(void);
-void hswep_early_diag_memtest(void);
+void hswep_early_diag_memtest(bool full);
+struct hswep_ddr_limit {
+	uint16_t mts;
+	uint8_t wtr_s, wtr_l;
+};
+struct ddr4_cycle_minima;
+bool hswep_apply_wtr_floors(const struct hswep_ddr_limit *limit, struct ddr4_cycle_minima *t);
+bool hswep_parse_ddr_limit(const char *text, struct hswep_ddr_limit *limit);
 void hswep_early_diag_ecc_test(enum hswep_ecc_mode mode);
 bool hswep_test_ecc_scrub(enum hswep_ecc_mode mode);
 void hswep_early_diag_rows(struct hswep_trace_plan *trace);

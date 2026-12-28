@@ -99,6 +99,11 @@ bool hswep_primary_timing_value(const struct ddr4_cycle_minima *timings,
 				unsigned int mts, uint32_t *value);
 bool hswep_extended_timing_values(const struct ddr4_cycle_minima *t,
 	unsigned int mts, uint32_t *secondary, uint32_t *bank_group, uint32_t *refresh);
+/* Return zero and leave the standard candidate intact if no OC bin fits. */
+unsigned int hswep_select_udimm_oc(const struct hswep_imc_geometry *plan,
+	const struct ddr4_spd_timings *common, uint32_t capid1, uint32_t capid3,
+	uint32_t uncore, unsigned int max_mts, struct ddr4_cycle_minima *out);
+
 bool hswep_program_timings(const struct hswep_imc_config *config,
 	volatile void *const csr[HSWEP_CHANNELS], unsigned int channel_mask,
 	const struct ddr4_cycle_minima *timings, unsigned int mts, bool rdimm);
@@ -127,12 +132,13 @@ struct hswep_ddr4_policy {
 	enum ddr4_mr2_rtt_wr rtt_wr;
 	enum ddr4_mr5_rtt_park rtt_park;
 	uint8_t vref;
+	int8_t read_dqs_offset;
 	bool x4;
 };
 
 bool mainboard_ddr4_policy(
 	const struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL],
-	struct hswep_ddr4_policy *policy);
+	unsigned int mts, struct hswep_ddr4_policy *policy);
 
 bool hswep_plan_mrs(const struct ddr4_cycle_minima *timings, unsigned int mts,
 	const struct hswep_ddr4_policy *policy, uint32_t mr[7]);
@@ -198,6 +204,7 @@ struct hswep_rcven_config {
 	volatile void *ras;
 	unsigned int channel_mask;
 	unsigned int mts;
+	int8_t read_dqs_offset;
 	uint32_t ubox_b0;
 	struct {
 		volatile void *csr;

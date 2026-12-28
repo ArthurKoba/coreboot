@@ -207,11 +207,16 @@ void hswep_early_diag_row(const char *args, bool repair)
 }
 #endif
 
-void hswep_early_diag_memtest(void)
+void hswep_early_diag_memtest(bool full)
 {
 	/* The destructive probe owns scratch memory only before ECC and CBMEM. */
 	if (early_stage != HSWEP_DIAG_ECC || hswep_map_phase() != MAP_DONE || cbmem_online()) {
 		printk(BIOS_INFO, "MEMTEST unavailable: requires map-done before ECC\n");
+		return;
+	}
+	if (full) {
+		const bool ok = hswep_walk_dram(hswep_current_map(), DRAM_TEST);
+		printk(BIOS_INFO, "MEMTEST full %s\n", ok ? "passed" : "failed");
 		return;
 	}
 	printk(BIOS_INFO, "MEMTEST begin windows=3 bytes=3145728\n");

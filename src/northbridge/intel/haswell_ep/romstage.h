@@ -16,6 +16,7 @@ const struct hswep_memory_map *hswep_current_map(void);
 const struct hswep_decoders *hswep_current_decoders(void);
 void hswep_abort_memory(void);
 void hswep_force_training(bool diagnostic);
+void hswep_set_ddr_limit(const char *text);
 bool hswep_start_memory(struct hswep_trace_plan *trace, enum hswep_memory_target target);
 bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_target target);
 bool hswep_begin_normal(void);

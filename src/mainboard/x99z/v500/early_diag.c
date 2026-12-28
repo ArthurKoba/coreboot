@@ -42,6 +42,9 @@ static void help(void)
 	if (CONFIG(HASWELL_EP_DDR4_2400_RESEARCH_DIAGNOSTICS))
 		printk(BIOS_INFO, "EARLY DIAG DDR commands: pcu imc ddr-plan "
 		       "ddr-trace-on ddr-trace-off\n");
+	if (CONFIG(HASWELL_EP_DDR4_UDIMM_OC))
+		printk(BIOS_INFO, "DDR: ddr-max 2133|2400|2666 [SS LL] before step; "
+		       "optional tWTR floors in cycles; repeat after PCU reset\n");
 	if (CONFIG(HASWELL_EP_SPPR_LAB))
 		printk(BIOS_INFO, "EARLY DIAG Pcsrbbrrrrdd: read-only plan, no repair\n");
 	if (CONFIG(HASWELL_EP_SPPR_NATIVE))
@@ -49,7 +52,7 @@ static void help(void)
 	if (CONFIG(HASWELL_EP_SPPR_DRY_RUN))
 		printk(BIOS_INFO, "EARLY DIAG sppr-dry csrbbrrrrdd [0-2]: simulation only\n");
 	printk(BIOS_INFO, "EARLY DIAG spd-cached CS: read-only cached SPD, channel and slot\n");
-	printk(BIOS_INFO, "EARLY DIAG memtest: three 1 MiB windows at map-done\n");
+	printk(BIOS_INFO, "EARLY DIAG memtest: 3 x 1 MiB, memtest-full: all DRAM at map-done\n");
 	printk(BIOS_INFO, "memory-pending: continue (boot) | step (manual training)\n");
 	printk(BIOS_INFO, "rows-ready: ecc-test (zero) | ecc-pattern | ecc-cpu | ecc-reverse | ecc-hold\n");
 	printk(BIOS_INFO, "RAW commands: raw <Z|A|P|R|W> CRGBrrrr; raw-status\n");
@@ -326,8 +329,16 @@ static void dispatch(struct early_menu *menu, enum hswep_early_diag_command comm
 		status(menu);
 		break;
 	}
+	case HSWEP_DIAG_DDR_LIMIT:
+		if (CONFIG(HASWELL_EP_DDR4_UDIMM_OC) &&
+		    hswep_early_diag_current() == HSWEP_DIAG_MEMORY)
+			hswep_set_ddr_limit(menu->input.data);
+		else
+			printk(BIOS_INFO, "DDR limit unavailable\n");
+		break;
 	case HSWEP_DIAG_MEMTEST:
-		hswep_early_diag_memtest();
+	case HSWEP_DIAG_MEMTEST_FULL:
+		hswep_early_diag_memtest(command == HSWEP_DIAG_MEMTEST_FULL);
 		break;
 	case HSWEP_DIAG_STEP:
 		if (hswep_early_diag_current() == HSWEP_DIAG_MEMORY)

@@ -50,6 +50,12 @@ static void cpu_init(struct device *dev)
 
 static void post_mp_init(void)
 {
+	/* pre_mp_init replaced the post-CAR ROM mapping. Cache payload reads
+	 * before the PCU enables runtime frequency transitions.
+	 * Restore the OS memory types at handoff. */
+	if (CONFIG(BOOT_DEVICE_MEMORY_MAPPED))
+		mtrr_use_temp_range(CACHE_ROM_BASE, CACHE_ROM_SIZE, MTRR_TYPE_WRPROT);
+
 	if (!hswep_pcu_notify(PCU_PHASE_POWER) || !hswep_pcu_notify(PCU_PHASE_COMPLETE))
 		printk(BIOS_ERR, "PCU power initialization incomplete\n");
 
@@ -77,11 +83,6 @@ void mp_init_cpus(struct bus *cpu_bus)
 {
 	if (mp_init_with_smm(cpu_bus, &mp_ops) != CB_SUCCESS)
 		die("Haswell-EP: CPU initialization failed\n");
-
-	/* pre_mp_init replaced the post-CAR ROM mapping. Cache payload reads
-	 * until coreboot restores the OS memory types at handoff. */
-	if (CONFIG(BOOT_DEVICE_MEMORY_MAPPED))
-		mtrr_use_temp_range(CACHE_ROM_BASE, CACHE_ROM_SIZE, MTRR_TYPE_WRPROT);
 }
 
 struct device_operations haswell_ep_cpu_bus_ops = {

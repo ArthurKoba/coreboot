@@ -16,8 +16,11 @@ static bool matches_dimm(const struct dimm_attr_ddr4_st *dimm)
 static bool matches_dimm_generic(const struct hswep_ddr4_draft_limits *limits,
 			 const struct dimm_attr_ddr4_st *dimm)
 {
-	return dimm->dimm_type == SPD_DDR4_DIMM_TYPE_RDIMM && dimm->rcd.valid &&
-		dimm->ecc_extension && dimm->monolithic && dimm->symmetric_ranks &&
+	const bool registered = dimm->dimm_type == SPD_DDR4_DIMM_TYPE_RDIMM &&
+		dimm->rcd.valid && dimm->ecc_extension;
+	const bool unbuffered = dimm->dimm_type == SPD_DDR4_DIMM_TYPE_UDIMM &&
+		!dimm->rcd.valid && !dimm->ecc_extension;
+	return (registered || unbuffered) && dimm->monolithic && dimm->symmetric_ranks &&
 		dimm->sdram_width < 8 && dimm->ranks > 0 && dimm->ranks < 8 &&
 		(limits->device_width_mask & (1u << dimm->sdram_width)) &&
 		(limits->rank_mask & (1u << dimm->ranks));
@@ -110,23 +113,14 @@ static enum hswep_ddr4_draft_status collect_rcd(const uint8_t *raw,
 	return HSWEP_DDR4_DRAFT_ONLY;
 }
 
+/* Additional fields for the read-only RCD prediction. */
 static const struct hswep_ddr4_draft bins[] = {
-	/* AAX99018 ordinary DDR4 indices 0Eh and 0Ch. These are isolated
-	 * field values, not complete IMC, PHY, MRS or RCD profiles.
-	 */
 	{
-		.mts = 2666, .ratio = 20, .interval = 667, .pi_step = 6, .spacing = 7,
-		.exit_delay = 14, .rank_interval = { 112, 149, 155 },
-		.timing_218 = 0x300, .timing_238 = 0x3f, .timing_240 = 0x60,
-		.ddrio_11c = 0x08005675, .stock_cwl = 18, .stock_mr2_cwl = 0x30,
-		.rcd_coarse = 4, .rcd_fine = 71, .rcd_adder = 1, .rcven_rt = 0x53, .rcven_io = 6,
-	},
-	{
-		.mts = 2400, .ratio = 18, .interval = 600, .pi_step = 7, .spacing = 6,
-		.exit_delay = 13, .rank_interval = { 100, 134, 140 },
-		.timing_218 = 0x300, .timing_238 = 0x3f, .timing_240 = 0x60,
-		.ddrio_11c = 0x08005675, .stock_cwl = 16, .stock_mr2_cwl = 0x28,
-		.rcd_coarse = 3, .rcd_fine = 57, .rcd_adder = 0, .rcven_rt = 0x53, .rcven_io = 4,
+		.mts = 2666, .rank_interval = { 112, 149, 155 },
+		.rcd_coarse = 4, .rcd_fine = 71, .rcd_adder = 1,
+	}, {
+		.mts = 2400, .rank_interval = { 100, 134, 140 },
+		.rcd_coarse = 3, .rcd_fine = 57,
 	},
 };
 
@@ -139,13 +133,17 @@ static enum hswep_ddr4_draft_status collect_modules(
 		const struct hswep_ddr4_draft_module *m = &modules[i];
 		if (!m->dimm || !m->raw || !m->timings)
 			return HSWEP_DDR4_DRAFT_INPUT;
-		if (!matches_dimm_generic(limits, m->dimm))
+		if (!matches_dimm_generic(limits, m->dimm) ||
+		    m->dimm->dimm_type != modules[0].dimm->dimm_type)
 			return HSWEP_DDR4_DRAFT_DIMM;
 		if (!valid_spd_crc(m->raw))
 			return HSWEP_DDR4_DRAFT_SPD_CRC;
-		enum hswep_ddr4_draft_status status = collect_rcd(m->raw, ceiling, rcd_policy);
-		if (status != HSWEP_DDR4_DRAFT_ONLY)
-			return status;
+		if (m->dimm->rcd.valid) {
+			enum hswep_ddr4_draft_status status =
+				collect_rcd(m->raw, ceiling, rcd_policy);
+			if (status != HSWEP_DDR4_DRAFT_ONLY)
+				return status;
+		}
 		if (!i)
 			*common = *m->timings;
 		else if (!ddr4_merge_timings(common, m->timings))
@@ -174,15 +172,44 @@ enum hswep_ddr4_draft_status hswep_ddr4_calculate_draft(
 
 	for (size_t i = 0; i < sizeof(bins) / sizeof(bins[0]); i++) {
 		struct hswep_ddr4_draft candidate = bins[i];
-		struct hswep_ddr4_jedec_timing nominal;
-		if (candidate.mts > ceiling ||
-		    !hswep_ddr4_jedec_timing(&common, candidate.mts, limits->max_cl, &nominal))
+		const struct hswep_ddr4_bin *bin = hswep_ddr4_bin_for_rate(candidate.mts);
+		if (!bin || bin->mts > ceiling)
 			continue;
-		if (candidate.ratio != nominal.ratio_133)
+		if (modules[0].dimm->rcd.valid) {
+			struct hswep_ddr4_jedec_timing nominal;
+			if (!hswep_ddr4_jedec_timing(&common, bin->mts, limits->max_cl,
+						     &nominal) || bin->ratio != nominal.ratio_133)
+				continue;
+			candidate.timings = nominal.timings;
+		} else if (!hswep_udimm_oc_timings(&common, bin, limits->max_cl,
+						   &candidate.timings)) {
 			continue;
-		candidate.timings = nominal.timings;
-		candidate.timing_20c = hswep_pack_timing_20c(candidate.mts == 2666 ? 32 : 29, 8);
+		}
+		candidate.ratio = bin->ratio;
+		candidate.interval = bin->interval;
+		candidate.pi_step = bin->pi_step;
+		candidate.spacing = bin->spacing;
+		candidate.exit_delay = bin->exit_delay;
+		candidate.ddrio_11c = bin->ddrio_11c;
+		/* Registered DIMMs retain the reference's alternate CWL
+		 * in the read-only prediction. OC applies only to UDIMMs. */
+		candidate.stock_cwl = modules[0].dimm->rcd.valid && bin->mts == 2666 ?
+			18 : bin->cwl;
+		candidate.stock_mr2_cwl = ddr4_get_mr2(DDR4_MR2_WR_CRC_DISABLE,
+			DDR4_MR2_RTT_WR_OFF, DDR4_MR2_ASR_AUTO, candidate.stock_cwl) & 0x38;
+		candidate.rcven_rt = bin->rcven_rt;
+		candidate.rcven_io = bin->rcven_io;
+		candidate.timing_20c = hswep_pack_timing_20c(bin->recovery, bin->command_gap);
+		candidate.timing_218 = 0x300;
+		candidate.timing_238 = 0x3f;
+		candidate.timing_240 = 0x60;
+		candidate.uncore_min = hswep_uncore_floor(candidate.mts);
 		candidate.rcd_policy_required = rcd_policy;
+		if (!modules[0].dimm->rcd.valid) {
+			candidate.rcd_coarse = 0;
+			candidate.rcd_fine = 0;
+			candidate.rcd_adder = 0;
+		}
 		*out = candidate;
 		return HSWEP_DDR4_DRAFT_ONLY;
 	}
@@ -231,35 +258,40 @@ static const enum hswep_ddr4_apply_phase cold_sequence[] = {
 	HSWEP_DDR4_PHASE_IMC_RANK_WIDTH_AND_IOSAV,
 	HSWEP_DDR4_PHASE_DIMM_RESET_WITH_CKE_LOW,
 	HSWEP_DDR4_PHASE_RCD_BEFORE_CKE,
-	HSWEP_DDR4_PHASE_CKE_AND_RCD_FINISH,
+	HSWEP_DDR4_PHASE_CKE,
 	HSWEP_DDR4_PHASE_DRAM_MRS_AND_ZQ,
 	HSWEP_DDR4_PHASE_RX_CALIBRATION_AND_POST_PHY,
 	HSWEP_DDR4_PHASE_RCVEN_START,
 };
 
-static uint32_t required_evidence(unsigned int mts)
+static uint32_t required_evidence(unsigned int mts, bool rdimm)
 {
 	uint32_t required = HSWEP_DDR4_PROOF_PLATFORM | HSWEP_DDR4_PROOF_TOPOLOGY |
 		HSWEP_DDR4_PROOF_PCU_TRANSITION | HSWEP_DDR4_PROOF_TIMING_AND_MRS |
-		HSWEP_DDR4_PROOF_DDRIO_TABLES | HSWEP_DDR4_PROOF_RCD_SEQUENCE |
+		HSWEP_DDR4_PROOF_DDRIO_TABLES |
 		HSWEP_DDR4_PROOF_TRAINING_PROFILE | HSWEP_DDR4_PROOF_COLD_RECOVERY;
-	if (mts > 2400)
-		required |= HSWEP_DDR4_PROOF_RCD_CA_LATENCY;
+	if (rdimm) {
+		required |= HSWEP_DDR4_PROOF_RCD_SEQUENCE;
+		if (mts > 2400)
+			required |= HSWEP_DDR4_PROOF_RCD_CA_LATENCY;
+	}
 	return required;
 }
 
-static void fill_cold_steps(struct hswep_ddr4_apply_plan *out)
+static void fill_cold_steps(struct hswep_ddr4_apply_plan *out, bool rdimm)
 {
-	out->step_count = sizeof(cold_sequence) / sizeof(cold_sequence[0]);
-	for (size_t i = 0; i < out->step_count; i++) {
-		out->steps[i] = cold_sequence[i];
+	for (size_t i = 0; i < sizeof(cold_sequence) / sizeof(cold_sequence[0]); i++) {
+		if (!rdimm && cold_sequence[i] == HSWEP_DDR4_PHASE_RCD_BEFORE_CKE)
+			continue;
 		if (cold_sequence[i] == HSWEP_DDR4_PHASE_PROGRAM_IMC_GEOMETRY)
-			out->first_mutation = i;
+			out->first_mutation = out->step_count;
+		out->steps[out->step_count++] = cold_sequence[i];
 	}
 }
 
 enum hswep_ddr4_apply_status hswep_ddr4_build_dry_plan(
-	unsigned int mts, uint32_t evidence, struct hswep_ddr4_apply_plan *out)
+	unsigned int mts, enum spd_dimm_type_ddr4 type, uint32_t evidence,
+	struct hswep_ddr4_apply_plan *out)
 {
 	if (!out)
 		return HSWEP_DDR4_APPLY_INVALID;
@@ -268,7 +300,10 @@ enum hswep_ddr4_apply_status hswep_ddr4_build_dry_plan(
 	if ((!ratio_133_for_jedec_rate(mts) && !stock_only) || mts <= 2133)
 		return HSWEP_DDR4_APPLY_INVALID;
 
-	out->missing = required_evidence(mts) & ~evidence;
+	const bool rdimm = type == SPD_DDR4_DIMM_TYPE_RDIMM;
+	if (!rdimm && type != SPD_DDR4_DIMM_TYPE_UDIMM)
+		return HSWEP_DDR4_APPLY_INVALID;
+	out->missing = required_evidence(mts, rdimm) & ~evidence;
 	/* Nominal stock rate labels do not establish an IMC/PHY profile. */
 	if (mts > 2666)
 		out->missing |= HSWEP_DDR4_MISSING_STOCK_RATE_PROFILE;
@@ -277,6 +312,6 @@ enum hswep_ddr4_apply_status hswep_ddr4_build_dry_plan(
 	if (out->missing)
 		return HSWEP_DDR4_APPLY_INCOMPLETE;
 
-	fill_cold_steps(out);
+	fill_cold_steps(out, rdimm);
 	return HSWEP_DDR4_APPLY_DRY_ONLY;
 }

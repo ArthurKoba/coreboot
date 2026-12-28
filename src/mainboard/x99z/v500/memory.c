@@ -34,7 +34,7 @@ bool mainboard_get_dimm_slots(const struct hswep_spd_inventory *inv,
 /* Initial 1DPC settings. Final ODT and Vref require training. */
 bool mainboard_ddr4_policy(
 	const struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL],
-	struct hswep_ddr4_policy *policy)
+	unsigned int mts, struct hswep_ddr4_policy *policy)
 {
 	const struct dimm_attr_ddr4_st *first = NULL;
 	if (!slots || !policy)
@@ -72,8 +72,12 @@ bool mainboard_ddr4_policy(
 		.drive = DDR4_MR1_ODIMP_RZQ_7,
 		.rtt_wr = dual ? DDR4_MR2_RTT_WR_RZQ_1 : DDR4_MR2_RTT_WR_OFF,
 		.rtt_park = DDR4_MR5_RTT_PARK_RZQ_4,
-		/* FFE1B3BE, range 1 VrefDQ in 0.65% steps from 60%. */
-		.vref = ((dual ? 74 : 71) - 60) * 100 / 65,
+		/* Range 1, 0.65% steps from 60%. With 1Rx8 the 75% seed
+		 * gives a wider write eye than 71% under burst traffic. */
+		.vref = ((dual ? 74 : 75) - 60) * 100 / 65,
+		/* At 2666 the MPR midpoint is late under cached reads.
+		 * The measured stable region spans -6 to -2 PI steps. */
+		.read_dqs_offset = !dual && mts == 2666 ? -4 : 0,
 	};
 	return true;
 }

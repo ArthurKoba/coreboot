@@ -7,10 +7,10 @@
 #include <delay.h>
 #include "raminit.h"
 
-/* Only DDR4-2133 has a qualified write/read training sequence. */
+/* The extended PI mode uses the same TX cycle and eye search at all three rates. */
 static inline bool hswep_tx_rate_supported(unsigned int mts)
 {
-	return mts == 2133;
+	return mts == 2133 || mts == 2400 || mts == 2666;
 }
 
 /* Intel 330784-003, sections 2.1.2, 2.1.4 and 2.3.2. */

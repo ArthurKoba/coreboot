@@ -2,6 +2,7 @@
 
 #include <northbridge/intel/haswell_ep/early_diag.h>
 #include <northbridge/intel/haswell_ep/raw_diag.h>
+#include <device/dram/ddr4.h>
 #include <tests/test.h>
 
 static unsigned int feed(struct hswep_early_diag_line *line, const char *input,
@@ -53,6 +54,32 @@ static void test_commands(void **state)
 	assert_int_equal(command, HSWEP_DIAG_INVALID);
 	assert_int_equal(hswep_early_diag_next(HSWEP_DIAG_ROWS, true), HSWEP_DIAG_ECC);
 	assert_false(hswep_early_diag_can_handoff(HSWEP_DIAG_ROWS, true, true));
+	assert_int_equal(feed(&line, "memtest-full\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_MEMTEST_FULL);
+	struct hswep_ddr_limit limit;
+	assert_int_equal(feed(&line, "ddr-max 2400\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_DDR_LIMIT);
+	assert_true(hswep_parse_ddr_limit("ddr-max 2666 05 10", &limit));
+	assert_int_equal(limit.mts, 2666);
+	assert_int_equal(limit.wtr_s, 5);
+	assert_int_equal(limit.wtr_l, 10);
+	assert_false(hswep_parse_ddr_limit("ddr-max 2933", &limit));
+	assert_false(hswep_parse_ddr_limit("ddr-max 2400 06 16", &limit));
+	assert_false(hswep_parse_ddr_limit("ddr-max 2400 09 04", &limit));
+	assert_false(hswep_parse_ddr_limit("ddr-max 2400 A5 11", &limit));
+	struct ddr4_cycle_minima t = {
+		.tck_ps = 938, .minimum = { [DDR4_TWTR_S] = 3, [DDR4_TWTR_L] = 11 },
+	};
+	assert_true(hswep_parse_ddr_limit("ddr-max 2133 05 10", &limit));
+	assert_true(hswep_apply_wtr_floors(&limit, &t));
+	assert_int_equal(t.minimum[DDR4_TWTR_S], 5);
+	assert_int_equal(t.minimum[DDR4_TWTR_L], 11);
+	assert_true(hswep_parse_ddr_limit("ddr-max 2666 05 12", &limit));
+	assert_true(hswep_apply_wtr_floors(&limit, &t));
+	assert_int_equal(t.minimum[DDR4_TWTR_L], 12);
+	assert_true(hswep_parse_ddr_limit("ddr-max 2133", &limit));
+	assert_false(hswep_apply_wtr_floors(&limit, &t));
+	assert_int_equal(limit.wtr_l, 0);
 	assert_int_equal(feed(&line, "memtest 1\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_INVALID);
 	assert_int_equal(feed(&line, "boot-ecc\n", &command), 1);
