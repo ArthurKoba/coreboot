@@ -26,6 +26,7 @@ struct hswep_ddr4_bin {
 	uint8_t ratio, cwl, pi_step, spacing, exit_delay, recovery, command_gap;
 	uint8_t rcven_rt, rcven_io;
 	uint32_t ddrio_11c;
+	uint8_t rank_interval[3]; /* FFDF5AC0, 2/4/8 Gbit devices */
 };
 
 const struct hswep_ddr4_bin *hswep_ddr4_bin_for_rate(unsigned int mts);

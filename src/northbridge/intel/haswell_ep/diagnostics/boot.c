@@ -4,15 +4,14 @@
 #include <cbmem.h>
 #include <commonlib/helpers.h>
 #include <console/console.h>
-#include <halt.h>
 #include <string.h>
 #include <timer.h>
 #include "../early_diag.h"
-#include "../training_debug.h"
 #include "hooks.h"
 
 #if CONFIG(HASWELL_EP_SPPR_NATIVE)
 #include "../sppr_native.h"
+#include "../sppr_fields.h"
 static struct hswep_row_session row_session;
 
 void hswep_early_diag_row_status(void)
@@ -25,12 +24,15 @@ void hswep_early_diag_row_status(void)
 
 		if (!(row_session.training.channel_mask & BIT(ch)))
 			continue;
+		unsigned int seg, addr;
+		const struct hswep_spd_endpoint *ep = hswep_diag_slot(ch, 0, &seg, &addr);
+		const bool rows = ep && hswep_sppr_supported_geometry(&ep->dimm);
 		for (unsigned int rank = 0; rank < d->ranks; rank++) {
 			const struct hswep_ppr_caps *p = &row_session.caps[ch][rank];
 
 			printk(BIOS_INFO, "PPR CH%u rank=%u width=%u ecc=%u valid=%05x "
-			       "soft=%05x hard=%05x mpr=%u\n", ch, rank, d->x4 ? 4 : 8,
-			       d->ecc, p->valid, p->soft, p->hard, p->status);
+			       "soft=%05x hard=%05x mpr=%u rows=%u\n", ch, rank,
+			       d->device_width, d->ecc, p->valid, p->soft, p->hard, p->status, rows);
 		}
 	}
 }
@@ -60,19 +62,6 @@ bool hswep_diag_save_rows(const struct hswep_rcven_config *training, const uint3
 	return true;
 }
 #endif
-
-bool hswep_diag_prepare(struct hswep_trace_plan **trace)
-{
-	*trace = mainboard_trace_prepare();
-	if (mainboard_early_diag_requested()) {
-		mainboard_early_diag(*trace);
-		die("EARLY DIAG unexpected return");
-	}
-	const bool hold = training_debug_armed() || (*trace && (*trace)->count);
-	if (mainboard_early_diag_extended_window() && !hold)
-		printk(BIOS_INFO, "EARLY DIAG NORMAL: source=no-accepted-request next=SPD\n");
-	return hold;
-}
 
 static bool cpu_fill_ecc(bool checked)
 {
@@ -267,14 +256,19 @@ void hswep_early_diag_memtest(bool full)
 		printk(BIOS_INFO, "MEMTEST unavailable: requires map-done before ECC\n");
 		return;
 	}
+	struct hswep_ecc_snapshot before;
+	bool ok;
+
+	hswep_diag_ecc_snapshot(&before);
 	if (full) {
-		const bool ok = hswep_walk_dram(hswep_current_map(), DRAM_TEST);
-		printk(BIOS_INFO, "MEMTEST full %s\n", ok ? "passed" : "failed");
-		return;
+		ok = hswep_walk_dram(hswep_current_map(), DRAM_TEST);
+	} else {
+		printk(BIOS_INFO, "MEMTEST begin windows=3 bytes=3145728\n");
+		ok = hswep_probe_dram('V', hswep_current_map()->low_mib);
 	}
-	printk(BIOS_INFO, "MEMTEST begin windows=3 bytes=3145728\n");
-	const bool ok = hswep_probe_dram('V', hswep_current_map()->low_mib);
-	printk(BIOS_INFO, "MEMTEST end %s\n", ok ? "passed" : "failed");
+	ok &= hswep_diag_ecc_result(&before);
+	ok &= hswep_check_mca(HSWEP_MCA_DELTA);
+	printk(BIOS_INFO, "MEMTEST %s %s\n", full ? "full" : "end", ok ? "passed" : "failed");
 }
 
 void hswep_early_diag_ecc_test(enum hswep_ecc_mode mode)
@@ -283,7 +277,16 @@ void hswep_early_diag_ecc_test(enum hswep_ecc_mode mode)
 		printk(BIOS_INFO, "ECC test requires rows-ready before NORMAL\n");
 		return;
 	}
+	if (!hswep_ecc_test_supported(hswep_current_map(), mode)) {
+		printk(BIOS_INFO, "ECC test unavailable for this memory configuration\n");
+		return;
+	}
+	struct hswep_ecc_snapshot before;
+
+	hswep_diag_ecc_snapshot(&before);
 	bool ok = hswep_test_ecc_scrub(mode);
+
+	ok &= hswep_diag_ecc_result(&before);
 	printk(BIOS_INFO, "ECC test %s\n", ok ? "passed" : "failed");
 	early_stage = hswep_early_diag_next(HSWEP_DIAG_ECC, ok);
 }
@@ -325,7 +328,5 @@ bool hswep_early_diag_boot(void)
 		printk(BIOS_ERR, "EARLY DIAG PostCAR handoff blocked\n");
 		return false;
 	}
-	if (mainboard_early_diag_extended_window())
-		printk(BIOS_INFO, "EARLY DIAG NORMAL: source=operator next=PostCAR\n");
 	hswep_run_postcar();
 }

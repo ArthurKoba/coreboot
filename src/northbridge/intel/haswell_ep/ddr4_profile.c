@@ -73,13 +73,15 @@ enum hswep_ddr4_draft_status hswep_ddr4_2400_calculate(
 		/* AAX99018 selected index 0Ch, ordinary DDR4. See FFDF5A1C,
 		 * FFDFC9B4, FFDF58DC, FFDF5940, FFDF5968 and FFDF5AC0. */
 		.ratio = 18, .reference = 0, .interval = 600, .pi_step = 7,
-		.spacing = 6, .exit_delay = 13, .rank_interval = { 100, 134, 140 },
+		.spacing = 6, .exit_delay = 13,
 		.timing_218 = 0x300, .timing_238 = 0x3f, .timing_240 = 0x60,
 		.ddrio_11c = 0x08005675,
 		/* Individual fields, not complete MR words or RCD vendor policy. */
 		.stock_cwl = 16, .stock_mr2_cwl = 0x28,
 		.rcd_coarse = 3, .rcd_fine = 57, .rcd_adder = 0, .rcven_rt = 0x53, .rcven_io = 4,
 	};
+	const struct hswep_ddr4_bin *bin = hswep_ddr4_bin_for_rate(2400);
+	memcpy(result.rank_interval, bin->rank_interval, sizeof(result.rank_interval));
 	result.timing_20c = hswep_pack_timing_20c(29, 8);
 	const unsigned int max_cl = capid3 & (1u << 19) ? 14 : 24;
 	const uint64_t allowed_cas = ((1ull << (max_cl + 1)) - 1) & ~((1ull << 9) - 1);
@@ -116,10 +118,10 @@ static enum hswep_ddr4_draft_status collect_rcd(const uint8_t *raw,
 /* Additional fields for the read-only RCD prediction. */
 static const struct hswep_ddr4_draft bins[] = {
 	{
-		.mts = 2666, .rank_interval = { 112, 149, 155 },
+		.mts = 2666,
 		.rcd_coarse = 4, .rcd_fine = 71, .rcd_adder = 1,
 	}, {
-		.mts = 2400, .rank_interval = { 100, 134, 140 },
+		.mts = 2400,
 		.rcd_coarse = 3, .rcd_fine = 57,
 	},
 };
@@ -187,6 +189,7 @@ enum hswep_ddr4_draft_status hswep_ddr4_calculate_draft(
 		}
 		candidate.ratio = bin->ratio;
 		candidate.interval = bin->interval;
+		memcpy(candidate.rank_interval, bin->rank_interval, sizeof(candidate.rank_interval));
 		candidate.pi_step = bin->pi_step;
 		candidate.spacing = bin->spacing;
 		candidate.exit_delay = bin->exit_delay;

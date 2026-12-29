@@ -51,18 +51,22 @@ bool hswep_check_mca(enum hswep_mca_check mode)
 /* FFE35782: the compare flag selects read instead of write (subsequence
  * type zero). Capture both halves and the ECC byte before the next launch. */
 static bool sweep(volatile uint8_t *ras, volatile uint8_t *csr, volatile uint8_t *aux,
-		  unsigned int ch, unsigned int ranks, bool reverse, bool compare, uint32_t word)
+		  unsigned int ch, unsigned int ranks, bool reverse, bool compare,
+		  const uint32_t pattern[2])
 {
 	volatile uint8_t *seq = ras + 0x310 + 0x50 * ch;
 	uint32_t config = read32(seq) & ~BIT(20);
-	if (!imc_write_checked(seq, compare ? config : config | BIT(20)) ||
-	    !hswep_iosav_constant(aux, word))
+	if (!imc_write_checked(seq, compare ? config : config | BIT(20)))
 		return false;
 	for (unsigned int i = 0; i < ranks; i++) {
 		unsigned int rank = reverse ? ranks - 1 - i : i;
+		uint32_t word = pattern ? pattern[rank] : 0;
 		struct stopwatch sw;
 		uint32_t errors = 0, dq0;
 
+		if ((!i || (pattern && pattern[0] != pattern[1])) &&
+		    !hswep_iosav_constant(aux, word))
+			return false;
 		if (!imc_write_checked(ras + 0x2ac + 4 * ch, rank))
 			return false;
 		stopwatch_init(&sw);
@@ -140,15 +144,30 @@ static bool scrub_channel(volatile uint8_t *ras, volatile uint8_t *csr,
 	/* Raw IOSAV data is not a CPU ECC codeword. Compare it while IOSAV
 	 * still owns all nine lanes, then initialize the ranks with zeros. */
 	if (CONFIG(HASWELL_EP_DIAGNOSTICS) && ok && mode != HSWEP_ECC_ZERO) {
-		ok = sweep(ras, csr, aux, ch, dimm->ranks, reverse, false, HSWEP_DRAM_PATTERN);
-		if (ok && mode == HSWEP_ECC_HOLD)
-			mdelay(1000);
-		if (ok)
-			ok = sweep(ras, csr, aux, ch, dimm->ranks, reverse, true,
-				   HSWEP_DRAM_PATTERN);
+		/* Write both ranks before reading either. Complementary pairs
+		 * expose an aliased rank selector as well as stuck data bits.
+		 */
+		static const uint32_t patterns[][2] = {
+			{ HSWEP_DRAM_PATTERN, HSWEP_DRAM_PATTERN },
+			{ 0, UINT32_MAX }, { UINT32_MAX, 0 },
+			{ 0xaaaaaaaa, 0x55555555 }, { 0x55555555, 0xaaaaaaaa },
+			{ HSWEP_DRAM_PATTERN, ~HSWEP_DRAM_PATTERN },
+			{ ~HSWEP_DRAM_PATTERN, HSWEP_DRAM_PATTERN },
+		};
+		const bool pairs = mode == HSWEP_ECC_RANKS;
+		unsigned int end = pairs ? ARRAY_SIZE(patterns) : 1;
+
+		for (unsigned int i = pairs ? 1 : 0; ok && i < end; i++) {
+			ok = sweep(ras, csr, aux, ch, dimm->ranks, reverse, false, patterns[i]);
+			if (ok && mode == HSWEP_ECC_HOLD)
+				mdelay(1000);
+			if (ok)
+				ok = sweep(ras, csr, aux, ch, dimm->ranks, reverse, true,
+					   patterns[i]);
+		}
 	}
 	if (ok)
-		ok = sweep(ras, csr, aux, ch, dimm->ranks, reverse, false, 0);
+		ok = sweep(ras, csr, aux, ch, dimm->ranks, reverse, false, NULL);
 	if (!rcven_quiesce(ras))
 		return false;
 	write32(ctrl, read32(ctrl) & ~BIT(7));
@@ -181,7 +200,8 @@ bool hswep_iosav_scrub(const struct hswep_memory_map *map, const struct hswep_de
 			continue;
 		const struct dimm_attr_ddr4_st *dimm = slots[ch][0].dimm;
 		void *aux = (void *)HSWEP_ECAM_FN(bus, 20 + ch / 2, 2 + ch % 2);
-		ok = dimm && dimm->ecc_extension && dimm->monolithic && dimm->ranks == 2 &&
+		ok = dimm && dimm->ecc_extension && dimm->monolithic &&
+		     (dimm->ranks == 2 || (dimm->ranks == 1 && mode != HSWEP_ECC_RANKS)) &&
 		     map->rank_mask[ch] == BIT(dimm->ranks) - 1 &&
 		     scrub_channel(ras, dev->csr[ch], aux, ch, dimm, mode);
 	}

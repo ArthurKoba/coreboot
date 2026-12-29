@@ -8,7 +8,7 @@
 static const struct dimm_attr_ddr4_st rdimm = {
 	.dram_type = SPD_MEMORY_TYPE_DDR4_SDRAM,
 	.dimm_type = SPD_DDR4_DIMM_TYPE_RDIMM,
-	.rcd = { .valid = true, .mirrored = true },
+	.rcd = { .valid = true }, .rank1_mirrored = true,
 	.monolithic = true,
 	.symmetric_ranks = true,
 	.sdram_width = 0, /* x4 */
@@ -79,14 +79,14 @@ static void test_rank_and_reported_mirroring(void **state)
 	assert_int_equal(out.dimm_rank_mask, 2);
 	assert_int_equal(out.target.bank_group, 2);
 	assert_int_equal(out.target.bank, 1);
-	assert_true(out.rcd_mirroring_reported);
+	assert_true(out.rank_mirroring_reported);
 
 	target.dimm_rank = 0;
 	assert_true(hswep_sppr_build_fields(slots, &target, &aux, &out));
 	assert_int_equal(out.target.dimm_rank, 0);
 	assert_int_equal(out.dimm_rank_mask, 1);
 	assert_int_equal(out.target.row, 0xd367);
-	assert_true(out.rcd_mirroring_reported);
+	assert_true(out.rank_mirroring_reported);
 }
 
 static void test_iosav_pattern(void **state)

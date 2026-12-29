@@ -4,8 +4,66 @@
 #include <console/console.h>
 #include <timer.h>
 #include "../early_diag.h"
+#include "../early_fabric.h"
 #include "../raminit_internal.h"
 #include "hooks.h"
+
+/* This IMC profile populates at most ranks 0 and 1 on each channel.
+ * Read the rank function without clearing counters or enabling SDDC.
+ */
+void hswep_diag_ecc_snapshot(struct hswep_ecc_snapshot *snapshot)
+{
+	const struct hswep_memory_map *map = hswep_current_map();
+	int bus = hswep_uncore_bus();
+
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+		if (!map->ecc || !map->rank_mask[ch])
+			continue;
+		snapshot->counts[ch] = snapshot->tags[ch] = UINT32_MAX;
+		if (bus < 0)
+			continue;
+		volatile uint8_t *aux = (void *)HSWEP_ECAM_FN(bus, 20 + ch / 2, 2 + ch % 2);
+
+		if (read32(aux) != read32(hswep_current_decoders()->csr[ch]) + 0x20000)
+			continue;
+		snapshot->counts[ch] = read32(aux + 0x104);
+		snapshot->tags[ch] = read32(aux + 0x140);
+	}
+}
+
+bool hswep_diag_ecc_result(const struct hswep_ecc_snapshot *before)
+{
+	const struct hswep_memory_map *map = hswep_current_map();
+	struct hswep_ecc_snapshot after;
+	bool clean = true;
+
+	hswep_diag_ecc_snapshot(&after);
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+		if (!map->ecc || !map->rank_mask[ch])
+			continue;
+		if (before->tags[ch] == UINT32_MAX || after.tags[ch] == UINT32_MAX) {
+			printk(BIOS_ERR, "ECC CH%u rank counters unavailable\n", ch);
+			clean = false;
+			continue;
+		}
+		for (unsigned int r = 0; r < 2; r++) {
+			if (!(map->rank_mask[ch] & BIT(r)))
+				continue;
+			struct hswep_rank_ecc a = hswep_rank_ecc(before->counts[ch],
+								before->tags[ch], r);
+			struct hswep_rank_ecc b = hswep_rank_ecc(after.counts[ch],
+								after.tags[ch], r);
+
+			printk(BIOS_INFO, "ECC CH%u R%u count=%u->%u overflow=%u->%u "
+			       "device=%u->%u en=%u->%u\n", ch, r, a.counter & 0x7fff,
+			       b.counter & 0x7fff, a.counter >> 15, b.counter >> 15,
+			       a.tag & 63, b.tag & 63, a.tag >> 7, b.tag >> 7);
+			if (a.counter != b.counter || a.tag != b.tag || (b.counter & BIT(15)))
+				clean = false;
+		}
+	}
+	return clean;
+}
 
 bool hswep_test_ecc_scrub(enum hswep_ecc_mode mode)
 {

@@ -693,6 +693,8 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 		printk(BIOS_ERR, "Haswell-EP common DDRIO profile unavailable\n");
 		return false;
 	}
+	if (CONFIG(HASWELL_EP_EXPERIMENTAL_DDR4))
+		printk(BIOS_WARNING, "IMC experimental DDR4 profiles and timings enabled\n");
 	if (CONFIG(HASWELL_EP_DDR4_2400_DRAFT))
 		hswep_diag_draft(&caps, &plan);
 	const bool diagnostics = CONFIG(HASWELL_EP_DIAGNOSTICS) &&
@@ -745,8 +747,8 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 			}
 			csr[ch] = (void *)HSWEP_ECAM_FN(bus, dev, fn);
 		}
-		if (!hswep_program_timings(&cfg, csr, plan.channel_mask, &inventory.candidate,
-					   inventory.candidate_mts, rdimm))
+		if (!hswep_program_timings(&cfg, csr, &plan, &inventory.candidate,
+					   inventory.candidate_mts))
 			return false;
 		msr_t uncore = rdmsr(HSWEP_UNCORE_RATIO_LIMIT_MSR);
 		uint32_t limit;
@@ -792,8 +794,9 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 			const struct dimm_attr_ddr4_st *dimm = slots[ch][0].dimm;
 			if (dimm) {
 				feedback[ch].ranks = dimm->ranks;
+				feedback[ch].rank1_mirrored = plan.slot[ch][0].rank1_mirrored;
 				feedback[ch].ecc = dimm->ecc_extension;
-				feedback[ch].x4 = policy.x4;
+				feedback[ch].device_width = 4u << dimm->sdram_width;
 				if (dimm->rcd.valid)
 					feedback[ch].rcd = &dimm->rcd;
 			}
@@ -1014,9 +1017,9 @@ void __noreturn romstage_main(void)
 	       pci_io_read_config32(IIO_DEV, IIO_MMCFG_LIMIT));
 
 	struct hswep_trace_plan *trace = NULL;
-	const bool diagnostic_hold = CONFIG(HASWELL_EP_DIAGNOSTICS) && hswep_diag_prepare(&trace);
-
-	if (diagnostic_hold)
+	if (CONFIG(HASWELL_EP_DIAGNOSTICS))
+		trace = mainboard_trace_prepare();
+	if (trace)
 		hswep_start_memory(trace, HSWEP_NORMAL);
 	else if (hswep_start_boot_memory(trace))
 		hswep_boot_from_dram();

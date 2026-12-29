@@ -46,7 +46,6 @@ enum spd_dimm_type_ddr4 {
 
 struct ddr4_rcd {
 	bool valid;
-	bool mirrored;
 	u8 ca_drive;
 	u8 clock_drive;
 };
@@ -58,6 +57,8 @@ struct ddr4_rcd {
  */
 struct dimm_attr_ddr4_st {
 	struct ddr4_rcd rcd;
+	bool rank1_mapping_valid;
+	bool rank1_mirrored;
 	enum spd_memory_type dram_type;
 	enum spd_dimm_type_ddr4 dimm_type;
 	char part_number[SPD_DDR4_PART_LEN + 1];

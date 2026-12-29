@@ -1,13 +1,12 @@
 # X99Z-V500 firmware profiles
 
-All three defconfigs build the same platform initialization and the same EDK II
+Both defconfigs build the same platform initialization and the same EDK II
 DEBUG payload. Select one defconfig with the normal coreboot build system.
 
 | Defconfig under `configs/` | Entry before SPD | Commands |
 | --- | --- | --- |
 | `config.x99z_v500.native` | Automatic, no UART window | No diagnostic monitor |
 | `config.x99z_v500.lab` | Wait at the early menu | Staged boot, DDR inspection, cached SPD, row tests and soft PPR |
-| `config.x99z_v500.timed` | Wait up to one second for a UART request | Staged boot, cached SPD, training plans and trace monitor |
 
 ```sh
 make KBUILD_DEFCONFIG=configs/config.x99z_v500.native defconfig
@@ -35,10 +34,9 @@ descriptor, GbE and management engine regions.
   through memory, ECC and CBMEM once, then waits for `continue`. It never
   initiates a row test or repair. A failed stage stays blocked.
 
-For the timed build send `!DRS:diag` followed by LF during the window.
-A valid trace or training plan instead requests the separate monitor after
-the initialization attempt. The monitor provides the framed SPD service.
-The early menu only reads the inventory already collected during this boot.
+In Lab, submit a trace or training plan at the first prompt to enter the
+monitor after the initialization attempt. The monitor provides the framed
+SPD service. The early menu reads the inventory collected during this boot.
 See [early diagnostics](v500-early-diagnostic.md) for phase requirements.
 
 The native boot path targets CPUID 306F2 and trains both reads and writes

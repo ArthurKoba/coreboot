@@ -80,6 +80,7 @@ static void init(void)
 	ep->timing_status = SPD_STATUS_OK;
 	ep->result = HSWEP_SMBUS_OK;
 	ep->dimm.dimm_type = SPD_DDR4_DIMM_TYPE_RDIMM;
+	ep->dimm.rcd.valid = true;
 	ep->dimm.ranks = 2;
 	ep->dimm.ecc_extension = true;
 	slots[3][0].dimm = &ep->dimm;
@@ -91,7 +92,7 @@ static void init(void)
 	cfg.channel[3].ddrio.rcd = &rcd;
 	cfg.channel[3].ddrio.ranks = 2;
 	cfg.channel[3].ddrio.ecc = true;
-	cfg.channel[3].ddrio.x4 = true;
+	cfg.channel[3].ddrio.device_width = 4;
 	cfg.channel[3].ddrio.group[0] = phy[0];
 	cfg.channel[3].ddrio.group[1] = phy[1];
 	global[IMC_INIT_STATE / 4] = IMC_PHY_ACTIVE | IMC_DIMM_RESET_N | IMC_REFRESH_ENABLE;
@@ -141,13 +142,14 @@ static void test_udimm_restore(void **state)
 	init();
 	struct hswep_spd_endpoint *ep = &inventory.endpoint[1][4];
 	ep->dimm.dimm_type = SPD_DDR4_DIMM_TYPE_UDIMM;
+	ep->dimm.rcd.valid = false;
 	ep->dimm.ranks = 1;
 	ep->dimm.sdram_width = 1;
 	ep->dimm.ecc_extension = false;
 	cfg.channel[3].ddrio.rcd = NULL;
 	cfg.channel[3].ddrio.ranks = 1;
 	cfg.channel[3].ddrio.ecc = false;
-	cfg.channel[3].ddrio.x4 = false;
+	cfg.channel[3].ddrio.device_width = 8;
 	assert_true(prepare());
 	aux[RCVEN_RANK_RT / 4] = 0x1234;
 	aux[RCVEN_RANK_IO / 4] = 0x56;
@@ -166,6 +168,34 @@ static void test_udimm_restore(void **state)
 	assert_int_equal(phy[0][0x200 / 4], 0x284912);
 	assert_int_equal(phy[0][0x204 / 4], 0x123456);
 	assert_int_equal(phy[1][0x440 / 4], 0x876543);
+}
+
+static void test_dual_udimm_restore(void **state)
+{
+	init();
+	struct hswep_spd_endpoint *ep = &inventory.endpoint[1][4];
+	ep->dimm.dimm_type = SPD_DDR4_DIMM_TYPE_UDIMM;
+	ep->dimm.rcd.valid = false;
+	ep->dimm.sdram_width = 1;
+	ep->dimm.rank1_mapping_valid = true;
+	if (!CONFIG(HASWELL_EP_EXPERIMENTAL_DDR4)) {
+		assert_false(prepare());
+		return;
+	}
+	cfg.channel[3].ddrio.rcd = NULL;
+	cfg.channel[3].ddrio.device_width = 8;
+	assert_true(prepare());
+	phy[0][0x204 / 4] = 0x456789;
+	seed();
+	assert_true(prepare());
+	phy[0][0x204 / 4] = 0;
+	phy[1][0x544 / 4] = 0;
+	assert_int_equal(hswep_restore_training(&cfg), CACHE_RESTORED);
+	assert_int_equal(phy[0][0x204 / 4], 0x456789);
+	assert_int_equal(phy[1][0x544 / 4], 0x123400);
+	ep->raw[131] ^= 1;
+	assert_true(prepare());
+	assert_int_equal(hswep_restore_training(&cfg), CACHE_MISS);
 }
 
 static void test_invalidate(void **state)
@@ -212,6 +242,7 @@ int main(void)
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_restore),
 		cmocka_unit_test(test_udimm_restore),
+		cmocka_unit_test(test_dual_udimm_restore),
 		cmocka_unit_test(test_invalidate),
 		cmocka_unit_test(test_retry_once),
 	};

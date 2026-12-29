@@ -19,6 +19,7 @@ haswell-ep-imc-smbus-test-srcs += tests/stubs/console.c tests/stubs/die.c
 haswell-ep-imc-smbus-test-srcs += src/northbridge/intel/haswell_ep/raw_diag.c
 haswell-ep-imc-smbus-test-srcs += src/northbridge/intel/haswell_ep/sppr_iosav_transaction.c
 haswell-ep-imc-smbus-test-config += CONFIG_HASWELL_EP_DIAGNOSTICS=1
+haswell-ep-imc-smbus-test-config += CONFIG_HASWELL_EP_EXPERIMENTAL_DDR4=1
 haswell-ep-imc-smbus-test-stage := romstage
 
 tests-y += haswell-ep-sppr-fields-test
@@ -70,6 +71,7 @@ tests-y += haswell-ep-training-cache-test
 haswell-ep-training-cache-test-srcs += tests/northbridge/haswell-ep-training-cache-test.c
 haswell-ep-training-cache-test-srcs += src/northbridge/intel/haswell_ep/training_cache.c
 haswell-ep-training-cache-test-srcs += tests/stubs/console.c tests/stubs/die.c
+haswell-ep-training-cache-test-config += CONFIG_HASWELL_EP_EXPERIMENTAL_DDR4=1
 haswell-ep-training-cache-test-stage := romstage
 
 tests-y += haswell-ep-sppr-native-test

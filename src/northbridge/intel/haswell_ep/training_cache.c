@@ -8,7 +8,7 @@
 #include "training_cache.h"
 
 /* Invalidate on any change to the register layout or training policy. */
-#define TRAINING_VERSION 3
+#define TRAINING_VERSION (CONFIG(HASWELL_EP_EXPERIMENTAL_DDR4) ? 6 : 4)
 
 struct hswep_training_key {
 	uint32_t cpu, capid1, capid3, capid4, capid6;
@@ -62,10 +62,7 @@ bool hswep_prepare_training_cache(
 		const struct dimm_attr_ddr4_st *dimm = slots[ch][0].dimm;
 		if (!dimm || slots[ch][0].state != HSWEP_SLOT_POPULATED)
 			return false;
-		const bool rdimm = dimm->dimm_type == SPD_DDR4_DIMM_TYPE_RDIMM;
-		if ((!rdimm && dimm->dimm_type != SPD_DDR4_DIMM_TYPE_UDIMM) ||
-		    dimm->ecc_extension != rdimm || dimm->ranks != (rdimm ? 2 : 1) ||
-		    dimm->sdram_width != (rdimm ? 0 : 1))
+		if (!hswep_training_profile_supported(dimm))
 			return false;
 		for (unsigned int seg = 0; seg < ARRAY_SIZE(inventory->endpoint); seg++) {
 			for (unsigned int sa = 0; sa < ARRAY_SIZE(inventory->endpoint[seg]); sa++) {

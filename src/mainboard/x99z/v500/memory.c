@@ -45,18 +45,15 @@ bool mainboard_ddr4_policy(
 			if (s->state != HSWEP_SLOT_POPULATED)
 				continue;
 			const struct dimm_attr_ddr4_st *d = s->dimm;
-			if (!(ch & 1) || slot || !d || (first && d->dimm_type != first->dimm_type))
+			if (!(ch & 1) || slot || !d || !hswep_training_profile_supported(d))
 				return false;
-			if (!first)
-				first = d;
-			if (d->dimm_type == SPD_DDR4_DIMM_TYPE_RDIMM) {
-				if (!d->rcd.valid || d->ranks != 2 || d->sdram_width != 0 ||
-				    !d->ecc_extension || d->row_bits > 17)
-					return false;
-			} else if (d->dimm_type != SPD_DDR4_DIMM_TYPE_UDIMM ||
-				   d->ranks != 1 || d->sdram_width != 1 || d->ecc_extension) {
+			/* The controller shares mode registers and a training loop. */
+			if (first && (d->dimm_type != first->dimm_type ||
+				      d->ranks != first->ranks ||
+				      d->sdram_width != first->sdram_width ||
+				      d->ecc_extension != first->ecc_extension))
 				return false;
-			}
+			first = d;
 		}
 	}
 	if (!first)
@@ -66,6 +63,8 @@ bool mainboard_ddr4_policy(
 	 * for each populated rank across all supported speed bins.
 	 */
 	const bool dual = first->ranks == 2;
+	const bool tuned_1rx8 = !dual && first->sdram_width == 1 && !first->ecc_extension;
+	const unsigned int vref = dual ? 74 : (tuned_1rx8 ? 75 : 71);
 	*policy = (struct hswep_ddr4_policy) {
 		.x4 = first->sdram_width == 0,
 		.rtt_nom = dual ? DDR4_MR1_RTT_NOM_RZQ_1 : DDR4_MR1_RTT_NOM_RZQ_4,
@@ -74,10 +73,10 @@ bool mainboard_ddr4_policy(
 		.rtt_park = DDR4_MR5_RTT_PARK_RZQ_4,
 		/* Range 1, 0.65% steps from 60%. With 1Rx8 the 75% seed
 		 * gives a wider write eye than 71% under burst traffic. */
-		.vref = ((dual ? 74 : 75) - 60) * 100 / 65,
+		.vref = (vref - 60) * 100 / 65,
 		/* At 2666 the MPR midpoint is late under cached reads.
 		 * The measured stable region spans -6 to -2 PI steps. */
-		.read_dqs_offset = !dual && mts == 2666 ? -4 : 0,
+		.read_dqs_offset = tuned_1rx8 && mts == 2666 ? -4 : 0,
 	};
 	return true;
 }

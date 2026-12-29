@@ -235,7 +235,7 @@ static bool probe(struct row_io *io, const struct hswep_sppr_fields *f, uint32_t
 	    !run(io, f, WRITE_ROW, 0) || !compare(io, f, 0, &zero))
 		return false;
 	io->nibbles = (ones | zero) & (io->ddrio.ecc ? 0x3ffff : 0xffff);
-	*mask = hswep_sppr_device_mask(io->nibbles, io->ddrio.x4 ? 4 : 8, io->ddrio.ecc);
+	*mask = hswep_sppr_device_mask(io->nibbles, io->ddrio.device_width, io->ddrio.ecc);
 	return true;
 }
 
@@ -384,7 +384,7 @@ enum hswep_row_status hswep_row_run(struct hswep_row_session *session,
 	    dimm->bus_width != (dimm->ecc_extension ? 11 : 3) ||
 	    cfg->channel[ch].ddrio.ranks != dimm->ranks ||
 	    cfg->channel[ch].ddrio.ecc != dimm->ecc_extension ||
-	    cfg->channel[ch].ddrio.x4 != (dimm->sdram_width == 0) ||
+	    cfg->channel[ch].ddrio.device_width != (4u << dimm->sdram_width) ||
 	    !(ep->geometry.rank_mask & (1u << target->dimm_rank)))
 		return ROW_INVALID;
 	const struct hswep_ppr_caps *caps = &session->caps[ch][target->dimm_rank];
@@ -406,6 +406,7 @@ enum hswep_row_status hswep_row_run(struct hswep_row_session *session,
 	};
 	io.ddrio.rcd = dimm->rcd.valid ? &dimm->rcd : NULL;
 	io.ddrio.rank = io.rank;
+	io.ddrio.rank1_mirrored = dimm->rank1_mirrored;
 	if (!io.global || !io.ras || !io.csr || !io.aux ||
 	    (io.mr4 >> 20) != 4 || (io.mr4 & (0xfc000u | SOFT | HARD)) ||
 	    (io.mr0 & ~0x3fffu) || !snapshot(&io, regs))

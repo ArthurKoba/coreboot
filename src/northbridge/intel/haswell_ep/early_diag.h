@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "ecc.h"
+#include "imc_snapshot.h"
 
 enum hswep_early_diag_stage {
 	HSWEP_DIAG_MEMORY,
@@ -18,6 +19,7 @@ enum hswep_early_diag_stage {
 
 enum hswep_early_diag_command {
 	HSWEP_DIAG_INVALID,
+	HSWEP_DIAG_TRAINING_PLAN,
 	HSWEP_DIAG_HELP,
 	HSWEP_DIAG_PING,
 	HSWEP_DIAG_RESET,
@@ -50,6 +52,7 @@ enum hswep_early_diag_command {
 	HSWEP_DIAG_ECC_CPU,
 	HSWEP_DIAG_ECC_REVERSE,
 	HSWEP_DIAG_ECC_HOLD,
+	HSWEP_DIAG_ECC_RANKS,
 	HSWEP_DIAG_ROW_MODE,
 	HSWEP_DIAG_ROW_TEST,
 	HSWEP_DIAG_ROW_SCAN,
@@ -63,15 +66,12 @@ enum hswep_early_diag_command {
 	HSWEP_DIAG_FAN_FULL,
 };
 
-struct hswep_trace_plan;
 struct hswep_raw_diag_request;
 bool hswep_early_diag_raw_request(const char *text, struct hswep_raw_diag_request *request);
 
 struct hswep_trace_plan *mainboard_trace_prepare(void);
 void hswep_debug_map(char command);
-bool mainboard_early_diag_requested(void);
-bool mainboard_early_diag_extended_window(void);
-void mainboard_early_diag(struct hswep_trace_plan *trace);
+void mainboard_early_diag(struct hswep_trace_plan *trace, uintptr_t base);
 void mainboard_early_diag_sppr_preview(const char *args, unsigned int length);
 enum hswep_early_diag_stage hswep_early_diag_current(void);
 void hswep_early_diag_memtest(bool full);
@@ -91,8 +91,8 @@ void hswep_early_diag_step(struct hswep_trace_plan *trace, bool single_step);
 bool hswep_early_diag_spd_cached(unsigned int ch, unsigned int slot);
 bool hswep_early_diag_boot(void);
 
-#define HSWEP_DIAG_DEFAULT_WINDOW_MS 1000u
-#define HSWEP_DIAG_LINE_SIZE 24
+#define HSWEP_DIAG_PLAN_PREFIX "!DRS:"
+#define HSWEP_DIAG_LINE_SIZE (sizeof(HSWEP_DIAG_PLAN_PREFIX "a") + HSWEP_TRACE_PLAN_MAX_LEN)
 #define HSWEP_DIAG_SPPR_DRY_PREFIX "sppr-dry "
 #define HSWEP_DIAG_UDR_MASK 1u
 
@@ -102,30 +102,11 @@ struct hswep_early_diag_line {
 	bool invalid;
 };
 
-enum hswep_early_diag_rx_end {
-	HSWEP_DIAG_RX_TIMEOUT,
-	HSWEP_DIAG_RX_ACCEPTED,
-	HSWEP_DIAG_RX_OTHER_REQUEST,
-	HSWEP_DIAG_RX_UART_UNAVAILABLE,
-	HSWEP_DIAG_RX_TIMER_UNAVAILABLE,
-};
-
-struct hswep_early_diag_rx_info {
-	uint16_t bytes;
-	uint8_t lsr_errors;
-	uint8_t prefix_max;
-	bool diag_selector;
-};
-
-void hswep_early_diag_rx_sample(struct hswep_early_diag_rx_info *info, uint8_t lsr);
-void hswep_early_diag_rx_prefix(struct hswep_early_diag_rx_info *info, unsigned int matched);
-const char *hswep_early_diag_rx_end_name(enum hswep_early_diag_rx_end end);
-
 bool hswep_early_diag_cached_spd_request(const char *text, unsigned int *ch, unsigned int *slot);
 bool hswep_early_diag_dry_request(const char *text, unsigned int *scenario);
-bool hswep_early_diag_entry_suffix(const char *text, unsigned int length);
 bool hswep_early_diag_line_byte(struct hswep_early_diag_line *line, unsigned char byte,
 			      enum hswep_early_diag_command *command);
+bool hswep_ecc_test_supported(const struct hswep_memory_map *map, enum hswep_ecc_mode mode);
 enum hswep_early_diag_stage hswep_early_diag_next(enum hswep_early_diag_stage stage,
 						bool completed);
 bool hswep_early_diag_can_handoff(enum hswep_early_diag_stage stage,

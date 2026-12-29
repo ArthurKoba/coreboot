@@ -27,61 +27,18 @@ config X99Z_V500_EARLY_DIAG_MENU
 	select HASWELL_EP_DIAGNOSTICS
 	default n
 	help
-	  Accept !DRS:diag in the existing pre-memory UART request window.
-	  Walk the standard memory, ECC and CBMEM stages, or continue through
-	  all remaining stages. An unsupported or failed stage blocks the
-	  diagnostic handoff. No request leaves the usual boot path unchanged.
-
-config X99Z_V500_EARLY_DIAG_WINDOW_MS
-	int "Pre-memory early diagnostic request window (milliseconds)"
-	depends on X99Z_V500_EARLY_DIAG_MENU
-	range 1000 10000
-	default 1000
-	help
-	  Keep the one-second request window for the standard profile.
-	  A bench build may select a longer finite window for a slow UART
-	  transport. The enabled menu still requires the full request token.
-	  With no accepted request the normal boot path remains automatic.
-
-config X99Z_V500_EARLY_DIAG_RX_TRACE
-	bool "Summarize the early diagnostic UART receive window"
-	depends on X99Z_V500_EARLY_DIAG_MENU
-	default n
-	help
-	  Report one summary after the existing pre-memory receive window.
-	  It shows the result, consumed byte count, UART receive error flags
-	  and progress through the fixed diagnostic prefix. The timeout,
-	  accepted commands and ordinary boot decision are unchanged.
-
-config X99Z_V500_EARLY_DIAG_BOOT_TO_MENU
-	bool "Enter the early diagnostic menu in a dedicated bench build"
-	depends on X99Z_V500_EARLY_DIAG_MENU && !X99Z_V500_EARLY_DIAG_RX_TRACE
-	default n
-	help
-	  Explicitly build a bench-only image that enters the menu before SPD
-	  without waiting for a timed UART request. The standard firmware
-	  should leave this off. No memory stage or repair runs on entry.
-	  The operator must choose to step or continue the required stages.
-	  The menu has no timeout and supports ping, identity/status and next.
-	  Unlike the obsolete pre-SPD gate, next runs a validated stage, not
-	  an unconditional jump into automatic memory training.
+	  Enter the menu before SPD when the UART is available. Walk the
+	  memory, ECC and CBMEM stages, continue boot or submit a one-boot
+	  training plan. Leave disabled for automatic boot.
 
 config X99Z_V500_PAUSE_BEFORE_POSTCAR
 	bool "Run through CBMEM and wait for continue before PostCAR"
-	depends on X99Z_V500_EARLY_DIAG_BOOT_TO_MENU
+	depends on X99Z_V500_EARLY_DIAG_MENU
 	default n
 	help
 	  Step the diagnostic menu through memory training, ECC initialization
 	  and CBMEM. Stop at the first failure or wait for continue at handoff.
 	  This does not select destructive row tests or full-memory verification.
-
-config X99Z_V500_XHCI_DMA_TEST
-	bool "Exercise xHCI command and event DMA before payload handoff"
-	depends on X99Z_V500_EARLY_DIAG_BOOT_TO_MENU
-	help
-	  Bench only. Test coherent transfers on the Wellsburg xHCI controller
-	  with no USB transactions. Requires free low DRAM and a halted xHC.
-	  Stop before payload handoff on a failed transfer.
 
 # The board's POST display receives port 80h through the LPC route.
 config POST_IO_PORT

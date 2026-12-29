@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <northbridge/intel/haswell_ep/early_diag.h>
+#include <northbridge/intel/haswell_ep/memory_map.h>
 #include <northbridge/intel/haswell_ep/raw_diag.h>
 #include <commonlib/bsd/helpers.h>
 #include <device/dram/ddr4.h>
-#include <drivers/uart/uart8250reg.h>
 #include <string.h>
 
 /* A P request is only a typed preview. Never accept other raw arguments. */
@@ -165,6 +165,7 @@ static enum hswep_early_diag_command parse_command(const char *text)
 		{ "ecc-cpu", HSWEP_DIAG_ECC_CPU },
 		{ "ecc-reverse", HSWEP_DIAG_ECC_REVERSE },
 		{ "ecc-hold", HSWEP_DIAG_ECC_HOLD },
+		{ "ecc-ranks", HSWEP_DIAG_ECC_RANKS },
 		{ "row-mode", HSWEP_DIAG_ROW_MODE },
 		{ "raw-status", HSWEP_DIAG_RAW_STATUS },
 		{ "step", HSWEP_DIAG_STEP },
@@ -184,6 +185,10 @@ static enum hswep_early_diag_command parse_command(const char *text)
 		{ "ddr-trace-on", HSWEP_DIAG_DDR_TRACE_ON },
 		{ "ddr-trace-off", HSWEP_DIAG_DDR_TRACE_OFF },
 	};
+	const size_t prefix = sizeof(HSWEP_DIAG_PLAN_PREFIX) - 1;
+	if (!strncmp(text, HSWEP_DIAG_PLAN_PREFIX, prefix) &&
+	    (text[prefix] == 'x' || text[prefix] == 'a'))
+		return HSWEP_DIAG_TRAINING_PLAN;
 	struct hswep_ddr_limit limit;
 	if (hswep_parse_ddr_limit(text, &limit))
 		return HSWEP_DIAG_DDR_LIMIT;
@@ -208,39 +213,6 @@ static enum hswep_early_diag_command parse_command(const char *text)
 	return HSWEP_DIAG_INVALID;
 }
 
-void hswep_early_diag_rx_sample(struct hswep_early_diag_rx_info *info, uint8_t lsr)
-{
-	if (lsr == 0xff)
-		return; /* A missing UART is not a received byte or a line error. */
-	info->lsr_errors |= lsr & (UART8250_LSR_OE | UART8250_LSR_PE |
-				   UART8250_LSR_FE | UART8250_LSR_BI);
-	if ((lsr & UART8250_LSR_DR) && info->bytes < UINT16_MAX)
-		info->bytes++;
-}
-
-void hswep_early_diag_rx_prefix(struct hswep_early_diag_rx_info *info, unsigned int matched)
-{
-	info->prefix_max = MAX(info->prefix_max, MIN(matched, 5u));
-}
-
-const char *hswep_early_diag_rx_end_name(enum hswep_early_diag_rx_end end)
-{
-	switch (end) {
-	case HSWEP_DIAG_RX_TIMEOUT: return "timeout";
-	case HSWEP_DIAG_RX_ACCEPTED: return "accepted";
-	case HSWEP_DIAG_RX_OTHER_REQUEST: return "other-request";
-	case HSWEP_DIAG_RX_UART_UNAVAILABLE: return "uart-unavailable";
-	case HSWEP_DIAG_RX_TIMER_UNAVAILABLE: return "timer-unavailable";
-	default: return "unknown";
-	}
-}
-
-bool hswep_early_diag_entry_suffix(const char *text, unsigned int length)
-{
-	return (length == 3 || (length == 4 && text[3] == '\r')) &&
-	       !memcmp(text, "iag", 3);
-}
-
 bool hswep_early_diag_line_byte(struct hswep_early_diag_line *line, unsigned char byte,
 			      enum hswep_early_diag_command *command)
 {
@@ -258,6 +230,22 @@ bool hswep_early_diag_line_byte(struct hswep_early_diag_line *line, unsigned cha
 	if (!line->invalid)
 		line->data[line->length++] = byte;
 	return false;
+}
+
+bool hswep_ecc_test_supported(const struct hswep_memory_map *map, enum hswep_ecc_mode mode)
+{
+	if (!map->ecc)
+		return false;
+
+	bool populated = false;
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+		if (!map->rank_mask[ch])
+			continue;
+		if (mode == HSWEP_ECC_RANKS && map->rank_mask[ch] != 3)
+			return false;
+		populated = true;
+	}
+	return populated;
 }
 
 enum hswep_early_diag_stage hswep_early_diag_next(enum hswep_early_diag_stage stage,

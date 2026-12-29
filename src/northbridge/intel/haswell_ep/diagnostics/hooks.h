@@ -5,7 +5,13 @@
 
 #include "../romstage.h"
 
-bool hswep_diag_prepare(struct hswep_trace_plan **trace);
+struct hswep_ecc_snapshot {
+	uint32_t counts[HSWEP_CHANNELS], tags[HSWEP_CHANNELS];
+};
+
+void hswep_diag_ecc_snapshot(struct hswep_ecc_snapshot *snapshot);
+bool hswep_diag_ecc_result(const struct hswep_ecc_snapshot *before);
+
 bool hswep_diag_save_rows(const struct hswep_rcven_config *training, const uint32_t mr[7]);
 const struct hswep_spd_endpoint *hswep_diag_slot(unsigned int ch, unsigned int slot,
 						unsigned int *segment, unsigned int *address);

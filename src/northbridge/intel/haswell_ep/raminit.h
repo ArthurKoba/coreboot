@@ -16,7 +16,26 @@ struct hswep_dimm_geometry {
 	uint32_t size_mib;
 	uint8_t rank_mask;
 	struct ddr4_rcd rcd;
+	bool rank1_mirrored;
 };
+
+/* Single-slot training profiles. ECC adds one byte lane, so an x16
+ * organization cannot supply it with identical devices. */
+static inline bool hswep_training_profile_supported(const struct dimm_attr_ddr4_st *d)
+{
+	if (d->dimm_type == SPD_DDR4_DIMM_TYPE_RDIMM)
+		return d->rcd.valid && d->ranks == 2 && d->sdram_width == 0 &&
+			d->ecc_extension && d->row_bits <= 17;
+
+	if (d->dimm_type != SPD_DDR4_DIMM_TYPE_UDIMM || d->rcd.valid)
+		return false;
+	if (d->ranks == 1 && d->sdram_width == 1 && !d->ecc_extension)
+		return true;
+
+	return CONFIG(HASWELL_EP_EXPERIMENTAL_DDR4) &&
+		(d->ranks == 1 || (d->ranks == 2 && d->rank1_mapping_valid)) &&
+		(d->sdram_width == 1 || (d->sdram_width == 2 && !d->ecc_extension));
+}
 
 /* Input: successfully decoded SPD for a conventional symmetric monolithic
  * UDIMM or RDIMM. No register access; result unchanged on failure.
@@ -105,8 +124,8 @@ unsigned int hswep_select_udimm_oc(const struct hswep_imc_geometry *plan,
 	uint32_t uncore, unsigned int max_mts, struct ddr4_cycle_minima *out);
 
 bool hswep_program_timings(const struct hswep_imc_config *config,
-	volatile void *const csr[HSWEP_CHANNELS], unsigned int channel_mask,
-	const struct ddr4_cycle_minima *timings, unsigned int mts, bool rdimm);
+	volatile void *const csr[HSWEP_CHANNELS], const struct hswep_imc_geometry *plan,
+	const struct ddr4_cycle_minima *timings, unsigned int mts);
 
 /* Start DCLK before common/lane initialization; calibrate afterwards.
  * Neither stage releases DIMM reset or marks DRAM usable.
@@ -160,11 +179,12 @@ struct hswep_ddrio_feedback_config {
 	const struct ddr4_rcd *rcd; /* NULL for an unbuffered DIMM */
 	uint8_t rank;
 	uint8_t ranks;
+	bool rank1_mirrored;
 	bool ecc;
-	bool x4;
+	uint8_t device_width; /* DQ pins per SDRAM device */
 };
 /* Initial command/address, byte-lane and per-rank PHY controls for
- * Haswell-EP stepping 2, 1.2 V DDR4, 1Rx8 UDIMM or 2Rx4 RDIMM.
+ * Haswell-EP stepping 2, 1.2 V DDR4, 1R/2R UDIMM or 2Rx4 RDIMM.
  * Pass all four physical DDRIO windows. Only compensation uses all nine
  * bytes of every channel. The mask selects channels with populated DIMMs.
  * Caller qualifies CPU and board topology. Receiver termination and rank

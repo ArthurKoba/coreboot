@@ -14,6 +14,7 @@ enum hswep_ecc_mode {
 	HSWEP_ECC_CPU,
 	HSWEP_ECC_REVERSE,
 	HSWEP_ECC_HOLD,
+	HSWEP_ECC_RANKS,
 };
 
 enum hswep_mca_check { HSWEP_MCA_STRICT, HSWEP_MCA_SNAPSHOT, HSWEP_MCA_DELTA };

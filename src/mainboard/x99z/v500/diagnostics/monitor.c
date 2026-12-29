@@ -11,7 +11,6 @@
 #include <console/uart.h>
 #include <drivers/uart/uart8250reg.h>
 #include <delay.h>
-#include <timer.h>
 #include <cf9_reset.h>
 #include <halt.h>
 #include <reset.h>
@@ -671,141 +670,18 @@ static void lab_trace_read(const char args[HSWEP_TRACE_ARG_LEN])
  */
 static struct hswep_trace_plan boot_trace;
 
-static bool early_diag_requested;
-static bool early_diag_extended_window;
-#define EARLY_DIAG_WINDOW_MS CONFIG_X99Z_V500_EARLY_DIAG_WINDOW_MS
-
-bool mainboard_early_diag_requested(void)
-{
-	return early_diag_requested;
-}
-
-bool mainboard_early_diag_extended_window(void)
-{
-	return early_diag_extended_window;
-}
-
-static void early_diag_rx_report(enum hswep_early_diag_rx_end end,
-				 const struct hswep_early_diag_rx_info *info)
-{
-	printk(BIOS_INFO, "EARLY DIAG RX result=%s bytes=%u lsr-errors=%02x "
-	       "prefix=%u/5 diag-selector=%u\n",
-	       hswep_early_diag_rx_end_name(end), info->bytes, info->lsr_errors,
-	       info->prefix_max, info->diag_selector);
-}
-
 struct hswep_trace_plan *mainboard_trace_prepare(void)
 {
-	static const char prefix[] = "!DRS:";
-	bool debug = false;
-	bool diagnostic = false;
 	const uintptr_t base = uart_platform_base(CONFIG_UART_FOR_CONSOLE);
-	char args[HSWEP_TRACE_PLAN_MAX_LEN];
-	unsigned int pos = 0, len = 0;
-	struct stopwatch sw;
-	struct hswep_early_diag_rx_info rx = { 0 };
-	enum hswep_early_diag_rx_end end = HSWEP_DIAG_RX_TIMEOUT;
 
-	boot_trace.count = 0;
-	if (!base || !CONFIG(HAVE_MONOTONIC_TIMER)) {
-		if (CONFIG(X99Z_V500_EARLY_DIAG_RX_TRACE))
-			early_diag_rx_report(base ? HSWEP_DIAG_RX_TIMER_UNAVAILABLE :
-					     HSWEP_DIAG_RX_UART_UNAVAILABLE, &rx);
-		return &boot_trace;
-	}
-#if CONFIG(X99Z_V500_EARLY_DIAG_BOOT_TO_MENU)
-	if (inb(base + UART8250_LSR) == 0xff) {
+	if (!base || inb(base + UART8250_LSR) == 0xff) {
 		printk(BIOS_INFO, "EARLY DIAG bench profile: no console, normal boot\n");
-		return &boot_trace;
+		return NULL;
 	}
-	early_diag_requested = true;
+
 	printk(BIOS_INFO, "EARLY DIAG bench profile: entering before SPD\n");
-	return &boot_trace;
-#endif
-	printk(BIOS_INFO, "TRACE READY %u\n", HSWEP_TRACE_PLAN_MAX);
-	if (EARLY_DIAG_WINDOW_MS > HSWEP_DIAG_DEFAULT_WINDOW_MS) {
-		early_diag_extended_window = true;
-		printk(BIOS_INFO, "EARLY DIAG READY: !DRS:diag followed by LF; window-ms=%u\n",
-		       EARLY_DIAG_WINDOW_MS);
-	} else {
-		printk(BIOS_INFO, "EARLY DIAG READY: !DRS:diag followed by LF\n");
-	}
-	stopwatch_init_msecs_expire(&sw, EARLY_DIAG_WINDOW_MS);
-	while (!stopwatch_expired(&sw)) {
-		uint8_t status = inb(base + 5);
-		if (status == 0xff) {
-			end = HSWEP_DIAG_RX_UART_UNAVAILABLE;
-			break;
-		}
-		if (CONFIG(X99Z_V500_EARLY_DIAG_RX_TRACE) && (status & 0x1f))
-			hswep_early_diag_rx_sample(&rx, status);
-		if (status & 0x1e) {
-			if (status & 1)
-				(void)inb(base);
-			pos = len = 0;
-			continue;
-		}
-		if (!(status & 1)) {
-			udelay(10);
-			continue;
-		}
-		uint8_t c = inb(base);
-		if (c == '!') {
-			pos = 1;
-			len = 0;
-			if (CONFIG(X99Z_V500_EARLY_DIAG_RX_TRACE))
-				hswep_early_diag_rx_prefix(&rx, pos);
-			continue;
-		}
-		if (pos < sizeof(prefix) - 1) {
-			pos = c == prefix[pos] ? pos + 1 : 0;
-			if (CONFIG(X99Z_V500_EARLY_DIAG_RX_TRACE))
-				hswep_early_diag_rx_prefix(&rx, pos);
-			continue;
-		}
-		if (pos == sizeof(prefix) - 1) {
-			debug = c == 'x';
-			diagnostic = c == 'd';
-			if (CONFIG(X99Z_V500_EARLY_DIAG_RX_TRACE))
-				rx.diag_selector |= diagnostic;
-			pos = debug || diagnostic || c == 'a' ? pos + 1 : 0;
-			continue;
-		}
-		if (c == '\n') {
-			if (diagnostic) {
-				if (hswep_early_diag_entry_suffix(args, len)) {
-					early_diag_requested = true;
-					end = HSWEP_DIAG_RX_ACCEPTED;
-					if (early_diag_extended_window)
-						printk(BIOS_INFO, "EARLY DIAG ENTRY: accepted source=uart\n");
-					break;
-				}
-				printk(BIOS_INFO, "EARLY DIAG ERR entry token\n");
-				pos = len = 0;
-				continue;
-			}
-			if (debug && training_debug_parse(args, len)) {
-				end = HSWEP_DIAG_RX_OTHER_REQUEST;
-				printk(BIOS_INFO, "DBG ARMED\n");
-				break;
-			}
-			if (!debug && hswep_trace_plan_parse(args, len, &boot_trace)) {
-				end = HSWEP_DIAG_RX_OTHER_REQUEST;
-				printk(BIOS_INFO, "TRACE ARMED %u\n", boot_trace.count);
-				break;
-			}
-			printk(BIOS_INFO, "TRACE ERR plan\n");
-			pos = len = 0;
-			continue;
-		}
-		if (len == sizeof(args)) {
-			pos = len = 0;
-			continue;
-		}
-		args[len++] = c;
-	}
-	if (CONFIG(X99Z_V500_EARLY_DIAG_RX_TRACE))
-		early_diag_rx_report(end, &rx);
+	mainboard_early_diag(&boot_trace, base);
+	/* Only an explicit training or trace plan returns from the menu. */
 	return &boot_trace;
 }
 

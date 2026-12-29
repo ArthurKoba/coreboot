@@ -204,12 +204,15 @@ int spd_decode_ddr4(struct dimm_attr_ddr4_st *dimm, spd_ddr4_raw_data spd)
 
 	dimm->dram_type = SPD_MEMORY_TYPE_DDR4_SDRAM;
 	dimm->dimm_type = spd[3] & SPD_DDR4_DIMM_TYPE_MASK;
-	/* RDIMM module-specific block, covered by the second CRC. */
+	/* The module-specific block places rank 1 address mapping at a
+	 * different offset for unbuffered and registered DIMMs. */
+	const bool module_block = spd_bytes_used >= 256 && !(spd[3] & 0xf0);
 	dimm->rcd = (struct ddr4_rcd) { 0 };
-	dimm->rcd.valid = dimm->dimm_type == SPD_DDR4_DIMM_TYPE_RDIMM &&
-		spd_bytes_used >= 256 && !(spd[3] & 0xf0);
+	dimm->rcd.valid = module_block && dimm->dimm_type == SPD_DDR4_DIMM_TYPE_RDIMM;
+	dimm->rank1_mapping_valid = dimm->rcd.valid ||
+		(module_block && dimm->dimm_type == SPD_DDR4_DIMM_TYPE_UDIMM);
+	dimm->rank1_mirrored = dimm->rank1_mapping_valid && (spd[dimm->rcd.valid ? 136 : 131] & 1);
 	if (dimm->rcd.valid) {
-		dimm->rcd.mirrored = spd[136] & 1;
 		dimm->rcd.ca_drive = spd[137];
 		dimm->rcd.clock_drive = spd[138] & 0xf;
 	}

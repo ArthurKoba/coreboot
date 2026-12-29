@@ -47,6 +47,23 @@ static inline bool hswep_tx_rate_supported(unsigned int mts)
 #define HSWEP_TC_REFRESH 0x214
 #define HSWEP_TC_BANK_GROUP 0x2a0
 
+/* Intel 330784, 2.5. One 16-bit counter and one 8-bit tag per rank.
+ * Preserve the overflow and substitution bits in the raw snapshot.
+ */
+struct hswep_rank_ecc {
+	uint16_t counter;
+	uint8_t tag;
+};
+
+static inline struct hswep_rank_ecc hswep_rank_ecc(uint32_t counts, uint32_t tags,
+						  unsigned int rank)
+{
+	return (struct hswep_rank_ecc) {
+		.counter = counts >> (16 * (rank % 2)),
+		.tag = tags >> (8 * (rank % 4)),
+	};
+}
+
 /* MPR0[7:6] = hard/soft, [5] = MR2.A11, [4:3] = temperature,
  * [2] = MR2.A12, [1:0] = MR2.A10:A9, in serial burst order.
  */
@@ -57,17 +74,27 @@ static inline uint8_t hswep_mpr0_pattern(uint32_t mr2, unsigned int variable)
 		((mr2 >> 4) & 0x40) | ((mr2 >> 2) & 0x80);
 }
 
-/* A missed or ambiguous match cannot qualify a device. Both nibbles
- * of an x8 part must agree on the same complete burst.
+/* A-side and B-side devices are identified with complementary page 0
+ * data. A nibble must match exactly one side. On page 2, BA=0 selects
+ * MPR0 for the A side and BA=3 selects it behind the inverting RCD.
+ * Never accept a coincidental match from another MPR location.
  */
-static inline void hswep_decode_mpr0(const uint32_t errors[16], unsigned int nibbles,
-				     bool x4, struct hswep_ppr_caps *caps)
+static inline uint32_t hswep_mpr_side_errors(uint32_t miss_a, uint32_t miss_b,
+					   uint32_t ba0, uint32_t ba3)
 {
-	const unsigned int step = x4 ? 1 : 2;
-	const unsigned int mask = (1u << step) - 1;
+	return ~(miss_a ^ miss_b) | (ba0 & miss_b) | (ba3 & miss_a);
+}
 
+/* All nibbles of a device must agree on a single complete burst. */
+static inline void hswep_decode_mpr0(const uint32_t errors[16], unsigned int nibbles,
+				     unsigned int width, struct hswep_ppr_caps *caps)
+{
 	*caps = (struct hswep_ppr_caps){ 0 };
-	for (unsigned int n = 0; n < nibbles; n += step) {
+	if (width != 4 && width != 8 && width != 16)
+		return;
+	const unsigned int step = width / 4;
+	const unsigned int mask = (1u << step) - 1;
+	for (unsigned int n = 0; n + step <= nibbles; n += step) {
 		uint32_t bit = 1u << (n / step);
 		int match = -1;
 

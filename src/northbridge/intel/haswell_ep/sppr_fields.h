@@ -35,11 +35,12 @@ struct hswep_sppr_fields {
 	bool a14;
 	bool a15;
 	uint8_t dimm_rank_mask;
-	bool rcd_mirroring_reported;
+	bool rank_mirroring_reported;
 };
 
 /* Comparator status has one bit per nibble, even on x8 devices. */
 uint32_t hswep_sppr_device_mask(uint32_t nibbles, unsigned int width, bool ecc);
+bool hswep_sppr_supported_geometry(const struct dimm_attr_ddr4_st *dimm);
 bool hswep_sppr_device_pattern(const struct dimm_attr_ddr4_st *dimm, unsigned int device,
 			       struct hswep_sppr_aux_words *pattern);
 

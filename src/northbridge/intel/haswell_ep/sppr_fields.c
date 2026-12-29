@@ -60,12 +60,10 @@ bool hswep_sppr_device_pattern(const struct dimm_attr_ddr4_st *dimm, unsigned in
 	return true;
 }
 
-static bool supported_geometry(const struct hswep_dimm_slot *slot)
+bool hswep_sppr_supported_geometry(const struct dimm_attr_ddr4_st *dimm)
 {
-	if (slot->state != HSWEP_SLOT_POPULATED || !slot->dimm)
+	if (!dimm)
 		return false;
-
-	const struct dimm_attr_ddr4_st *dimm = slot->dimm;
 
 	const bool registered = dimm->dimm_type == SPD_DDR4_DIMM_TYPE_RDIMM && dimm->rcd.valid;
 	const bool unbuffered = dimm->dimm_type == SPD_DDR4_DIMM_TYPE_UDIMM && !dimm->rcd.valid;
@@ -87,7 +85,8 @@ static bool valid_target(
 
 	const struct hswep_dimm_slot *slot = &slots[target->channel][target->slot];
 
-	return supported_geometry(slot) && target->dimm_rank < slot->dimm->ranks &&
+	return slot->state == HSWEP_SLOT_POPULATED && hswep_sppr_supported_geometry(slot->dimm) &&
+		target->dimm_rank < slot->dimm->ranks &&
 		target->bank_group < 4 && target->bank < 4 && target->row < (1u << slot->dimm->row_bits);
 }
 
@@ -114,7 +113,7 @@ bool hswep_sppr_build_fields(
 		.a14 = (target->row >> 14) & 1,
 		.a15 = (target->row >> 15) & 1,
 		.dimm_rank_mask = 1u << target->dimm_rank,
-		.rcd_mirroring_reported = slots[target->channel][target->slot].dimm->rcd.mirrored,
+		.rank_mirroring_reported = slots[target->channel][target->slot].dimm->rank1_mirrored,
 	};
 	return true;
 }

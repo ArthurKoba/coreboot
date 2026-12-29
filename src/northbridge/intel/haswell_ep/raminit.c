@@ -64,6 +64,7 @@ bool hswep_plan_dimm_geometry(const struct dimm_attr_ddr4_st *dimm,
 		(dimm->column_bits - 10);
 	g.size_mib = size_mib;
 	g.rank_mask = (1u << dimm->ranks) - 1;
+	g.rank1_mirrored = dimm->ranks > 1 && dimm->rank1_mirrored;
 	if (dimm->dimm_type == SPD_DDR4_DIMM_TYPE_RDIMM)
 		g.rcd = dimm->rcd;
 	*out = g;
@@ -243,12 +244,12 @@ const struct hswep_ddr4_bin *hswep_ddr4_bin_for_rate(unsigned int mts)
 	 */
 	static const struct hswep_ddr4_bin bins[] = {
 		/* MT/s  int  ratio CWL PI gap exit rec cmd  RT IO  DDRIO 11c */
-		{ 1333, 334, 10,  9, 12, 4,  7, 16, 5, 73, 4, 0x08006ada },
-		{ 1600, 400, 12,  9, 10, 4,  8, 20, 5, 73, 4, 0x080062b8 },
-		{ 1866, 468, 14, 10,  9, 5, 10, 23, 6, 73, 4, 0x08005e97 },
-		{ 2133, 534, 16, 11,  8, 6, 11, 26, 7, 73, 4, 0x08005a96 },
-		{ 2400, 600, 18, 16,  7, 6, 13, 29, 8, 83, 4, 0x08005675 },
-		{ 2666, 667, 20, 14,  6, 7, 14, 32, 8, 83, 6, 0x08005675 },
+		{ 1333, 334, 10,  9, 12, 4,  7, 16, 5, 73, 4, 0x08006ada, { 56, 75, 78 } },
+		{ 1600, 400, 12,  9, 10, 4,  8, 20, 5, 73, 4, 0x080062b8, { 67, 89, 89 } },
+		{ 1866, 468, 14, 10,  9, 5, 10, 23, 6, 73, 4, 0x08005e97, { 78, 104, 109 } },
+		{ 2133, 534, 16, 11,  8, 6, 11, 26, 7, 73, 4, 0x08005a96, { 89, 119, 124 } },
+		{ 2400, 600, 18, 16,  7, 6, 13, 29, 8, 83, 4, 0x08005675, { 100, 134, 140 } },
+		{ 2666, 667, 20, 14,  6, 7, 14, 32, 8, 83, 6, 0x08005675, { 112, 149, 155 } },
 	};
 	for (unsigned int i = 0; i < ARRAY_SIZE(bins); i++)
 		if (bins[i].mts == mts)
@@ -512,16 +513,21 @@ unsigned int hswep_select_udimm_oc(const struct hswep_imc_geometry *plan,
 }
 
 bool hswep_program_timings(const struct hswep_imc_config *config,
-	volatile void *const csr[HSWEP_CHANNELS], unsigned int channel_mask,
-	const struct ddr4_cycle_minima *timings, unsigned int mts, bool rdimm)
+	volatile void *const csr[HSWEP_CHANNELS], const struct hswep_imc_geometry *plan,
+	const struct ddr4_cycle_minima *timings, unsigned int mts)
 {
 	static const uint32_t ids[HSWEP_CHANNELS] = {
 		0x2fb08086, 0x2fb18086, 0x2fb48086, 0x2fb58086,
 	};
 	const struct hswep_ddr4_bin *bin = hswep_ddr4_bin_for_rate(mts);
 	uint32_t primary, secondary, bg, refresh;
+	const unsigned int channel_mask = plan ? plan->channel_mask : 0;
+	if (!channel_mask || (channel_mask & ~0xfu))
+		return false;
+	const struct hswep_dimm_geometry *first = &plan->slot[__builtin_ctz(channel_mask)][0];
+	const bool rdimm = first->rcd.valid;
 	if (!config || !config->global || ((uintptr_t)config->global & 0xfff) ||
-	    !csr || !channel_mask || (channel_mask & ~0xfu) || !bin ||
+	    !csr || !bin || (first->rank_mask != 1 && first->rank_mask != 3) ||
 	    (rdimm && mts > 2133) ||
 	    !hswep_primary_timing_value(timings, mts, &primary) ||
 	    !hswep_extended_timing_values(timings, mts, &secondary, &bg, &refresh) ||
@@ -543,11 +549,15 @@ bool hswep_program_timings(const struct hswep_imc_config *config,
 	 * FFE5E6A1 copies the preserved low nibble to the companion CSR.
 	 */
 	const uint32_t exit_code = rdimm ? 31 : bin->exit_delay;
-	const uint32_t exit_mode = mts >= 2133 ? 0x60 : 0x40;
+	/* FFE5E7CB switches at index 0x0b, between 2133 and 2400.
+	 * Keep the board-tested 2133 setting until validated on hardware. */
+	const bool experimental = CONFIG(HASWELL_EP_EXPERIMENTAL_DDR4);
+	const uint32_t exit_mode = (mts > 2133 || (!experimental && mts == 2133)) ?
+		0x60 : 0x40;
+	const bool program_interval = first->rank_mask == 1 || experimental;
 	const struct { unsigned int reg; uint32_t mask, value; } fields[] = {
 		{ HSWEP_TC_REFRESH, UINT32_MAX, refresh },
-		/* FFE5EDDB: one rank has no inter-rank refresh delay. */
-		{ 0x224, rdimm ? 0 : 0x3ff, 3 },
+		{ 0x224, program_interval ? 0x3ff : 0, 3 },
 		{ 0x700, 0x80000, 0x80000 },
 		{ 0x290, 0xffff, t290 },
 		{ 0x294, 0x3f, pair },
@@ -575,7 +585,14 @@ bool hswep_program_timings(const struct hswep_imc_config *config,
 			continue;
 		volatile uint8_t *base = csr[ch];
 		if (!base || ((uintptr_t)base & 0xfff) || read32(base) != ids[ch] ||
+		    plan->slot[ch][0].rank_mask != first->rank_mask ||
+		    plan->slot[ch][0].rcd.valid != rdimm ||
 		    read32(base + IMC_CH_RANK_CANDIDATES) == UINT32_MAX)
+			return false;
+		/* FFE5E7CB merges the interval for each multi-rank DIMM.
+		 * One slot per channel, DIMMMTR[6:5] encodes 2/4/8 Gbit as 1/2/3. */
+		const unsigned int density = (plan->slot[ch][0].mtr >> 5) & 3;
+		if (experimental && first->rank_mask == 3 && !density)
 			return false;
 		uint32_t exit_low = 0;
 		for (unsigned int i = 0; i < ARRAY_SIZE(fields); i++) {
@@ -584,7 +601,10 @@ bool hswep_program_timings(const struct hswep_imc_config *config,
 			uint32_t old = read32(base + fields[i].reg);
 			if (old == UINT32_MAX)
 				return false;
-			target[ch][i] = (old & ~fields[i].mask) | fields[i].value;
+			uint32_t value = fields[i].value;
+			if (fields[i].reg == 0x224 && first->rank_mask == 3)
+				value = bin->rank_interval[density - 1];
+			target[ch][i] = (old & ~fields[i].mask) | value;
 			if (fields[i].reg == 0x23c)
 				exit_low = old & 0xf;
 			if (fields[i].reg == 0x244)
@@ -592,10 +612,10 @@ bool hswep_program_timings(const struct hswep_imc_config *config,
 		}
 	}
 	/* AAX99018 FFE2376C, then FFE11A9E. For the qualified slot-0
-	 * profiles the two RDIMM ranks terminate each other (FFDE87BE/C4).
-	 * The single-rank UDIMM uses the slot's first rank as fallback.
+	 * profiles two ranks terminate each other (FFDE87BE/C4).
+	 * A single rank uses itself as fallback.
 	 */
-	const uint32_t candidates = (1u << 25) | (rdimm ? 3u : 1u);
+	const uint32_t candidates = (1u << 25) | first->rank_mask;
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 		if (!(channel_mask & (1u << ch)))
 			continue;
@@ -659,7 +679,7 @@ bool hswep_ddrio_common_init(volatile void *imc,
 	if (!imc || !pair || ((uintptr_t)imc & 0xfff) ||
 	    read32(imc) != HSWEP_IMC0_ID ||
 	    read32((volatile uint8_t *)imc + IMC_INIT_STATE) != IMC_PHY_ACTIVE ||
-	    read32((volatile uint8_t *)imc + IMC_MCMTR) != training_mode(rdimm))
+	    !training_mode_valid(imc))
 		return false;
 	for (unsigned int p = 0; p < 2; p++) {
 		volatile uint8_t *base = pair[p];
@@ -1084,7 +1104,7 @@ static bool iosav_side(volatile void *ras, volatile void *csr, unsigned int ch,
 		       uint32_t command, bool side_b, bool pattern)
 {
 	uint32_t words[2];
-	if (target->rank && target->rcd && target->rcd->mirrored)
+	if ((target->rank & 1) && target->rank1_mirrored)
 		command = ddr4_mrs_mirror_pins(command);
 	if (side_b)
 		command ^= ((pattern ? 0xcu : 0xfu) << 20) | 0x2bf8;
@@ -1170,12 +1190,16 @@ bool hswep_jedec_init(const struct hswep_imc_config *config, volatile void *ras,
 		if ((mr[i] >> 20) != i || !hswep_encode_ddr4_command(0, mr[i], words))
 			return false;
 	/* Preflight both channels before changing RESET# or the rank masks. */
+	const struct hswep_dimm_geometry *first =
+		&plan->slot[__builtin_ctz(plan->channel_mask)][0];
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 		if (!(plan->channel_mask & (1u << ch)))
 			continue;
 		const struct hswep_dimm_geometry *g = &plan->slot[ch][0];
-		if (g->rcd.valid != plan->ecc || g->rank_mask != (g->rcd.valid ? 3 : 1) ||
-		    (g->rcd.valid && (g->mtr & DIMMMTR_WIDTH)) ||
+		if (g->rcd.valid != first->rcd.valid || g->rank_mask != first->rank_mask ||
+		    (g->rank_mask != 1 && g->rank_mask != 3) ||
+		    (g->rcd.valid && (!plan->ecc || g->rank_mask != 3 ||
+				      (g->mtr & DIMMMTR_WIDTH))) ||
 		    plan->slot[ch][1].rank_mask || plan->slot[ch][2].rank_mask ||
 		    !csr[ch] || ((uintptr_t)csr[ch] & 0xfff) || read32(csr[ch]) != ids[ch])
 			return false;
@@ -1213,7 +1237,7 @@ bool hswep_jedec_init(const struct hswep_imc_config *config, volatile void *ras,
 	if (read32(global + IMC_INIT_STATE) != (reset | IMC_DIMM_RESET_N))
 		return false;
 	/* FFE126F9: DDR4 RDIMM configures the RCD before the 500 us wait. */
-	udelay(plan->ecc ? 5 : 500);
+	udelay(first->rcd.valid ? 5 : 500);
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 		if (!(plan->channel_mask & (1u << ch)))
 			continue;
@@ -1240,9 +1264,10 @@ bool hswep_jedec_init(const struct hswep_imc_config *config, volatile void *ras,
 		const struct hswep_dimm_geometry *g = &plan->slot[ch][0];
 		struct hswep_ddrio_feedback_config target = {
 			.rcd = g->rcd.valid ? &g->rcd : NULL,
+			.rank1_mirrored = g->rank1_mirrored,
 		};
 		if (target.rcd && (!iosav_rcw(ras, base, ch, 0x9c) ||
-				   !iosav_rcw(ras, base, ch, 0xd4 | (g->rcd.mirrored << 3))))
+				   !iosav_rcw(ras, base, ch, 0xd4 | (g->rank1_mirrored << 3))))
 			return false;
 		/* The controller retains MR0/MR2/MR5 separately from the IOSAV
 		 * command FIFO. Initialize the documented mode payload here.
@@ -1252,7 +1277,7 @@ bool hswep_jedec_init(const struct hswep_imc_config *config, volatile void *ras,
 		const uint32_t mr2_mask = 0x81ff003f;
 		const uint32_t shadow2 = (mr2_shadow[ch] & ~mr2_mask) |
 			(g->rcd.valid ? 1u << 31 : 0) |
-			(g->rcd.valid && g->rcd.mirrored ? 1u << 24 : 0) |
+			(g->rank1_mirrored ? 1u << 24 : 0) |
 			((mr[2] & 0xff00) << 8) | (mr[2] & 0x3f);
 		const uint32_t shadow0 = mr[0] & 0x3eff;
 		const uint32_t shadow5 = mr[5] & 0x3fff;
@@ -1373,7 +1398,7 @@ static bool ddrio_seed_lane(volatile uint8_t *base,
 			 * write is followed by parameter 5 for every DQ bit.
 			 */
 			if (offset == 0x2a4) {
-				const unsigned int percent = d->x4 ? 77 : 75;
+				const unsigned int percent = d->ranks == 2 ? 77 : 75;
 				value = ((percent - 50) * 127 / 50) * 0x01010101u;
 			}
 			/* FFE1BDA3..1BF20 calls parameter 0x19 after writing
@@ -1384,10 +1409,10 @@ static bool ddrio_seed_lane(volatile uint8_t *base,
 			 * tick later. Neither seed crosses a coarse boundary.
 			 */
 			if (offset == 0x260) {
-				unsigned int dq0 = 1 + (!d->x4 && n);
+				unsigned int dq0 = 1 + (d->device_width != 4 && n);
 				value = (value & ~63u) | (dq0 + (extended ? 35 : 0));
 			}
-			if (!d->x4 && n && offset == 0x280)
+			if (d->device_width != 4 && n && offset == 0x280)
 				value |= 1u << 20;
 			for (unsigned int rank = 0; rank < count; rank++) {
 				volatile uint8_t *reg = base + n * 0x100 + offset + rank * 4;
@@ -2483,7 +2508,21 @@ struct rcven_training {
 enum iosav_workload {
 	IOSAV_PREAMBLE, IOSAV_MPR, IOSAV_WR_READ, IOSAV_WR_READ_EXT, IOSAV_TX_EYE,
 };
-enum { IOSAV_FIRST_SEQUENCE = 4, IOSAV_SECOND_SEQUENCE };
+enum {
+	IOSAV_FIRST_SEQUENCE = 4, IOSAV_SECOND_SEQUENCE,
+	IOSAV_START_ADDRESS, IOSAV_START_ROW, IOSAV_END_ADDRESS,
+	IOSAV_COMPARE_MASK = 14,
+};
+
+/* B7:02 (FFE30019). Mode 7 adds a third subsequence, saved separately
+ * by tx_run(). Keep the mode 0 pair for the final inverted comparison. */
+static void iosav_write_read_setup(struct rcven_channel *c, bool extended)
+{
+	c->setup[IOSAV_FIRST_SEQUENCE].value = extended ? 0x84 : 0x04100084;
+	c->setup[IOSAV_SECOND_SEQUENCE].value = extended ? 0x02100084 : 0x04000084;
+	c->setup[IOSAV_END_ADDRESS].value = extended ? 0x040000f8 : 0x070000f8;
+	c->setup[IOSAV_COMPARE_MASK].value = extended ? 0xf0ff0001 : 0xffff0001;
+}
 
 static bool rcven_snapshot(struct rcven_training *t, unsigned int ch,
 			   const struct hswep_rcven_config *config, enum iosav_workload workload)
@@ -2530,10 +2569,8 @@ static bool rcven_snapshot(struct rcven_training *t, unsigned int ch,
 	/* B7:04 (FFE50003) programs a 100-command sequence with one
 	 * alternating pattern line and a wider bank range than B7:02. */
 	bool read_mpr = workload != IOSAV_PREAMBLE;
-	const uint32_t sequence = eye ? 0x040000e4 : tx ? 0x04000084 :
-				  read_mpr ? 0x04000082 : 0x04000488;
-	uint32_t end = eye ? 0x0f0000f8 : tx ? (extended ? 4u : 7u) << 24 | 0xf8 :
-		       read_mpr ? 0x1ff8 : 0x04001ff8;
+	const uint32_t sequence = eye ? 0x040000e4 : read_mpr ? 0x04000082 : 0x04000488;
+	uint32_t end = eye ? 0x0f0000f8 : read_mpr ? 0x1ff8 : 0x04001ff8;
 	const uint32_t seeds[] = {
 		read_mpr ? 0xaaaaaa : 0xa10ca1,
 		read_mpr ? 0xcccccc : 0xad0a1e,
@@ -2546,18 +2583,18 @@ static bool rcven_snapshot(struct rcven_training *t, unsigned int ch,
 		{ channel, 0x204, tx || eye ? 0 : 4, tx || eye ? 0 : 7 },
 		{ channel, 0x540, tx || eye ? 0 : 0x80000000, tx || eye ? 0 : 0x80000000 },
 		[IOSAV_FIRST_SEQUENCE] = { ras, 0x310 + 0x50 * ch,
-			extended ? 0x84 : sequence | (1u << 20), UINT32_MAX },
+			sequence | (1u << 20), UINT32_MAX },
 		[IOSAV_SECOND_SEQUENCE] = { ras, 0x318 + 0x50 * ch,
-			extended ? 0x02100084 : sequence, UINT32_MAX },
-		{ ras, 0x23c + 4 * ch, 0, UINT32_MAX },
-		{ ras, 0x468 + 4 * ch, tx ? 0xffff : 0, UINT32_MAX },
-		{ ras, 0x24c + 4 * ch, end, UINT32_MAX },
+			sequence, UINT32_MAX },
+		[IOSAV_START_ADDRESS] = { ras, 0x23c + 4 * ch, 0, UINT32_MAX },
+		[IOSAV_START_ROW] = { ras, 0x468 + 4 * ch, tx ? 0xffff : 0, UINT32_MAX },
+		[IOSAV_END_ADDRESS] = { ras, 0x24c + 4 * ch, end, UINT32_MAX },
 		{ ras, 0x478 + 4 * ch, 0, UINT32_MAX },
 		{ ras, 0x26c + 4 * ch, 0, UINT32_MAX },
 		{ ras, 0x27c + 8 * ch, workload == IOSAV_MPR ? 0x2000 : 0x2001, UINT32_MAX },
 		{ ras, 0x280 + 8 * ch, workload == IOSAV_MPR ? 0 : 4, UINT32_MAX },
 		{ channel, 0x4a0, tx ? 0x30000 : read_mpr ? 0 : 0x00090004, UINT32_MAX },
-		{ channel, 0x548, extended ? 0xf0ff0001 : 0xffff0001, UINT32_MAX },
+		[IOSAV_COMPARE_MASK] = { channel, 0x548, 0xffff0001, UINT32_MAX },
 		{ channel, 0x54c, 0, UINT32_MAX },
 		{ channel, 0x550, 0, UINT32_MAX },
 		/* Mask the check byte only when the channel has no ECC lane. */
@@ -2574,6 +2611,8 @@ static bool rcven_snapshot(struct rcven_training *t, unsigned int ch,
 	};
 	_Static_assert(sizeof(setup) == sizeof(c->setup), "RCVEN register count");
 	memcpy(c->setup, setup, sizeof(setup));
+	if (tx)
+		iosav_write_read_setup(c, extended);
 	if (!iosav_save_registers(c->setup, ARRAY_SIZE(c->setup)))
 		return false;
 	for (unsigned int r = 0; r < ranks; r++) {
@@ -2590,7 +2629,7 @@ static bool rcven_snapshot(struct rcven_training *t, unsigned int ch,
 }
 
 static bool rcven_enter_mpr(struct rcven_training *t, unsigned int ch, unsigned int r,
-			    uint32_t mr3)
+			    uint32_t mr3, uint8_t side_b_pattern)
 {
 	struct rcven_channel *c = &t->channel[ch];
 	struct hswep_ddrio_feedback_config *d = &c->ddrio;
@@ -2614,7 +2653,7 @@ static bool rcven_enter_mpr(struct rcven_training *t, unsigned int ch, unsigned 
 	if (!iosav_side(t->ras, c->csr, ch, d, mr3 | 4, true, false))
 		return false;
 	udelay(1);
-	if (!iosav_side(t->ras, c->csr, ch, d, 0xa5, true, true))
+	if (!iosav_side(t->ras, c->csr, ch, d, side_b_pattern, true, true))
 		return false;
 	udelay(1);
 	if (!iosav_side(t->ras, c->csr, ch, d, mr3 | 4, false, false))
@@ -3139,6 +3178,26 @@ static bool mpr_scan(struct rcven_training *t, unsigned int ch, unsigned int ran
 	return true;
 }
 
+/* Discover the RCD routing on this rank using the writable training page.
+ * BA=0 reaches MPR0 on side A and MPR3 on side B. Select each
+ * side with its own MRS sequence. Never infer the split from DQ numbers.
+ */
+static bool mpr_identify_sides(struct rcven_training *t, unsigned int ch, unsigned int rank,
+			       uint32_t mr3, uint32_t miss[2])
+{
+	struct rcven_channel *c = &t->channel[ch];
+
+	if (!rcven_enter_mpr(t, ch, rank, mr3, 0x5a) ||
+	    !iosav_arm_rank(t, ch, rank, 0x01088580))
+		return false;
+	for (unsigned int side = 0; side < 2; side++) {
+		if (!load_iosav_pattern(c->aux, side ? 0x5a : 0xa5, 1) ||
+		    !mpr_compare(t, c, rank, NULL, &miss[side]))
+			return false;
+	}
+	return rcven_leave_rank(t, 0) && rcven_leave_mpr(t, mr3);
+}
+
 /* DDR4 MPR page 2, location 0 is read-only. Unlike training page 0,
  * never issue an MPR write here. Serial readout returns A7 first on all
  * DQs. IOSAV consumes bit 0 first. MR2 fixes RTT_WR and write CRC, leaving
@@ -3149,23 +3208,37 @@ static bool mpr_capabilities(struct rcven_training *t, unsigned int ch, unsigned
 			    uint32_t mr3, uint32_t mr2, struct hswep_ppr_caps *caps)
 {
 	struct rcven_channel *c = &t->channel[ch];
-	uint32_t errors[16];
+	uint32_t errors[16], miss[2] = { 0 };
 
+	if (c->ddrio.rcd && !mpr_identify_sides(t, ch, rank, mr3, miss))
+		return false;
 	c->ddrio.rank = rank;
 	c->mpr_mask |= 1u << rank;
 	if (!iosav_mrs(t->ras, c->csr, ch, &c->ddrio, mr3 | 6u))
 		return false;
 	udelay(1);
-	if (!iosav_arm_rank(t, ch, rank, 0x01088580))
-		return false;
-	for (unsigned int i = 0; i < ARRAY_SIZE(errors); i++) {
-		uint8_t pattern = hswep_mpr0_pattern(mr2, i);
-
-		if (!load_iosav_pattern(c->aux, pattern, 1) ||
-		    !mpr_compare(t, c, rank, NULL, &errors[i]))
+	for (unsigned int side = 0; side < (c->ddrio.rcd ? 2 : 1); side++) {
+		/* Both BA bits invert on side B. Swapping them for mirrored
+		 * ranks leaves 00 and 11 unchanged. Keep the bank constant.
+		 */
+		if (side) {
+			c->setup[IOSAV_START_ADDRESS].value = 3u << 24;
+			c->setup[IOSAV_END_ADDRESS].value |= 3u << 24;
+		}
+		if (!iosav_arm_rank(t, ch, rank, 0x01088580))
 			return false;
+		for (unsigned int i = 0; i < ARRAY_SIZE(errors); i++) {
+			uint8_t pattern = hswep_mpr0_pattern(mr2, i);
+			uint32_t sample;
+
+			if (!load_iosav_pattern(c->aux, pattern, 1) ||
+			    !mpr_compare(t, c, rank, NULL, &sample))
+				return false;
+			errors[i] = side ? hswep_mpr_side_errors(miss[0], miss[1],
+								  errors[i], sample) : sample;
+		}
 	}
-	hswep_decode_mpr0(errors, ddrio_nibbles(&c->ddrio), c->ddrio.x4, caps);
+	hswep_decode_mpr0(errors, ddrio_nibbles(&c->ddrio), c->ddrio.device_width, caps);
 	return true;
 }
 
@@ -3203,7 +3276,7 @@ static enum mpr_status run_read_mpr(const struct hswep_rcven_config *cfg, unsign
 	if (CONFIG(HASWELL_EP_SPPR_NATIVE) && ppr)
 		ok = mpr_capabilities(&t, ch, rank, mr3, ppr->mr2, ppr->caps);
 	else
-		ok = rcven_enter_mpr(&t, ch, rank, mr3) &&
+		ok = rcven_enter_mpr(&t, ch, rank, mr3, 0xa5) &&
 		     mpr_scan(&t, ch, rank, expected, out);
 	enum mpr_status status = ok ? MPR_COMPLETE : MPR_INCOMPLETE;
 	if (ok && result) {
@@ -3358,7 +3431,7 @@ static bool wl_sweep(struct write_level *w)
 			uint16_t count = counts[b / 2][b % 2];
 			/* FFE220B5 combines both counters for x8. FFE521D3
 			 * applies that same window to both TxDQS registers. */
-			if (!w->d.x4)
+			if (w->d.device_width != 4)
 				count = MAX(counts[b / 2][0], counts[b / 2][1]);
 			scan->peak[b] = MAX(scan->peak[b], count);
 			if (count >= 6)
@@ -3567,7 +3640,10 @@ static bool tx_sweep(struct rcven_training *t, unsigned int ch, struct tx_nibble
 	if (!load_iosav_pattern(c->aux, flags & HSWEP_TX_INVERT ? ~TX_PATTERN : TX_PATTERN, 4) ||
 	    !iosav_arm_rank(t, ch, c->ddrio.rank, control))
 		return false;
-	for (unsigned int i = 0; i < ARRAY_SIZE(cycle); i++) {
+	/* FFE50C4F skips -1 only for registered DIMMs in mode 7.
+	 * Diagnostic grids always report all six cycles. */
+	const unsigned int first = hits && c->ddrio.rcd && (flags & HSWEP_TX_EXTENDED);
+	for (unsigned int i = first; i < ARRAY_SIZE(cycle); i++) {
 		/* FFE2223A encodes -1 as 4 and 4 as 3 plus one clock. */
 		uint32_t code = cycle[i] < 0 ? 4 : MIN(cycle[i], 3);
 		int shift = cycle[i] > 3 ? 128 : 0;
@@ -3601,7 +3677,7 @@ static bool tx_sweep(struct rcven_training *t, unsigned int ch, struct tx_nibble
 			 * stops as soon as the last device has acquired a clock. */
 			if (hits) {
 				uint32_t missed = scan->dq0[i][j];
-				if (!c->ddrio.x4) {
+				if (c->ddrio.device_width != 4) {
 					/* DQ0 selects one coarse clock for the whole byte. */
 					missed &= 0x55555u;
 					missed |= missed << 1;
@@ -3652,15 +3728,14 @@ static bool tx_common_cycle(const struct tx_rank *ranks, unsigned int count,
 }
 
 static enum hswep_wl_status tx_align(struct rcven_training *t, unsigned int ch,
-	struct tx_rank *ranks, uint32_t timing, struct hswep_tx_result *result)
+	struct tx_rank *ranks, uint32_t timing, unsigned int flags, struct hswep_tx_result *result)
 {
 	struct rcven_channel *c = &t->channel[ch];
 	struct hswep_tx_scan scan;
 	for (unsigned int r = 0; r < t->ranks; r++) {
 		c->ddrio.rank = r;
 		scan.samples = 0;
-		if (!tx_sweep(t, ch, ranks[r].line, timing, HSWEP_TX_EARLY, &scan,
-			      &ranks[r].hits))
+		if (!tx_sweep(t, ch, ranks[r].line, timing, flags, &scan, &ranks[r].hits))
 			return WL_ERROR;
 		result->valid[r] = ranks[r].hits.valid;
 		result->samples[r] = scan.samples;
@@ -3684,6 +3759,8 @@ static enum hswep_wl_status tx_align(struct rcven_training *t, unsigned int ch,
 	}
 
 	/* Invert the search pattern so stale contents cannot pass. */
+	if (flags & HSWEP_TX_EXTENDED)
+		iosav_write_read_setup(c, false);
 	if (!load_iosav_pattern(c->aux, ~TX_PATTERN, 4))
 		return WL_ERROR;
 	struct rcven_activity activity = { 0 };
@@ -3820,12 +3897,13 @@ static enum hswep_wl_status tx_run(const struct hswep_rcven_config *cfg,
 {
 	const uint32_t normal = IMC_PHY_ACTIVE | IMC_DIMM_RESET_N | IMC_REFRESH_ENABLE;
 	const unsigned int flags = job.flags;
-	bool extended = job.mode == TX_GRID && (flags & HSWEP_TX_EXTENDED);
+	bool extended = (job.mode == TX_GRID || job.mode == TX_ALIGN) &&
+			(flags & HSWEP_TX_EXTENDED);
 	bool eye = job.mode == TX_MEASURE || job.mode == TX_CENTER;
 	if (!cfg || ch >= HSWEP_CHANNELS || !(cfg->channel_mask & (1u << ch)) ||
 	    !cfg->global || !cfg->ras || !hswep_tx_rate_supported(cfg->mts) || flags > 0xff ||
 	    rank >= cfg->channel[ch].ddrio.ranks ||
-	    (!cfg->channel[ch].ddrio.x4 && (flags >> 4)))
+	    (cfg->channel[ch].ddrio.device_width != 4 && (flags >> 4)))
 		return WL_ERROR;
 	struct rcven_training t = { .global = cfg->global, .ras = cfg->ras, .mask = 1u << ch };
 	struct rcven_channel *c = &t.channel[ch];
@@ -3856,6 +3934,8 @@ static enum hswep_wl_status tx_run(const struct hswep_rcven_config *cfg,
 	if (!imc_write_checked(t.global + IMC_INIT_STATE, normal & ~IMC_REFRESH_ENABLE))
 		return imc_write_checked(t.global + IMC_INIT_STATE, normal) ? WL_ERROR : WL_UNSAFE;
 	enum hswep_wl_status status = WL_ERROR;
+	if (extended && !iosav_apply_registers(&third, 1, ch))
+		goto out;
 	switch (job.mode) {
 	case TX_PROBE:
 		status = tx_probe_ranks(&t, ch, flags != 0, job.probe);
@@ -3866,14 +3946,14 @@ static enum hswep_wl_status tx_run(const struct hswep_rcven_config *cfg,
 				      job.mode == TX_MEASURE, job.eye);
 		break;
 	case TX_ALIGN:
-		status = tx_align(&t, ch, ranks, timing, job.result);
+		status = tx_align(&t, ch, ranks, timing, flags, job.result);
 		break;
 	case TX_GRID:
-		if ((!extended || iosav_apply_registers(&third, 1, ch)) &&
-		    tx_sweep(&t, ch, ranks[rank].line, timing, flags, job.scan, NULL))
+		if (tx_sweep(&t, ch, ranks[rank].line, timing, flags, job.scan, NULL))
 			status = WL_COMPLETE;
 		break;
 	}
+out:
 	if (!rcven_quiesce(t.ras))
 		return WL_UNSAFE;
 	bool restored = rcven_leave_rank(&t, 0);
@@ -3909,7 +3989,14 @@ enum hswep_wl_status hswep_train_write_read(const struct hswep_rcven_config *cfg
 	if (!result)
 		return WL_ERROR;
 	*result = (struct hswep_tx_result){ 0 };
-	return tx_run(cfg, ch, 0, (struct tx_job) { .mode = TX_ALIGN, .result = result });
+	/* FFE50C4F selects mode 7 at speed index >= 9 for DDR4.
+	 * All rates accepted by hswep_tx_rate_supported() meet this threshold. */
+	unsigned int flags = HSWEP_TX_EARLY;
+	if (CONFIG(HASWELL_EP_EXPERIMENTAL_DDR4))
+		flags |= HSWEP_TX_EXTENDED;
+	return tx_run(cfg, ch, 0, (struct tx_job) {
+		.mode = TX_ALIGN, .flags = flags, .result = result,
+	});
 }
 
 enum hswep_wl_status hswep_measure_tx_eye(const struct hswep_rcven_config *cfg,
@@ -3956,7 +4043,7 @@ static bool rcven_train_ranks(struct rcven_training *t, const uint32_t mr[7],
 {
 	for (unsigned int r = 0; r < t->ranks; r++)
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
-			if ((t->mask & (1u << ch)) && !rcven_enter_mpr(t, ch, r, mr[3])) {
+			if ((t->mask & (1u << ch)) && !rcven_enter_mpr(t, ch, r, mr[3], 0xa5)) {
 				rcven_report_stage(t, "mpr-entry", ch, r);
 				return false;
 			}

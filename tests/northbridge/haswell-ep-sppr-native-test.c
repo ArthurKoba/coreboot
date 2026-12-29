@@ -37,10 +37,9 @@ bool iosav_mrs(volatile void *r, volatile void *c, unsigned int ch,
 	assert_int_equal(ch, 3);
 	assert_int_equal(target->rank, req.address.dimm_rank);
 	assert_int_equal(REG(global, IMC_INIT_STATE), REFRESH & ~IMC_REFRESH_ENABLE);
-	if (target->ecc)
-		assert_true(target->rcd && target->rcd->mirrored);
-	else
-		assert_null(target->rcd);
+	const struct dimm_attr_ddr4_st *dimm = &inventory.endpoint[1][4].dimm;
+	assert_int_equal(!!target->rcd, dimm->rcd.valid);
+	assert_int_equal(target->rank1_mirrored, dimm->rank1_mirrored);
 	assert_int_equal(REG(csr, IOSAV_CH_RANK),
 			 iosav_rank_bits(inventory.endpoint[1][4].geometry.rank_mask));
 	assert_true(count < ARRAY_SIZE(commands));
@@ -117,7 +116,7 @@ static void setup_dimm(uint8_t capability)
 	ep->geometry.rank_mask = 3;
 	ep->dimm = (struct dimm_attr_ddr4_st) {
 		.dram_type = SPD_MEMORY_TYPE_DDR4_SDRAM, .dimm_type = SPD_DDR4_DIMM_TYPE_RDIMM,
-		.rcd = { .valid = true, .mirrored = true }, .monolithic = true,
+		.rcd = { .valid = true }, .rank1_mirrored = true, .monolithic = true,
 		.symmetric_ranks = true, .ranks = 2, .row_bits = 16, .column_bits = 10,
 		.bank_group_bits = 2, .bank_address_bits = 2, .bus_width = 11, .ecc_extension = 1,
 	};
@@ -137,7 +136,7 @@ static void init(void)
 	session = (struct hswep_row_session) {
 		.training = { .global = global, .ras = ras, .channel_mask = 8,
 			.channel[3] = { .csr = csr, .aux = aux,
-				.ddrio = { .x4 = true, .ecc = true, .ranks = 2 } } },
+				.ddrio = { .device_width = 4, .ecc = true, .ranks = 2 } } },
 		.caps[3][1] = { .valid = 0x3ffff, .soft = 0x3ffff },
 		.mr0 = 0x315, .mr4 = 0x400800,
 	};
@@ -281,7 +280,7 @@ static void test_non_ecc_x8(void **state)
 	REG(csr, IOSAV_CH_RANK) = iosav_rank_bits(1);
 	req.address.dimm_rank = 0;
 	session.training.channel[3].ddrio.ecc = false;
-	session.training.channel[3].ddrio.x4 = false;
+	session.training.channel[3].ddrio.device_width = 8;
 	REG(global, IMC_MCMTR) = training_mode(false);
 	req.address.row = 0x4123;
 	req.device = 8;
@@ -308,6 +307,40 @@ static void test_non_ecc_x8(void **state)
 	check(false, ROW_CANDIDATE);
 	check(true, ROW_VERIFIED);
 	assert_int_equal(selections, 1);
+	req = saved;
+}
+
+static void test_dual_udimm(void **state)
+{
+	struct hswep_sppr_request saved = req;
+
+	init();
+	struct dimm_attr_ddr4_st *dimm = &inventory.endpoint[1][4].dimm;
+	dimm->dimm_type = SPD_DDR4_DIMM_TYPE_UDIMM;
+	dimm->rcd = (struct ddr4_rcd){ 0 };
+	dimm->sdram_width = 1;
+	session.training.channel[3].ddrio.device_width = 8;
+	req.address.dimm_rank = 1;
+	req.device = 7;
+	fail = 0xc000;
+	check(false, ROW_CANDIDATE);
+	assert_int_equal(result.before, 0x80);
+	check(true, ROW_VERIFIED);
+	assert_int_equal(selections, 1);
+
+	/* No x16 repair mapping is defined for this controller. */
+	dimm->sdram_width = 2;
+	dimm->bank_group_bits = 1;
+	dimm->bus_width = 3;
+	dimm->ecc_extension = false;
+	session.training.channel[3].ddrio.device_width = 16;
+	session.training.channel[3].ddrio.ecc = false;
+	REG(global, IMC_MCMTR) = training_mode(false);
+	req.device = 0;
+	req.address.bank_group = 0;
+	unsigned int before = launches;
+	check(false, ROW_INVALID);
+	assert_int_equal(launches, before);
 	req = saved;
 }
 
@@ -351,7 +384,7 @@ static void test_mpr_devices(void **state)
 	struct hswep_ppr_caps caps;
 
 	memset(errors, 0xff, sizeof(errors));
-	hswep_decode_mpr0(errors, 16, false, &caps);
+	hswep_decode_mpr0(errors, 16, 8, &caps);
 	assert_int_equal(caps.valid, 0);
 	/* Soft on D0, ambiguous D1, split D2 and hard-only D7.
 	 * Check-byte nibbles do not belong to an x64 rank.
@@ -359,14 +392,56 @@ static void test_mpr_devices(void **state)
 	errors[2] &= ~0x3001f;
 	errors[6] &= ~0xc;
 	errors[1] &= ~0xc020;
-	hswep_decode_mpr0(errors, 16, false, &caps);
+	hswep_decode_mpr0(errors, 16, 8, &caps);
 	assert_int_equal(caps.valid, 0x81);
 	assert_int_equal(caps.soft, 1);
 	assert_int_equal(caps.hard, 0x80);
-	hswep_decode_mpr0(errors, 18, true, &caps);
+	hswep_decode_mpr0(errors, 18, 4, &caps);
 	assert_int_equal(caps.valid, 0x3c033);
 	assert_int_equal(caps.soft, 0x30013);
 	assert_int_equal(caps.hard, 0xc020);
+	/* Four nibbles per device, with no partial check-byte device. */
+	memset(errors, 0xff, sizeof(errors));
+	errors[2] &= ~0x3f007;
+	errors[1] &= ~0x8;
+	hswep_decode_mpr0(errors, 16, 16, &caps);
+	assert_int_equal(caps.valid, 8);
+	assert_int_equal(caps.soft, 8);
+	assert_int_equal(caps.hard, 0);
+}
+
+static void test_rdimm_mpr_sides(void **state)
+{
+	uint32_t errors[16];
+	struct hswep_ppr_caps caps;
+	const uint32_t a = 0x300ff, b = 0x0ff00;
+
+	/* Unselected MPR3 happens to match a different capability. */
+	for (unsigned int i = 0; i < ARRAY_SIZE(errors); i++) {
+		uint32_t ba0 = i == 1 ? b : i == 3 ? a : a | b;
+		uint32_t ba3 = i == 2 ? a : i == 3 ? b : a | b;
+
+		errors[i] = hswep_mpr_side_errors(b, a, ba0, ba3);
+	}
+	hswep_decode_mpr0(errors, 18, 4, &caps);
+	assert_int_equal(caps.valid, 0x3ffff);
+	assert_int_equal(caps.hard, a);
+	assert_int_equal(caps.soft, b);
+	/* Both or neither side matched the training data. */
+	assert_int_equal(hswep_mpr_side_errors(0, 0, 0, 0), UINT32_MAX);
+	assert_int_equal(hswep_mpr_side_errors(a, a, 0, 0), UINT32_MAX);
+}
+
+static void test_ecc_rank_fields(void **state)
+{
+	struct hswep_rank_ecc first = hswep_rank_ecc(0x80010002, 0x3f3f083f, 0);
+	struct hswep_rank_ecc second = hswep_rank_ecc(0x80010002, 0x3f3f083f, 1);
+
+	assert_int_equal(first.counter, 2);
+	assert_int_equal(first.tag, 63);
+	assert_int_equal(second.counter, 0x8001);
+	assert_int_equal(second.tag, 8);
+	assert_int_equal(hswep_rank_ecc(0, 0x3f3f883f, 1).tag, 0x88);
 }
 
 static void test_mpr_bit_order(void **state)
@@ -384,6 +459,9 @@ int main(void)
 		cmocka_unit_test(test_non_ecc_x8),
 		cmocka_unit_test(test_mpr_bit_order),
 		cmocka_unit_test(test_mpr_devices),
+		cmocka_unit_test(test_rdimm_mpr_sides),
+		cmocka_unit_test(test_ecc_rank_fields),
+		cmocka_unit_test(test_dual_udimm),
 		cmocka_unit_test(test_scan),
 		cmocka_unit_test(test_soft),
 		cmocka_unit_test(test_comparator),

@@ -214,7 +214,7 @@ static void ddr4_rev10_rdimm_test(void **state)
 	assert_int_equal(d.max_speed_mts, 2133);
 	assert_int_equal(d.sdram_width, 0);
 	assert_true(d.ecc_extension);
-	assert_true(d.rcd.valid && d.rcd.mirrored);
+	assert_true(d.rcd.valid && d.rank1_mirrored);
 	assert_int_equal(d.rcd.ca_drive, 0x65);
 	assert_int_equal(d.rcd.clock_drive, 5);
 	assert_int_equal(spd_decode_ddr4_timings(&t, spd), SPD_STATUS_OK);
@@ -247,7 +247,14 @@ static void ddr4_rev10_rdimm_test(void **state)
 	set_base_crc(spd);
 	assert_int_equal(spd_decode_ddr4(&d, spd), SPD_STATUS_OK);
 	assert_false(d.rcd.valid);
-	assert_false(d.rcd.mirrored);
+	assert_true(d.rank1_mirrored); /* UDIMM byte 131 is 0x09. */
+	spd[131] = 0;
+	assert_int_equal(spd_decode_ddr4(&d, spd), SPD_STATUS_CRC_ERROR);
+	uint16_t crc = ddr_crc16(spd + 128, 126);
+	spd[254] = crc;
+	spd[255] = crc >> 8;
+	assert_int_equal(spd_decode_ddr4(&d, spd), SPD_STATUS_OK);
+	assert_false(d.rank1_mirrored);
 	assert_int_equal(d.rcd.ca_drive, 0);
 	assert_int_equal(d.rcd.clock_drive, 0);
 	spd[42] = 120;

@@ -9,11 +9,13 @@
 #include <drivers/uart/uart8250reg.h>
 #include <halt.h>
 #include <reset.h>
+#include <string.h>
 #include <southbridge/intel/common/pmutil.h>
 #include <southbridge/intel/wellsburg/pm.h>
 #include <northbridge/intel/haswell_ep/early_diag.h>
 #include <northbridge/intel/haswell_ep/raw_diag.h>
 #include <northbridge/intel/haswell_ep/romstage.h>
+#include <northbridge/intel/haswell_ep/training_debug.h>
 #if CONFIG(HASWELL_EP_SPPR_DRY_RUN)
 #include <northbridge/intel/haswell_ep/sppr_lab.h>
 #endif
@@ -41,6 +43,8 @@ static void help(void)
 {
 	printk(BIOS_INFO, "EARLY DIAG commands: help ping reset identity status next step continue exit trace "
 	       "trace-on trace-off udr mark-on mark-off\n");
+	if (!CONFIG(X99Z_V500_PAUSE_BEFORE_POSTCAR))
+		printk(BIOS_INFO, "Before step: !DRS:a<trace> or !DRS:x<training> starts monitor boot\n");
 	if (CONFIG(HASWELL_EP_CPU_RATIO))
 		printk(BIOS_INFO, "CPU: cpu | cpu stock | cpu turbo | cpu +1 (one boot)\n");
 	printk(BIOS_INFO, "CPU fan: fan | fan auto | fan full\n");
@@ -60,7 +64,7 @@ static void help(void)
 	printk(BIOS_INFO, "EARLY DIAG spd-cached CS: read-only cached SPD, channel and slot\n");
 	printk(BIOS_INFO, "EARLY DIAG memtest: 3 x 1 MiB, memtest-full: all DRAM at map-done\n");
 	printk(BIOS_INFO, "memory-pending: continue (boot) | step (manual training)\n");
-	printk(BIOS_INFO, "rows-ready: ecc-test (zero) | ecc-pattern | ecc-cpu | ecc-reverse | ecc-hold\n");
+	printk(BIOS_INFO, "rows-ready: ecc-test (zero) | ecc-pattern | ecc-cpu | ecc-reverse | ecc-hold | ecc-ranks\n");
 	printk(BIOS_INFO, "RAW commands: raw <Z|A|P|R|W> CRGBrrrr; raw-status\n");
 	printk(BIOS_INFO, "RAW capability mask=%x; Z is ZQCL, no row/bank address; queue before memory\n", HSWEP_RAW_DIAG_CAPS);
 	printk(BIOS_INFO, "step: memory, optional ECC, then CBMEM; continue/exit: finish and boot\n");
@@ -143,6 +147,40 @@ static bool step(struct early_menu *menu, bool single_step)
 	return true;
 }
 
+static bool restore_mark(struct early_menu *menu)
+{
+	if (menu->udr_saved && !set_mark(menu, menu->original_mark, false)) {
+		printk(BIOS_ERR, "EARLY DIAG cannot restore diagnostic mark\n");
+		return false;
+	}
+	menu->udr_saved = false;
+	return true;
+}
+
+static bool start_monitor(struct early_menu *menu)
+{
+	const char *plan = menu->input.data + sizeof(HSWEP_DIAG_PLAN_PREFIX) - 1;
+	const char *args = plan + 1;
+
+	if (hswep_early_diag_current() != HSWEP_DIAG_MEMORY) {
+		printk(BIOS_INFO, "EARLY DIAG plan requires memory-pending\n");
+		return false;
+	}
+	if (!restore_mark(menu))
+		return false;
+	if (*plan == 'x') {
+		if (training_debug_parse(args, strlen(args))) {
+			printk(BIOS_INFO, "DBG ARMED\n");
+			return true;
+		}
+	} else if (hswep_trace_plan_parse(args, strlen(args), menu->trace)) {
+		printk(BIOS_INFO, "TRACE ARMED %u\n", menu->trace->count);
+		return true;
+	}
+	printk(BIOS_INFO, "EARLY DIAG invalid plan\n");
+	return false;
+}
+
 static void continue_boot(struct early_menu *menu)
 {
 	while (step(menu, false))
@@ -151,11 +189,8 @@ static void continue_boot(struct early_menu *menu)
 		status(menu);
 		return;
 	}
-	if (menu->udr_saved && !set_mark(menu, menu->original_mark, false)) {
-		printk(BIOS_ERR, "EARLY DIAG cannot restore diagnostic mark; try continue again\n");
+	if (!restore_mark(menu))
 		return;
-	}
-	menu->udr_saved = false;
 	if (CONFIG(HASWELL_EP_CPU_RATIO) && menu->ratio != HSWEP_RATIO_DEFAULT) {
 		enum hswep_ratio_mode *request = cbmem_add(CBMEM_ID_HSWEP_RATIO,
 							     sizeof(*request));
@@ -366,13 +401,15 @@ static void dispatch(struct early_menu *menu, enum hswep_early_diag_command comm
 	case HSWEP_DIAG_ECC_PATTERN:
 	case HSWEP_DIAG_ECC_CPU:
 	case HSWEP_DIAG_ECC_REVERSE:
-	case HSWEP_DIAG_ECC_HOLD: {
+	case HSWEP_DIAG_ECC_HOLD:
+	case HSWEP_DIAG_ECC_RANKS: {
 		static const enum hswep_ecc_mode mode[] = {
 			[HSWEP_DIAG_ECC_TEST] = HSWEP_ECC_ZERO,
 			[HSWEP_DIAG_ECC_PATTERN] = HSWEP_ECC_PATTERN,
 			[HSWEP_DIAG_ECC_CPU] = HSWEP_ECC_CPU,
 			[HSWEP_DIAG_ECC_REVERSE] = HSWEP_ECC_REVERSE,
 			[HSWEP_DIAG_ECC_HOLD] = HSWEP_ECC_HOLD,
+			[HSWEP_DIAG_ECC_RANKS] = HSWEP_ECC_RANKS,
 		};
 		menu->attempted = hswep_early_diag_current();
 		hswep_early_diag_ecc_test(mode[command]);
@@ -467,12 +504,12 @@ static void poll_power_button(void)
 	poweroff();
 }
 
-void mainboard_early_diag(struct hswep_trace_plan *trace)
+void mainboard_early_diag(struct hswep_trace_plan *trace, uintptr_t base)
 {
 	struct early_menu menu = {
 		.trace = trace,
 		.ratio = HSWEP_RATIO_DEFAULT,
-		.base = uart_platform_base(CONFIG_UART_FOR_CONSOLE),
+		.base = base,
 	};
 
 	const bool pm_ready = wellsburg_pm_timer_ready();
@@ -480,21 +517,14 @@ void mainboard_early_diag(struct hswep_trace_plan *trace)
 	/* Discard the press that powered on the board, before any training. */
 	if (pm_ready)
 		outw(PWRBTN_STS, WELLSBURG_PMBASE + PM1_STS);
-	if (!menu.base)
-		die("EARLY DIAG console unavailable");
 	if (CONFIG(X99Z_V500_PAUSE_BEFORE_POSTCAR))
 		while (step(&menu, false))
 			;
 	help();
 	status(&menu);
-	/* Direct entry skips the timed UART listener. Drop reset noise and
-	 * acknowledge sticky line errors before advertising the first prompt.
-	 * Preserve queued input following an explicit menu request.
-	 */
-	if (CONFIG(X99Z_V500_EARLY_DIAG_BOOT_TO_MENU)) {
-		outb(UART8250_FCR_FIFO_EN | UART8250_FCR_CLEAR_RCVR, menu.base + UART8250_FCR);
-		(void)inb(menu.base + UART8250_LSR);
-	}
+	/* Drain reset noise and sticky receive errors before the first prompt. */
+	outb(UART8250_FCR_FIFO_EN | UART8250_FCR_CLEAR_RCVR, menu.base + UART8250_FCR);
+	(void)inb(menu.base + UART8250_LSR);
 	printk(BIOS_INFO, "EARLY-DIAG>\n");
 
 	for (;;) {
@@ -510,7 +540,12 @@ void mainboard_early_diag(struct hswep_trace_plan *trace)
 			menu.input.invalid = true;
 		} else if (us & UART8250_LSR_DR) {
 			if (hswep_early_diag_line_byte(&menu.input, inb(menu.base), &command)) {
-				dispatch(&menu, command);
+				if (command == HSWEP_DIAG_TRAINING_PLAN) {
+					if (start_monitor(&menu))
+						return;
+				} else {
+					dispatch(&menu, command);
+				}
 				printk(BIOS_INFO, "EARLY-DIAG>\n");
 			}
 		} else {

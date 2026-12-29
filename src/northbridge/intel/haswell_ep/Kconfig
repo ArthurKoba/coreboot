@@ -33,6 +33,18 @@ config ECAM_MMCONF_BASE_ADDRESS
 config ECAM_MMCONF_BUS_NUMBER
 	default 256
 
+config HASWELL_EP_EXPERIMENTAL_DDR4
+	bool "Enable experimental DDR4 module profiles and timings"
+	default n
+	help
+	  Allow one or two ranks of x8 ECC and x16 non-ECC UDIMMs, and
+	  dual-rank x8 non-ECC UDIMMs. Also enable density-based refresh
+	  spacing for dual-rank DIMMs and the reference DDR4-2133 exit
+	  mode, including on RDIMMs. Use IOSAV mode 7 for write/read
+	  alignment and omit the negative trial cycle on RDIMMs.
+	  These changes have only been tested with simulated registers.
+	  Leave off for normal use.
+
 config HASWELL_EP_DDR4_UDIMM_OC
 	bool "Allow DDR4-2400/2666 on unlocked Haswell-EP with 1R x8 UDIMMs"
 	default n
@@ -70,7 +82,7 @@ config HASWELL_EP_SPPR_NATIVE
 	default n
 	help
 	  Add an explicit row-mode stop after training in CAR. Tests overwrite
-	  DRAM on supported x4 ECC RDIMMs and x8 non-ECC UDIMMs.
+	  DRAM on supported x4 ECC RDIMMs and x8 UDIMMs with 14-16 row bits.
 	  Soft PPR requires a reproducible single-device failure and
 	  a matching MPR capability. No hard PPR or SPD programming.
 

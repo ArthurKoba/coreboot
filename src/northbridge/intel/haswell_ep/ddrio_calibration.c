@@ -332,7 +332,9 @@ static bool rx_save(struct rx_bank *bank, const struct hswep_ddrio_feedback_conf
 {
 	bank->d = d;
 	bank->count = ddrio_lanes(d);
-	bank->ranks = d->rcd ? 2 : 1;
+	if (!d->ranks || d->ranks > ARRAY_SIZE(bank->lane[0].trim[0]))
+		return false;
+	bank->ranks = d->ranks;
 	for (unsigned int l = 0; l < bank->count; l++) {
 		struct rx_lane *p = &bank->lane[l];
 		volatile uint8_t *b = ddrio_byte(d, l);

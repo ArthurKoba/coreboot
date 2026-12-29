@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 #include <northbridge/intel/haswell_ep/early_diag.h>
+#include <northbridge/intel/haswell_ep/memory_map.h>
 #include <northbridge/intel/haswell_ep/raw_diag.h>
 #include <device/dram/ddr4.h>
 #include <tests/test.h>
@@ -50,6 +51,8 @@ static void test_commands(void **state)
 	assert_int_equal(command, HSWEP_DIAG_ECC_REVERSE);
 	assert_int_equal(feed(&line, "ecc-hold\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_ECC_HOLD);
+	assert_int_equal(feed(&line, "ecc-ranks\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_ECC_RANKS);
 	assert_int_equal(feed(&line, "ecc-test 1\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_INVALID);
 	assert_int_equal(feed(&line, "row-mode\n", &command), 1);
@@ -129,6 +132,21 @@ static void test_invalid_commands(void **state)
 	assert_int_equal(command, HSWEP_DIAG_MARK_ON);
 }
 
+static void test_ecc_population(void **state)
+{
+	struct hswep_memory_map map = { .rank_mask = { [3] = 3 } };
+
+	assert_false(hswep_ecc_test_supported(&map, HSWEP_ECC_CPU));
+	assert_false(hswep_ecc_test_supported(&map, HSWEP_ECC_RANKS));
+	map.ecc = true;
+	assert_true(hswep_ecc_test_supported(&map, HSWEP_ECC_RANKS));
+	map.rank_mask[1] = 1;
+	assert_false(hswep_ecc_test_supported(&map, HSWEP_ECC_RANKS));
+	map.rank_mask[3] = 0;
+	assert_true(hswep_ecc_test_supported(&map, HSWEP_ECC_ZERO));
+	assert_false(hswep_ecc_test_supported(&map, HSWEP_ECC_RANKS));
+}
+
 static void test_required_stages(void **state)
 {
 	(void)state;
@@ -185,14 +203,21 @@ static void test_udr_mask(void **state)
 	}
 }
 
-static void test_entry_token(void **state)
+static void test_training_frame(void **state)
 {
-	(void)state;
-	assert_true(hswep_early_diag_entry_suffix("iag", 3));
-	assert_true(hswep_early_diag_entry_suffix("iag\r", 4));
-	assert_false(hswep_early_diag_entry_suffix("ia", 2));
-	assert_false(hswep_early_diag_entry_suffix("iagx", 4));
-	assert_false(hswep_early_diag_entry_suffix("IAG", 3));
+	struct hswep_early_diag_line line = { 0 };
+	enum hswep_early_diag_command command;
+
+	assert_int_equal(feed(&line, "!DRS:x0100697a\r\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_TRAINING_PLAN);
+	assert_int_equal(feed(&line, "!DRS:a31234142e804\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_TRAINING_PLAN);
+	assert_int_equal(feed(&line, "!DRS:x0100697a\x1b\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+	for (unsigned int i = 0; i < sizeof(line.data); i++)
+		assert_false(hswep_early_diag_line_byte(&line, 'x', &command));
+	assert_int_equal(feed(&line, "continue\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
 }
 
 static void test_cached_spd_uses_one_channel_and_slot(void **state)
@@ -233,46 +258,6 @@ static void test_sppr_preview_syntax(void **state)
 	assert_int_equal(command, HSWEP_DIAG_INVALID);
 	assert_int_equal(feed(&line, "sppr-run 300030150af\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_INVALID);
-}
-
-static void test_uart_rx_summary(void **state)
-{
-	(void)state;
-	struct hswep_early_diag_rx_info rx = { 0 };
-
-	hswep_early_diag_rx_sample(&rx, 0x60); /* TX idle, no receive. */
-	hswep_early_diag_rx_sample(&rx, 0xff); /* No UART. */
-	assert_int_equal(rx.bytes, 0);
-	assert_int_equal(rx.lsr_errors, 0);
-
-	hswep_early_diag_rx_sample(&rx, 0x61); /* Ordinary receive. */
-	hswep_early_diag_rx_sample(&rx, 0x0d); /* Framing/parity and a discarded byte. */
-	hswep_early_diag_rx_sample(&rx, 0x12); /* Break/overrun without a byte. */
-	assert_int_equal(rx.bytes, 2);
-	assert_int_equal(rx.lsr_errors, 0x1e);
-
-	hswep_early_diag_rx_prefix(&rx, 3);
-	hswep_early_diag_rx_prefix(&rx, 1);
-	assert_int_equal(rx.prefix_max, 3);
-	hswep_early_diag_rx_prefix(&rx, 6);
-	assert_int_equal(rx.prefix_max, 5);
-
-	rx.bytes = UINT16_MAX;
-	hswep_early_diag_rx_sample(&rx, 0x01);
-	assert_int_equal(rx.bytes, UINT16_MAX);
-}
-
-static void test_uart_rx_result_names(void **state)
-{
-	(void)state;
-	assert_string_equal(hswep_early_diag_rx_end_name(HSWEP_DIAG_RX_TIMEOUT), "timeout");
-	assert_string_equal(hswep_early_diag_rx_end_name(HSWEP_DIAG_RX_ACCEPTED), "accepted");
-	assert_string_equal(hswep_early_diag_rx_end_name(HSWEP_DIAG_RX_OTHER_REQUEST),
-			    "other-request");
-	assert_string_equal(hswep_early_diag_rx_end_name(HSWEP_DIAG_RX_UART_UNAVAILABLE),
-			    "uart-unavailable");
-	assert_string_equal(hswep_early_diag_rx_end_name(HSWEP_DIAG_RX_TIMER_UNAVAILABLE),
-			    "timer-unavailable");
 }
 
 static void test_raw_request(void **state)
@@ -316,16 +301,15 @@ static void test_raw_command_line(void **state)
 int main(void)
 {
 	const struct CMUnitTest tests[] = {
-		cmocka_unit_test(test_entry_token),
+		cmocka_unit_test(test_training_frame),
 		cmocka_unit_test(test_raw_request),
 		cmocka_unit_test(test_raw_command_line),
 		cmocka_unit_test(test_cached_spd_uses_one_channel_and_slot),
 		cmocka_unit_test(test_sppr_preview_syntax),
 		cmocka_unit_test(test_sppr_window_before_normal),
-		cmocka_unit_test(test_uart_rx_summary),
-		cmocka_unit_test(test_uart_rx_result_names),
 		cmocka_unit_test(test_commands),
 		cmocka_unit_test(test_invalid_commands),
+		cmocka_unit_test(test_ecc_population),
 		cmocka_unit_test(test_required_stages),
 		cmocka_unit_test(test_handoff_requires_all_stages),
 		cmocka_unit_test(test_failure_latches),
