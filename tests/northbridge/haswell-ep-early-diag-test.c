@@ -57,10 +57,52 @@ static void test_commands(void **state)
 	assert_int_equal(command, HSWEP_DIAG_INVALID);
 	assert_int_equal(feed(&line, "row-mode\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_ROW_MODE);
+	assert_int_equal(feed(&line, "row-mode 1\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_ISOLATE);
+	assert_int_equal(feed(&line, "dqs 31\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_DQS);
+	assert_int_equal(feed(&line, "dqs 32\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
 	assert_int_equal(feed(&line, "row-test 30121c123\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_ROW_TEST);
 	assert_int_equal(feed(&line, "row-scan 300007fc0\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_ROW_SCAN);
+	assert_int_equal(feed(&line, "dq-trace 30100000008\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_DQ_TRACE);
+	uint32_t target;
+	assert_true(hswep_dq_parse("dq-loop 30100101", &target));
+	assert_int_equal(target, 0x30100101);
+	assert_false(hswep_dq_parse("dq-loop 31100101", &target));
+	assert_false(hswep_dq_parse("dq-loop 30200101", &target));
+	assert_false(hswep_dq_parse("dq-loop 30140000", &target));
+	assert_false(hswep_dq_parse("dq-loop 30100000", &target));
+	assert_false(hswep_dq_parse("dq-loop 3010000g", &target));
+	assert_int_equal(feed(&line, "dq-loop 3013ffff\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_DQ_LOOP);
+	struct hswep_dq_request req;
+
+	assert_true(hswep_dq_parse_set("dq-set 3 00100 20000 1000 050", &req));
+	assert_int_equal(req.channel, 3);
+	assert_int_equal(req.masks[0], 0x100);
+	assert_int_equal(req.masks[1], 0x20000);
+	assert_int_equal(req.hz, 1000);
+	assert_int_equal(req.duty, 50);
+	assert_true(hswep_dq_parse_set("dq-set 1 000ff 00000 0000 100", &req));
+	assert_false(hswep_dq_parse_set("dq-set 2 00001 00000 0000 100", &req));
+	assert_false(hswep_dq_parse_set("dq-set 3 00000 00000 0000 100", &req));
+	assert_false(hswep_dq_parse_set("dq-set 3 00001 40000 0000 100", &req));
+	assert_false(hswep_dq_parse_set("dq-set 3 0000x 00001 0000 100", &req));
+	assert_true(hswep_dq_parse_set("dq-set 3 00001 00000 9999 050", &req));
+	assert_int_equal(req.hz, 9999);
+	assert_false(hswep_dq_parse_set("dq-set 3 00001 00000 10000 050", &req));
+	assert_false(hswep_dq_parse_set("dq-set 3 00001 00000 0000 050", &req));
+	assert_false(hswep_dq_parse_set("dq-set 3 00001 00000 0001 009", &req));
+	assert_int_equal(feed(&line, "dq-stop\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_DQ_STOP);
+	assert_int_equal(feed(&line, "sppr-a5 30100000008\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_SPPR_A5);
+	assert_int_equal(feed(&line, "sppr-a5 301000000\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
 	assert_int_equal(feed(&line, "sppr 30121c12311\n", &command), 1);
 	assert_int_equal(command, HSWEP_DIAG_SOFT_PPR);
 	assert_int_equal(feed(&line, "sppr 30121c123\n", &command), 1);
@@ -220,6 +262,22 @@ static void test_training_frame(void **state)
 	assert_int_equal(command, HSWEP_DIAG_INVALID);
 }
 
+static void test_spd_frame(void **state)
+{
+	struct hswep_early_diag_line line = { 0 };
+	enum hswep_early_diag_command command;
+
+	assert_int_equal(feed(&line, "spd ", &command), 0);
+	for (unsigned int i = 0; i < 2 * (7 + 64 + 2); i++)
+		assert_false(hswep_early_diag_line_byte(&line, 'a', &command));
+	assert_int_equal(feed(&line, "\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_SPD_FRAME);
+	assert_int_equal(feed(&line, "spd\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+	assert_int_equal(feed(&line, "spd 01\x1b\n", &command), 1);
+	assert_int_equal(command, HSWEP_DIAG_INVALID);
+}
+
 static void test_cached_spd_uses_one_channel_and_slot(void **state)
 {
 	(void)state;
@@ -304,6 +362,7 @@ int main(void)
 		cmocka_unit_test(test_training_frame),
 		cmocka_unit_test(test_raw_request),
 		cmocka_unit_test(test_raw_command_line),
+		cmocka_unit_test(test_spd_frame),
 		cmocka_unit_test(test_cached_spd_uses_one_channel_and_slot),
 		cmocka_unit_test(test_sppr_preview_syntax),
 		cmocka_unit_test(test_sppr_window_before_normal),

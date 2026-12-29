@@ -56,7 +56,10 @@ struct sample {
 		unsigned int attempts, low, below_threshold, mpr;
 		struct hswep_mpr_result read;
 		struct hswep_wl_result wl;
-		bool aligned;
+		bool aligned, swept, read_done, wl_done;
+		unsigned int missing_window, silent;
+		enum mpr_status read_status;
+		enum hswep_wl_status wl_status;
 	} rank[2];
 };
 struct debug_plan {
@@ -236,14 +239,63 @@ void training_debug_mpr(unsigned int ch, unsigned int rank, bool direct, bool sa
 }
 
 void training_debug_wl(unsigned int ch, unsigned int rank,
-	const struct hswep_wl_result *result)
+	const struct hswep_wl_result *result, enum hswep_wl_status status)
 {
 	plan.sample[ch].rank[rank].wl = *result;
+	plan.sample[ch].rank[rank].wl_done = true;
+	plan.sample[ch].rank[rank].wl_status = status;
 }
 void training_debug_center(unsigned int ch, unsigned int rank,
-	const struct hswep_mpr_result *result)
+	const struct hswep_mpr_result *result, enum mpr_status status)
 {
 	plan.sample[ch].rank[rank].read = *result;
+	plan.sample[ch].rank[rank].read_done = true;
+	plan.sample[ch].rank[rank].read_status = status;
+}
+
+/* Replay the completed sweep from CAR. UART clients may connect long after
+ * the verbose byte measurements have scrolled out of the controller ring. */
+void training_debug_rcven(unsigned int ch, unsigned int rank, bool aligned,
+			  const uint16_t width[][2], const uint16_t peak[][2], unsigned int lanes)
+{
+	typeof(plan.sample[0].rank[0]) *r = &plan.sample[ch].rank[rank];
+
+	r->swept = true;
+	r->aligned = aligned;
+	r->missing_window = 0;
+	r->silent = 0;
+	for (unsigned int lane = 0; lane < lanes; lane++) {
+		for (unsigned int n = 0; n < 2; n++) {
+			unsigned int bit = 1u << (2 * lane + n);
+
+			if (!width[lane][n])
+				r->missing_window |= bit;
+			if (!peak[lane][n])
+				r->silent |= bit;
+		}
+	}
+}
+
+void training_debug_summary(void)
+{
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+		const struct sample *s = &plan.sample[ch];
+
+		for (unsigned int rank = 0; rank < 2; rank++) {
+			const typeof(s->rank[0]) *r = &s->rank[rank];
+
+			if (!r->swept)
+				continue;
+			printk(BIOS_INFO, "IMC CH%u rank%u RCVEN aligned=%u errors=%05x silent=%05x\n",
+			       ch, rank, r->aligned, r->missing_window, r->silent);
+			if (r->read_done)
+				printk(BIOS_INFO, "IMC CH%u rank%u MPR valid=%05x errors=%05x min=%u status=%u\n",
+				       ch, rank, r->read.valid, r->read.errors, r->read.min_width, r->read_status);
+			if (r->wl_done)
+				printk(BIOS_INFO, "IMC CH%u rank%u WL valid=%05x min=%u status=%u\n",
+				       ch, rank, r->wl.valid, r->wl.min_width, r->wl_status);
+		}
+	}
 }
 
 void training_debug_report(void)
@@ -276,8 +328,9 @@ void training_debug_report(void)
 static struct {
 	struct hswep_rcven_config cfg;
 	struct ddr4_rcd rcd[HSWEP_CHANNELS];
-	uint32_t mr[7];
+	uint32_t mr[HSWEP_CHANNELS][7];
 	uint8_t aligned[HSWEP_CHANNELS];
+	unsigned int probe_mask;
 	unsigned int tag, ch, rank, expected;
 	enum mpr_status result;
 	struct mpr_measurement scan;
@@ -292,12 +345,14 @@ bool training_debug_armed(void)
 void training_debug_release(void)
 {
 	memset(eye.aligned, 0, sizeof(eye.aligned));
+	eye.probe_mask = 0;
 }
 
-void training_debug_bind(const struct hswep_rcven_config *cfg, const uint32_t mr[7],
+void training_debug_bind(const struct hswep_rcven_config *cfg, const uint32_t mr[HSWEP_CHANNELS][7],
 	const uint8_t aligned[HSWEP_CHANNELS])
 {
 	eye.cfg = *cfg;
+	eye.probe_mask = cfg->channel_mask;
 	memcpy(eye.mr, mr, sizeof(eye.mr));
 	memcpy(eye.aligned, aligned, sizeof(eye.aligned));
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
@@ -307,6 +362,35 @@ void training_debug_bind(const struct hswep_rcven_config *cfg, const uint32_t mr
 			d->rcd = &eye.rcd[ch];
 		}
 	}
+}
+
+unsigned int training_debug_probe_mask(void)
+{
+	return eye.probe_mask;
+}
+
+void training_debug_probe(unsigned int ch, unsigned int rank)
+{
+	struct hswep_dqs_sweep sweep;
+	if (ch >= HSWEP_CHANNELS || !(eye.probe_mask & (1u << ch))) {
+		printk(BIOS_INFO, "DQS unavailable\n");
+		return;
+	}
+	enum mpr_status status = hswep_measure_dqs(&eye.cfg, ch, rank, eye.mr[ch], &sweep);
+	if (status == MPR_UNSAFE)
+		training_debug_release();
+	if (status != MPR_COMPLETE && status != MPR_MISSED) {
+		printk(BIOS_ERR, "DQS failed status=%u\n", status);
+		return;
+	}
+	const struct hswep_ddrio_feedback_config *d = &eye.cfg.channel[ch].ddrio;
+	printk(BIOS_INFO, "DQS ch=%u rank=%u x=%u peak=", ch, rank, d->device_width);
+	for (unsigned int i = 0; i < ddrio_lanes(d); i++)
+		printk(BIOS_INFO, "%03x%03x", sweep.peak[i][0], sweep.peak[i][1]);
+	printk(BIOS_INFO, " window=");
+	for (unsigned int i = 0; i < ddrio_lanes(d); i++)
+		printk(BIOS_INFO, "%02x%02x", sweep.width[i][0], sweep.width[i][1]);
+	printk(BIOS_INFO, "\n");
 }
 
 /* e + tag(4), channel, rank, expected byte(2), CRC16(4). The DIMM
@@ -326,7 +410,7 @@ bool training_debug_eye(const char *args, unsigned int length)
 	eye.rank = rank;
 	eye.expected = request & 0xff;
 	eye.scan.samples = 0;
-	eye.result = hswep_mpr_measure(&eye.cfg, ch, rank, eye.mr[3], eye.expected, &eye.scan);
+	eye.result = hswep_mpr_measure(&eye.cfg, ch, rank, eye.mr[ch][3], eye.expected, &eye.scan);
 	printk(BIOS_INFO, "EYE %04x DONE %u %u\n", tag, eye.result, eye.scan.samples);
 	return eye.result != MPR_UNSAFE;
 
@@ -370,7 +454,7 @@ bool training_debug_level(const char *args, unsigned int length)
 	level.ch = ch;
 	level.rank = rank;
 	level.enable = request & 1;
-	level.status = hswep_measure_write_level(&eye.cfg, ch, rank, eye.mr, level.enable,
+	level.status = hswep_measure_write_level(&eye.cfg, ch, rank, eye.mr[ch], level.enable,
 						&level.scan);
 	printk(BIOS_INFO, "WL %04x DONE %u %u\n", tag, level.status, level.scan.samples);
 	return level.status != WL_UNSAFE;
@@ -438,7 +522,7 @@ bool training_debug_tx(const char *args, unsigned int length)
 	}
 	if (centering) {
 		/* Cache the JEDEC command word at measurement time for the report. */
-		tx.mr6_init = eye.mr[6];
+		tx.mr6_init = eye.mr[ch][6];
 		tx.status = hswep_measure_tx_eye(&eye.cfg, ch, rank, tx.flags, &tx.eye);
 		printk(BIOS_INFO, "TX %04x DONE %u %u\n", tag, tx.status, tx.eye.samples);
 		return tx.status != WL_UNSAFE;

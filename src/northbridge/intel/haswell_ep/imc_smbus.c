@@ -35,6 +35,13 @@ static bool spd_preconditions(const struct hswep_smbus_io *io, uint32_t *period)
 		(*period & 0xffff) && !(*period & 1);
 }
 
+bool hswep_spd_accessible(const struct hswep_smbus_io *io)
+{
+	uint32_t period;
+
+	return spd_preconditions(io, &period);
+}
+
 static bool spd_segment_idle(const struct hswep_smbus_io *io, unsigned int segment,
 			     struct hswep_smbus_segment *seg)
 {

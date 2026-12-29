@@ -10,9 +10,16 @@ struct hswep_ecc_snapshot {
 };
 
 void hswep_diag_ecc_snapshot(struct hswep_ecc_snapshot *snapshot);
+struct hswep_ecc_delta {
+	unsigned int count;
+	bool changed, unavailable, overflow, prior_overflow;
+};
+
+struct hswep_ecc_delta hswep_diag_ecc_delta(const struct hswep_ecc_snapshot *before,
+					    const struct hswep_ecc_snapshot *after, bool report);
 bool hswep_diag_ecc_result(const struct hswep_ecc_snapshot *before);
 
-bool hswep_diag_save_rows(const struct hswep_rcven_config *training, const uint32_t mr[7]);
+bool hswep_diag_save_rows(const struct hswep_rcven_config *training, const uint32_t mrs[HSWEP_CHANNELS][7]);
 const struct hswep_spd_endpoint *hswep_diag_slot(unsigned int ch, unsigned int slot,
 						unsigned int *segment, unsigned int *address);
 

@@ -140,6 +140,71 @@ bool hswep_apply_wtr_floors(const struct hswep_ddr_limit *limit, struct ddr4_cyc
 	return true;
 }
 
+/* Channel, slot zero, rank and five hex digits of device mask. */
+bool hswep_dq_parse(const char *text, uint32_t *target)
+{
+	uint32_t value = 0;
+
+	if (!text || !target || strncmp(text, "dq-loop ", 8) || strlen(text) != 16)
+		return false;
+	for (unsigned int i = 8; i < 16; i++) {
+		int digit = raw_hex(text[i]);
+
+		if (digit < 0)
+			return false;
+		value = (value << 4) | digit;
+	}
+	if ((value & ~0x3013ffffu) || !(value & 0x3ffff))
+		return false;
+	*target = value;
+	return true;
+}
+
+static int decimal_field(const char *s, unsigned int length)
+{
+	int n = 0;
+
+	for (unsigned int i = 0; i < length; i++) {
+		if (s[i] < '0' || s[i] > '9')
+			return -1;
+		n = n * 10 + s[i] - '0';
+	}
+	return n;
+}
+
+/* dq-set C MMMMM MMMMM HHHH DDD. A zero mask disables that rank.
+ * HHHH is burst frequency in Hz, DDD is active duty in percent. */
+bool hswep_dq_parse_set(const char *text, struct hswep_dq_request *request)
+{
+	if (!text || !request || strlen(text) != 29 || strncmp(text, "dq-set ", 7) ||
+	    text[20] != ' ' || text[25] != ' ' ||
+	    (text[7] != '1' && text[7] != '3') || text[8] != ' ' || text[14] != ' ')
+		return false;
+	int hz = decimal_field(text + 21, 4);
+	int duty = decimal_field(text + 26, 3);
+
+	if (hz < 0 || (!hz ? duty != 100 : (duty < 10 || duty > 90)))
+		return false;
+	request->channel = text[7] - '0';
+	request->hz = hz;
+	request->duty = duty;
+	for (unsigned int rank = 0; rank < 2; rank++) {
+		uint32_t mask = 0;
+
+		for (unsigned int i = 0; i < 5; i++) {
+			int digit = raw_hex(text[9 + 6 * rank + i]);
+
+			if (digit < 0)
+				return false;
+			mask = (mask << 4) | digit;
+		}
+		if (mask > 0x3ffff)
+			return false;
+		request->masks[rank] = mask;
+	}
+	return request->masks[0] || request->masks[1];
+}
+
 static enum hswep_early_diag_command parse_command(const char *text)
 {
 	static const struct {
@@ -167,6 +232,10 @@ static enum hswep_early_diag_command parse_command(const char *text)
 		{ "ecc-hold", HSWEP_DIAG_ECC_HOLD },
 		{ "ecc-ranks", HSWEP_DIAG_ECC_RANKS },
 		{ "row-mode", HSWEP_DIAG_ROW_MODE },
+		{ "row-mode 1", HSWEP_DIAG_ISOLATE },
+		{ "row-mode 3", HSWEP_DIAG_ISOLATE },
+		{ "dq-stop", HSWEP_DIAG_DQ_STOP },
+		{ "dq-keep", HSWEP_DIAG_DQ_KEEP },
 		{ "raw-status", HSWEP_DIAG_RAW_STATUS },
 		{ "step", HSWEP_DIAG_STEP },
 		{ "next", HSWEP_DIAG_STEP },
@@ -186,6 +255,13 @@ static enum hswep_early_diag_command parse_command(const char *text)
 		{ "ddr-trace-off", HSWEP_DIAG_DDR_TRACE_OFF },
 	};
 	const size_t prefix = sizeof(HSWEP_DIAG_PLAN_PREFIX) - 1;
+	if (!strncmp(text, HSWEP_DIAG_SPD_PREFIX, sizeof(HSWEP_DIAG_SPD_PREFIX) - 1))
+		return HSWEP_DIAG_SPD_FRAME;
+	if (!strncmp(text, "dqs ", 4) && strlen(text) == 6 &&
+	    (text[4] == '1' || text[4] == '3') && (text[5] == '0' || text[5] == '1'))
+		return HSWEP_DIAG_DQS;
+	if (!strncmp(text, "mt-", 3))
+		return HSWEP_DIAG_MT;
 	if (!strncmp(text, HSWEP_DIAG_PLAN_PREFIX, prefix) &&
 	    (text[prefix] == 'x' || text[prefix] == 'a'))
 		return HSWEP_DIAG_TRAINING_PLAN;
@@ -196,6 +272,15 @@ static enum hswep_early_diag_command parse_command(const char *text)
 		return HSWEP_DIAG_ROW_SCAN;
 	if (!strncmp(text, "row-test ", 9) && strlen(text) == 18)
 		return HSWEP_DIAG_ROW_TEST;
+	uint32_t target;
+	if (!strncmp(text, "dq-set ", 7))
+		return HSWEP_DIAG_DQ_SET;
+	if (hswep_dq_parse(text, &target))
+		return HSWEP_DIAG_DQ_LOOP;
+	if (!strncmp(text, "dq-trace ", 9) && strlen(text) == 20)
+		return HSWEP_DIAG_DQ_TRACE;
+	if (!strncmp(text, "sppr-a5 ", 8) && strlen(text) == 19)
+		return HSWEP_DIAG_SPPR_A5;
 	if (!strncmp(text, "sppr ", 5) && strlen(text) == 16)
 		return HSWEP_DIAG_SOFT_PPR;
 	if (!strncmp(text, "raw ", 4))

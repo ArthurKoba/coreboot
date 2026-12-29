@@ -675,6 +675,8 @@ struct hswep_trace_plan *mainboard_trace_prepare(void)
 	const uintptr_t base = uart_platform_base(CONFIG_UART_FOR_CONSOLE);
 
 	if (!base || inb(base + UART8250_LSR) == 0xff) {
+		if (CONFIG(X99Z_V500_MEMORY_SERVICE))
+			die("Memory service requires a serial console\n");
 		printk(BIOS_INFO, "EARLY DIAG bench profile: no console, normal boot\n");
 		return NULL;
 	}

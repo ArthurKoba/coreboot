@@ -33,17 +33,27 @@ void hswep_diag_ecc_snapshot(struct hswep_ecc_snapshot *snapshot)
 
 bool hswep_diag_ecc_result(const struct hswep_ecc_snapshot *before)
 {
-	const struct hswep_memory_map *map = hswep_current_map();
 	struct hswep_ecc_snapshot after;
-	bool clean = true;
 
 	hswep_diag_ecc_snapshot(&after);
+	struct hswep_ecc_delta delta = hswep_diag_ecc_delta(before, &after, true);
+
+	return !delta.changed && !delta.prior_overflow;
+}
+
+struct hswep_ecc_delta hswep_diag_ecc_delta(const struct hswep_ecc_snapshot *before,
+					    const struct hswep_ecc_snapshot *after, bool report)
+{
+	const struct hswep_memory_map *map = hswep_current_map();
+	struct hswep_ecc_delta delta = { 0 };
+
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
 		if (!map->ecc || !map->rank_mask[ch])
 			continue;
-		if (before->tags[ch] == UINT32_MAX || after.tags[ch] == UINT32_MAX) {
-			printk(BIOS_ERR, "ECC CH%u rank counters unavailable\n", ch);
-			clean = false;
+		if (before->tags[ch] == UINT32_MAX || after->tags[ch] == UINT32_MAX) {
+			if (report)
+				printk(BIOS_ERR, "ECC CH%u rank counters unavailable\n", ch);
+			delta.unavailable = delta.changed = true;
 			continue;
 		}
 		for (unsigned int r = 0; r < 2; r++) {
@@ -51,18 +61,28 @@ bool hswep_diag_ecc_result(const struct hswep_ecc_snapshot *before)
 				continue;
 			struct hswep_rank_ecc a = hswep_rank_ecc(before->counts[ch],
 								before->tags[ch], r);
-			struct hswep_rank_ecc b = hswep_rank_ecc(after.counts[ch],
-								after.tags[ch], r);
+			struct hswep_rank_ecc b = hswep_rank_ecc(after->counts[ch],
+								after->tags[ch], r);
 
+			/* A warm reset can leave the overflow bit and device tag set. */
+			if (a.counter & BIT(15))
+				delta.prior_overflow = true;
+			if (a.counter != b.counter || a.tag != b.tag)
+				delta.changed = true;
+			if (b.counter < a.counter ||
+			    (a.counter != b.counter && (b.counter & BIT(15))))
+				delta.overflow = true;
+			else
+				delta.count += b.counter - a.counter;
+			if (!report)
+				continue;
 			printk(BIOS_INFO, "ECC CH%u R%u count=%u->%u overflow=%u->%u "
 			       "device=%u->%u en=%u->%u\n", ch, r, a.counter & 0x7fff,
 			       b.counter & 0x7fff, a.counter >> 15, b.counter >> 15,
 			       a.tag & 63, b.tag & 63, a.tag >> 7, b.tag >> 7);
-			if (a.counter != b.counter || a.tag != b.tag || (b.counter & BIT(15)))
-				clean = false;
 		}
 	}
-	return clean;
+	return delta;
 }
 
 bool hswep_test_ecc_scrub(enum hswep_ecc_mode mode)

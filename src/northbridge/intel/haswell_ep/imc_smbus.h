@@ -68,6 +68,9 @@ enum hswep_smbus_result hswep_spd_program(const struct hswep_smbus_io *io,
 	unsigned int seg, unsigned int sa, const uint8_t *original, const uint8_t *image,
 	unsigned int size, void (*delay_us)(unsigned int));
 bool hswep_spd_io(struct hswep_smbus_io *io);
+/* Only before training, when the DIMMs are still held in reset. */
+bool hswep_prepare_spd_bus(struct hswep_smbus_io *io);
+bool hswep_spd_accessible(const struct hswep_smbus_io *io);
 
 /* Inventory is keyed by the electrical endpoint, not by an inferred DIMM
  * channel or slot. The board mapping is a separate platform contract.
@@ -83,6 +86,7 @@ struct hswep_spd_endpoint {
 	struct hswep_dimm_geometry geometry;
 	bool geometry_valid;
 	bool valid;
+	bool excluded; /* Omitted from the active training population only. */
 };
 
 struct hswep_memory_caps {
@@ -96,7 +100,7 @@ bool hswep_read_memory_caps(struct hswep_memory_caps *caps);
 
 struct hswep_spd_inventory {
 	struct hswep_spd_endpoint endpoint[2][8];
-	unsigned int count;
+	unsigned int count; /* Valid endpoints in the active population. */
 	bool scan_complete;
 	/* Common minima of the observed, decoded endpoints only. */
 	bool timing_constraints_valid;
@@ -110,6 +114,8 @@ const struct hswep_spd_inventory *hswep_spd_inventory(void);
 bool hswep_collect_spd(void);
 /* Board-specific preparation after asserting the qualified pre-SPD state. */
 bool mainboard_pre_spd(void);
+/* Map a diagnostic channel selection to electrical SPD endpoints. */
+bool mainboard_spd_selected(unsigned int mask, unsigned int segment, unsigned int slave);
 /* Map the verified electrical inventory to physical DIMM positions. */
 bool mainboard_get_dimm_slots(const struct hswep_spd_inventory *inv,
 	struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL]);

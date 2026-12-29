@@ -60,6 +60,9 @@ config HASWELL_EP_DIAGNOSTICS
 
 if HASWELL_EP_DIAGNOSTICS
 
+config HASWELL_EP_MEMORY_SERVICE
+	bool
+
 config HASWELL_EP_DDR4_2400_RESEARCH_DIAGNOSTICS
 	bool "Log DDR4-2400/2666 research inputs without changing memory settings"
 	default n

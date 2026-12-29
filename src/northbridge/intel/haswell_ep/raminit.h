@@ -24,7 +24,8 @@ struct hswep_dimm_geometry {
 static inline bool hswep_training_profile_supported(const struct dimm_attr_ddr4_st *d)
 {
 	if (d->dimm_type == SPD_DDR4_DIMM_TYPE_RDIMM)
-		return d->rcd.valid && d->ranks == 2 && d->sdram_width == 0 &&
+		return d->rcd.valid && (d->ranks == 1 || d->ranks == 2) &&
+			d->sdram_width == 0 &&
 			d->ecc_extension && d->row_bits <= 17;
 
 	if (d->dimm_type != SPD_DDR4_DIMM_TYPE_UDIMM || d->rcd.valid)
@@ -157,7 +158,7 @@ struct hswep_ddr4_policy {
 
 bool mainboard_ddr4_policy(
 	const struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL],
-	unsigned int mts, struct hswep_ddr4_policy *policy);
+	unsigned int mts, struct hswep_ddr4_policy policy[HSWEP_CHANNELS]);
 
 bool hswep_plan_mrs(const struct ddr4_cycle_minima *timings, unsigned int mts,
 	const struct hswep_ddr4_policy *policy, uint32_t mr[7]);
@@ -265,6 +266,14 @@ struct mpr_measurement {
 	unsigned int samples;
 };
 enum mpr_status { MPR_INCOMPLETE, MPR_COMPLETE, MPR_UNSAFE, MPR_MISSED };
+struct hswep_dqs_sweep {
+	uint16_t peak[HSWEP_MAX_LANES][2];
+	uint16_t width[HSWEP_MAX_LANES][2];
+};
+
+enum mpr_status hswep_measure_dqs(const struct hswep_rcven_config *config, unsigned int ch,
+				unsigned int rank, const uint32_t mr[7], struct hswep_dqs_sweep *out);
+
 enum mpr_status hswep_mpr_measure(const struct hswep_rcven_config *cfg, unsigned int ch,
 	unsigned int rank, uint32_t mr3, uint8_t expected, struct mpr_measurement *out);
 
@@ -369,6 +378,6 @@ enum hswep_wl_status hswep_measure_write_read(const struct hswep_rcven_config *c
  */
 bool hswep_jedec_init(const struct hswep_imc_config *config, volatile void *ras,
 	volatile void *const csr[HSWEP_CHANNELS], const struct hswep_imc_geometry *plan,
-	unsigned int mts, const uint32_t mr[7]);
+	unsigned int mts, const uint32_t mrs[HSWEP_CHANNELS][7]);
 
 #endif

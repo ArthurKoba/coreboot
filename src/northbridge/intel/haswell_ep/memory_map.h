@@ -36,6 +36,13 @@ unsigned int hswep_dram_ranges(const struct hswep_memory_map *map,
 #define HSWEP_DRAM_PATTERN 0x96a55a69u
 enum hswep_walk { DRAM_SAMPLE, DRAM_TEST, DRAM_CLEAR, DRAM_CHECK_PATTERN, DRAM_CHECK_ZERO,
 		  DRAM_FILL_PATTERN };
+struct hswep_dram_window {
+	uint32_t cr3, cr4;
+	int index;
+};
+bool hswep_open_window(struct hswep_dram_window *ctx);
+void *hswep_map_window(const struct hswep_dram_window *ctx, uint64_t address);
+void hswep_close_window(const struct hswep_dram_window *ctx);
 bool hswep_walk_dram(const struct hswep_memory_map *map, enum hswep_walk mode);
 bool hswep_plan_memory_map(const struct hswep_imc_geometry *geometry, uint32_t mmio_mib,
 			   struct hswep_memory_map *map);
@@ -43,6 +50,7 @@ bool hswep_program_memory_map(const struct hswep_decoders *dev,
 			      const struct hswep_memory_map *map);
 void hswep_report_decoders(const struct hswep_decoders *dev,
 			   const struct hswep_memory_map *map);
+bool hswep_leave_normal(const struct hswep_decoders *dev, const struct hswep_memory_map *map);
 bool hswep_enter_normal(const struct hswep_decoders *dev, const struct hswep_memory_map *map);
 bool hswep_complete_handoff(const struct hswep_decoders *dev, const struct hswep_memory_map *map);
 bool hswep_probe_dram(char command, uint32_t low_mib);

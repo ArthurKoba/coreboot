@@ -21,6 +21,24 @@ static uint32_t fail, neighbor, post, stored, errors, commands[12];
 static uint32_t fault_row, peer_mask;
 static unsigned int count, launches, selections, precharges;
 static bool broken, timeout, fail_exit, intermittent;
+static bool trial_mode, ignored, tracing;
+static bool loop_test;
+static unsigned int missed_mrs;
+
+enum mpr_status hswep_read_ppr_caps(const struct hswep_rcven_config *cfg, unsigned int ch,
+	unsigned int rank, const uint32_t mr[7], struct hswep_ppr_caps *caps)
+{
+	assert_int_equal(ch, 3);
+	assert_int_equal(rank, 1);
+	assert_true(cfg->channel[ch].ddrio.rcd);
+	assert_int_equal(REG(global, IMC_INIT_STATE), REFRESH);
+	assert_true(count == 1 || count == 2);
+	assert_int_equal(mr[2], commands[count - 1]);
+	assert_int_equal(mr[3], session.mr3);
+	assert_int_equal(mr[2], count == 1 ? 0x2002d0 : 0x2004d0);
+	caps->valid = missed_mrs == count ? 0x3feff : 0x3ffff;
+	return MPR_COMPLETE;
+}
 
 void udelay(unsigned int usecs)
 {
@@ -61,7 +79,9 @@ bool hswep_iosav_launch(volatile uint8_t *r, unsigned int ch)
 	assert_int_equal(REG(ras, 0x208), 0);
 	assert_int_equal(REG(ras, 0x20c), 0);
 	assert_int_equal(REG(ras, 0x210), 0);
-	const bool data = REG(ras, 0x27c + 24) == 1;
+	const bool single = !REG(ras, 0x27c + 24);
+	const bool write = REG(ras, 0x310 + 0xf0) & BIT(20);
+	const bool data = REG(ras, 0x27c + 24) == 1 || (single && !write);
 
 	assert_int_equal(REG(global, IMC_INIT_STATE),
 			 data ? REFRESH : REFRESH & ~IMC_REFRESH_ENABLE);
@@ -73,9 +93,37 @@ bool hswep_iosav_launch(volatile uint8_t *r, unsigned int ch)
 		precharges++;
 		return true;
 	}
-	assert_int_equal(REG(ras, 0x2ac + 12), req.address.dimm_rank);
-	assert_int_equal(REG(ras, 0x23c + 12), 0x09000000);
+	if (!loop_test)
+		assert_int_equal(REG(ras, 0x2ac + 12), req.address.dimm_rank);
+	assert_int_equal(REG(ras, 0x23c + 12), loop_test ? 0 : 0x09000000);
 	assert_int_equal(REG(ras, 0x478 + 12), 0x7fff);
+	if (tracing) {
+		assert_true(data);
+		if (timeout)
+			return false;
+		if (write) {
+			stored = REG(aux, 0x524) ? BIT(17) : 0;
+			if (REG(aux, 0x554) == 0xffffff00)
+				stored |= BIT(8) | BIT(9);
+		}
+		else
+			errors = stored;
+		return true;
+	}
+	if (trial_mode && single) {
+		assert_int_equal(REG(aux, 0x524), 0xf0);
+		if (write) {
+			assert_true(count == 3 || count == 5);
+			if (timeout)
+				return false;
+			if (count == 3 || ignored)
+				stored = UINT32_MAX;
+			selections++;
+		} else {
+			errors = stored == UINT32_MAX ? 0 : 0x3ffff;
+		}
+		return true;
+	}
 	if (!REG(ras, 0x27c + 24)) {
 		assert_int_equal(count, 5);
 		assert_int_equal(REG(ras, 0x468 + 12), req.address.row);
@@ -138,7 +186,7 @@ static void init(void)
 			.channel[3] = { .csr = csr, .aux = aux,
 				.ddrio = { .device_width = 4, .ecc = true, .ranks = 2 } } },
 		.caps[3][1] = { .valid = 0x3ffff, .soft = 0x3ffff },
-		.mr0 = 0x315, .mr4 = 0x400800,
+		.mr0 = 0x315, .mr2 = { [3] = 0x2004d0 }, .mr3 = 0x300000, .mr4 = 0x400800,
 	};
 	memset(csr, 0, sizeof(csr));
 	memset(aux, 0, sizeof(aux));
@@ -153,13 +201,15 @@ static void init(void)
 	REG(aux, 0x524) = 0x66;
 	count = launches = selections = precharges = neighbor = post = 0;
 	broken = timeout = fail_exit = intermittent = false;
-	fault_row = peer_mask = 0;
+	loop_test = trial_mode = ignored = tracing = false;
+	missed_mrs = fault_row = peer_mask = 0;
 	fail = 1u << 17;
 }
 
 static void check(bool repair, enum hswep_row_status expected)
 {
-	assert_int_equal(hswep_row_run(&session, &inventory, &req, repair, &result), expected);
+	assert_int_equal(hswep_row_run(&session, &inventory, &req,
+				 repair ? ROW_REPAIR : ROW_TEST, &result), expected);
 	assert_int_equal(REG(global, IMC_INIT_STATE), REFRESH);
 	assert_int_equal(REG(ras, 0x208), 0x200);
 	assert_int_equal(REG(csr, 0x704), 0x100);
@@ -168,6 +218,129 @@ static void check(bool repair, enum hswep_row_status expected)
 	assert_int_equal(REG(csr, IOSAV_CH_RANK),
 			 iosav_rank_bits(inventory.endpoint[1][4].geometry.rank_mask));
 	assert_int_equal(REG(aux, 0x524), 0x66);
+}
+
+static void test_a5_trial(void **state)
+{
+	for (int normal = 0; normal < 2; normal++) {
+		init();
+		fail = 0;
+		trial_mode = true;
+		ignored = normal;
+		session.caps[3][1].soft = 0;
+		check(true, ROW_UNSUPPORTED);
+		assert_int_equal(hswep_row_run(&session, &inventory, &req, ROW_SPPR_A5, &result),
+				 normal ? ROW_NORMAL_WRITE : ROW_INCONCLUSIVE);
+		assert_int_equal(count, 6);
+		assert_int_equal(result.mr2_changed, 0x3ffff);
+		assert_int_equal(result.mr2_restored, 0x3ffff);
+		assert_int_equal(commands[2], session.mr4);
+		assert_int_equal(commands[3], session.mr4);
+		assert_int_equal(commands[4], session.mr4 | BIT(5));
+		assert_int_equal(commands[5], session.mr4);
+		assert_int_equal(precharges, 6);
+		assert_int_equal(result.issued, ROW_ISSUED);
+		assert_int_equal(result.control, 0x3ffff);
+		assert_int_equal(result.changed, normal ? 0x3ffff : 0);
+		assert_int_equal(session.candidate, 0);
+		assert_int_equal(REG(global, IMC_INIT_STATE), REFRESH);
+		assert_int_equal(hswep_row_run(&session, &inventory, &req, ROW_SPPR_A5, &result),
+				 ROW_OCCUPIED);
+		assert_int_equal(count, 6);
+	}
+}
+
+static void test_control_timeout(void **state)
+{
+	init();
+	fail = 0;
+	timeout = trial_mode = true;
+	assert_int_equal(hswep_row_run(&session, &inventory, &req, ROW_SPPR_A5, &result),
+			 ROW_IO_ERROR);
+	assert_int_equal(count, 3);
+	assert_int_equal(commands[2], session.mr4);
+	assert_int_equal(result.issued, ROW_NOT_ISSUED);
+	assert_int_equal(session.occupied[3][1][2], 0);
+	assert_int_equal(REG(global, IMC_INIT_STATE), REFRESH);
+}
+
+static void test_mrs_readback(void **state)
+{
+	for (unsigned int pass = 1; pass <= 2; pass++) {
+		init();
+		fail = 0;
+		trial_mode = true;
+		missed_mrs = pass;
+		assert_int_equal(hswep_row_run(&session, &inventory, &req, ROW_SPPR_A5, &result),
+				 pass == 1 ? ROW_CONTROL_FAILED : ROW_UNSAFE);
+		assert_int_equal(count, 2);
+		assert_int_equal(commands[1], session.mr2[3]);
+		assert_int_equal(result.issued, ROW_NOT_ISSUED);
+		assert_int_equal(selections, 0);
+		assert_int_equal(REG(global, IMC_INIT_STATE), REFRESH);
+	}
+}
+
+static void test_dq_trace(void **state)
+{
+	init();
+	tracing = true;
+	assert_int_equal(hswep_row_run(&session, &inventory, &req, ROW_DQ_TRACE, &result),
+			 ROW_TRACED);
+	assert_int_equal(result.changed, BIT(17));
+	assert_int_equal(count, 0);
+	assert_int_equal(result.issued, ROW_NOT_ISSUED);
+	assert_int_equal(REG(aux, 0x524), 0x66);
+	broken = true;
+	assert_int_equal(hswep_row_run(&session, &inventory, &req, ROW_DQ_TRACE, &result),
+			 ROW_CONTROL_FAILED);
+}
+
+static void test_dq_loop(void **state)
+{
+	init();
+	tracing = loop_test = true;
+	const uint32_t mask = BIT(8) | BIT(9);
+	assert_int_equal(hswep_dq_start(&session, &inventory, 3, 1, 0), ROW_INVALID);
+	assert_int_equal(hswep_dq_start(&session, &inventory, 3, 1, BIT(18)), ROW_INVALID);
+	assert_int_equal(hswep_dq_start(&session, &inventory, 3, 1, mask), ROW_TRACED);
+	assert_int_equal(hswep_dq_state().mask, mask);
+	for (int i = 0; i < 10; i++)
+		assert_int_equal(hswep_dq_poll(), ROW_TRACED);
+	assert_int_equal(hswep_dq_state().cycles, 10);
+	assert_int_equal(hswep_dq_stop(), ROW_CLEAN);
+	assert_int_equal(hswep_dq_poll(), ROW_CLEAN);
+	assert_int_equal(REG(aux, 0x524), 0x66);
+	assert_int_equal(hswep_dq_start(&session, &inventory, 3, 1, mask | BIT(17)), ROW_TRACED);
+	assert_int_equal(hswep_dq_poll(), ROW_TRACED);
+	timeout = true;
+	assert_int_equal(hswep_dq_poll(), ROW_IO_ERROR);
+	assert_int_equal(hswep_dq_state().mask, 0);
+	assert_int_equal(REG(aux, 0x524), 0x66);
+	assert_int_equal(REG(global, IMC_INIT_STATE), REFRESH);
+	assert_int_equal(count, 0);
+}
+
+static void test_both_ranks(void **state)
+{
+	const uint32_t masks[] = { BIT(8) | BIT(9), BIT(17) };
+
+	init();
+	tracing = loop_test = true;
+	session.training.channel[3].ddrio.ranks = 1;
+	assert_int_equal(hswep_dq_select(&session, &inventory, 3, masks), ROW_INVALID);
+	assert_int_equal(launches, 0);
+	session.training.channel[3].ddrio.ranks = 2;
+	assert_int_equal(hswep_dq_select(&session, &inventory, 3, masks), ROW_TRACED);
+	for (int i = 0; i < 10; i++) {
+		assert_int_equal(hswep_dq_poll(), ROW_TRACED);
+		assert_int_equal(REG(ras, 0x2ac + 12), i % 2);
+	}
+	assert_int_equal(hswep_dq_state().transfers[0], 5);
+	assert_int_equal(hswep_dq_state().transfers[1], 5);
+	assert_int_equal(hswep_dq_stop(), ROW_CLEAN);
+	assert_int_equal(REG(aux, 0x524), 0x66);
+	assert_int_equal(count, 0);
 }
 
 static void test_soft(void **state)
@@ -463,6 +636,12 @@ int main(void)
 		cmocka_unit_test(test_ecc_rank_fields),
 		cmocka_unit_test(test_dual_udimm),
 		cmocka_unit_test(test_scan),
+		cmocka_unit_test(test_a5_trial),
+		cmocka_unit_test(test_mrs_readback),
+		cmocka_unit_test(test_control_timeout),
+		cmocka_unit_test(test_dq_trace),
+		cmocka_unit_test(test_dq_loop),
+		cmocka_unit_test(test_both_ranks),
 		cmocka_unit_test(test_soft),
 		cmocka_unit_test(test_comparator),
 		cmocka_unit_test(test_target),

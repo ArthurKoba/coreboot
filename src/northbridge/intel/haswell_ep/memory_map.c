@@ -190,6 +190,31 @@ static bool update_field(volatile uint8_t *reg, uint32_t clear, uint32_t set)
 	return false;
 }
 
+/* A CAR-only diagnostic session can alternate between IOSAV and CPU traffic.
+ * Keep just the fields changed by finish_channel(), never a stale CSR image. */
+struct phy_field {
+	volatile uint8_t *reg;
+	uint32_t mask, bits;
+};
+
+#define FIELDS_PER_CHANNEL (1 + 3 * (HSWEP_DATA_BYTES + 1) + 4 + 1)
+static struct phy_field saved_phy[HSWEP_CHANNELS * FIELDS_PER_CHANNEL];
+static unsigned int field_count;
+
+static bool retire_field(volatile uint8_t *reg, uint32_t clear, uint32_t set)
+{
+	if (CONFIG(HASWELL_EP_MEMORY_SERVICE)) {
+		uint32_t value = read32(reg);
+
+		if (value == UINT32_MAX || field_count >= ARRAY_SIZE(saved_phy))
+			return false;
+		saved_phy[field_count++] = (struct phy_field){
+			reg, clear | set, value & (clear | set),
+		};
+	}
+	return update_field(reg, clear, set);
+}
+
 /* FFE137B2: retire the temporary DDRIO and chip-select overrides on
  * family 06_3F stepping 2. The caller has trained every populated rank. */
 static bool finish_channel(const struct hswep_decoders *d, unsigned int ch, unsigned int lanes)
@@ -202,28 +227,30 @@ static bool finish_channel(const struct hswep_decoders *d, unsigned int ch, unsi
 
 	/* FFE145C9 precedes FFE137B2. Leaving the training override set
 	 * can stall the write queue during streaming ECC initialization. */
-	if (!update_field(csr + HSWEP_CH_CSR_4A4, HSWEP_CH_TRAINING_OVERRIDE, 0))
+	if (!retire_field(csr + HSWEP_CH_CSR_4A4, HSWEP_CH_TRAINING_OVERRIDE, 0))
 		return false;
 
 	for (unsigned int l = 0; l < lanes; l++) {
 		volatile uint8_t *lane = ddrio_byte(&phy, l);
-		if (!update_field(lane + 0x2e8, 0x1c0, 0) ||
-		    !update_field(lane + 0x2f0, 0, 0x20))
+		if (!retire_field(lane + 0x2e8, 0x1c0, 0) ||
+		    !retire_field(lane + 0x2f0, 0, 0x20))
 			return false;
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(ca); i++)
-		if (!update_field(d->phy[ch][1] + ca[i], 1u << 31, 0))
+		if (!retire_field(d->phy[ch][1] + ca[i], 1u << 31, 0))
 			return false;
 	for (unsigned int l = 0; l < lanes; l++)
-		if (!update_field(ddrio_byte(&phy, l) + 0x2f4, 0, 0x10))
+		if (!retire_field(ddrio_byte(&phy, l) + 0x2f4, 0, 0x10))
 			return false;
-	return update_field(csr + 0x704, 0x801, 0);
+	return retire_field(csr + 0x704, 0x801, 0);
 }
 
 #define IMC_RUNNING (IMC_DCLK_ENABLE | IMC_DIMM_RESET_N | IMC_REFRESH_ENABLE)
 
 bool hswep_enter_normal(const struct hswep_decoders *d, const struct hswep_memory_map *map)
 {
+	if (CONFIG(HASWELL_EP_MEMORY_SERVICE))
+		field_count = 0;
 	if (!decoder_ids(d, map) || !map->spans ||
 	    read32(d->imc + IMC_INIT_STATE) != (IMC_RUNNING | IMC_CS_OE_ENABLE) ||
 	    read32(d->imc + IMC_MCMTR) != training_mode(map->ecc) ||
@@ -261,6 +288,44 @@ bool hswep_enter_normal(const struct hswep_decoders *d, const struct hswep_memor
 		write32(rank, read32(rank) & ~IOSAV_CKE_MASK);
 	}
 	return read32(d->imc + IMC_INIT_STATE) == IMC_RUNNING;
+}
+
+/* Only while executing in CAR with CPU tests stopped and all PAE windows
+ * closed. Keep refresh and DIMM_RESET_N asserted throughout the exchange. */
+bool hswep_leave_normal(const struct hswep_decoders *d, const struct hswep_memory_map *map)
+{
+	if (!CONFIG(HASWELL_EP_MEMORY_SERVICE) || !field_count || !decoder_ids(d, map))
+		return false;
+	volatile uint8_t *init = d->imc + IMC_INIT_STATE;
+	volatile uint8_t *mode = d->imc + IMC_MCMTR;
+	const uint32_t expected = training_mode(map->ecc);
+
+	printk(BIOS_INFO, "IMC return MCMTR=%08x INIT=%08x fields=%u\n",
+	       read32(mode), read32(init), field_count);
+	if (read32(mode) != (expected | IMC_NORMAL | 0xc00) ||
+	    read32(init) != (IMC_RUNNING | IMC_MRC_DONE))
+		return false;
+	asm volatile("mfence" ::: "memory");
+	if (!update_field(init, IMC_MRC_DONE, 0) ||
+	    !update_field(mode, IMC_NORMAL | 0xc00, expected & 0xc00))
+		return false;
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+		if (!map->rank_mask[ch])
+			continue;
+		if (!update_field(d->csr[ch] + IOSAV_CH_RANK, IOSAV_CKE_MASK,
+				  iosav_rank_bits(map->rank_mask[ch])))
+			return false;
+	}
+	if (!update_field(init, 0, IMC_CS_OE_ENABLE))
+		return false;
+	while (field_count) {
+		const struct phy_field *saved = &saved_phy[--field_count];
+		if (!update_field(saved->reg, saved->mask, saved->bits))
+			return false;
+	}
+	printk(BIOS_INFO, "IMC training MCMTR=%08x INIT=%08x\n", read32(mode), read32(init));
+	return read32(mode) == expected &&
+	       read32(init) == (IMC_RUNNING | IMC_CS_OE_ENABLE);
 }
 
 /* AAX99018 FFE405FC, single HA without patrol scrub. The index and

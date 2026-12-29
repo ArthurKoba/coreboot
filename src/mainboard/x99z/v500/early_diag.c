@@ -13,6 +13,7 @@
 #include <southbridge/intel/common/pmutil.h>
 #include <southbridge/intel/wellsburg/pm.h>
 #include <northbridge/intel/haswell_ep/early_diag.h>
+#include <northbridge/intel/haswell_ep/diagnostics/memtest.h>
 #include <northbridge/intel/haswell_ep/raw_diag.h>
 #include <northbridge/intel/haswell_ep/romstage.h>
 #include <northbridge/intel/haswell_ep/training_debug.h>
@@ -23,7 +24,15 @@
 #include <northbridge/intel/haswell_ep/ddr_diag_menu.h>
 #endif
 
+#include <northbridge/intel/haswell_ep/imc_smbus.h>
+#if CONFIG(HASWELL_EP_SPPR_NATIVE)
+#include <northbridge/intel/haswell_ep/sppr_native.h>
+#endif
 #include "hwm.h"
+#include "spd_service.h"
+
+_Static_assert(sizeof(HSWEP_DIAG_SPD_PREFIX) + SPD_FRAME_MAX <= HSWEP_DIAG_LINE_SIZE,
+	       "The menu must accept a complete SPD service frame");
 
 #define COMA_BASE 0x3f8
 #define UART_RX_ERRORS (UART8250_LSR_OE | UART8250_LSR_PE | UART8250_LSR_FE | UART8250_LSR_BI)
@@ -34,6 +43,8 @@ struct early_menu {
 	uintptr_t base;
 	enum hswep_early_diag_stage attempted;
 	enum hswep_ratio_mode ratio;
+	bool spd_prepared;
+	bool spd_fault;
 	bool trace_enabled;
 	bool udr_saved;
 	bool original_mark;
@@ -41,6 +52,11 @@ struct early_menu {
 
 static void help(void)
 {
+	if (CONFIG(X99Z_V500_MEMORY_SERVICE)) {
+		printk(BIOS_INFO, "EARLY DIAG commands: status reset spd spd-cached row-mode [1|3] dqs cr "
+		       "row-test row-scan sppr dq-loop dq-set dq-keep dq-stop mt-run mt-pause mt-resume mt-stop\n");
+		return;
+	}
 	printk(BIOS_INFO, "EARLY DIAG commands: help ping reset identity status next step continue exit trace "
 	       "trace-on trace-off udr mark-on mark-off\n");
 	if (!CONFIG(X99Z_V500_PAUSE_BEFORE_POSTCAR))
@@ -58,31 +74,96 @@ static void help(void)
 		printk(BIOS_INFO, "EARLY DIAG Pcsrbbrrrrdd: read-only plan, no repair\n");
 	if (CONFIG(HASWELL_EP_SPPR_NATIVE))
 		printk(BIOS_INFO, "EARLY DIAG row-mode | row-test csrbbrrrr | row-scan "
-		       "csrbbrrrr | sppr csrbbrrrrdd (destructive)\n");
+		       "csrbbrrrr | dq-trace csrbbrrrrdd (overwrites row)\n"
+		       "EARLY DIAG dq-loop csrmmmmm | dq-stop (overwrites row 0)\n"
+	       "EARLY DIAG dq-set C MMMMM MMMMM HHHH DDD | dq-keep (5s)\n"
+		       "EARLY DIAG sppr csrbbrrrrdd | sppr-a5 csrbbrrrrdd "
+		       "(destructive A5 trial, ignores soft flag)\n");
 	if (CONFIG(HASWELL_EP_SPPR_DRY_RUN))
 		printk(BIOS_INFO, "EARLY DIAG sppr-dry csrbbrrrrdd [0-2]: simulation only\n");
+	printk(BIOS_INFO, "EARLY DIAG spd <hex>: SPD1 EEPROM service while idle\n");
 	printk(BIOS_INFO, "EARLY DIAG spd-cached CS: read-only cached SPD, channel and slot\n");
 	printk(BIOS_INFO, "EARLY DIAG memtest: 3 x 1 MiB, memtest-full: all DRAM at map-done\n");
 	printk(BIOS_INFO, "memory-pending: continue (boot) | step (manual training)\n");
 	printk(BIOS_INFO, "rows-ready: ecc-test (zero) | ecc-pattern | ecc-cpu | ecc-reverse | ecc-hold | ecc-ranks\n");
 	printk(BIOS_INFO, "RAW commands: raw <Z|A|P|R|W> CRGBrrrr; raw-status\n");
 	printk(BIOS_INFO, "RAW capability mask=%x; Z is ZQCL, no row/bank address; queue before memory\n", HSWEP_RAW_DIAG_CAPS);
+	printk(BIOS_INFO, "mt-run 128 passes minutes @physicalHex[^bit] dq|* scope (31* or 318)\n");
+	printk(BIOS_INFO, "mt-run mask passes minutes firstMiB endMiB [ch/rank/device: 3** 31* 31a]; mt-pause mt-resume mt-stop\n");
 	printk(BIOS_INFO, "step: memory, optional ECC, then CBMEM; continue/exit: finish and boot\n");
+}
+
+static bool spd_available(const struct early_menu *menu, struct hswep_smbus_io *io)
+{
+	if (menu->spd_fault || !hswep_spd_io(io))
+		return false;
+	if (hswep_early_diag_current() == HSWEP_DIAG_MEMORY)
+		return true;
+	return hswep_spd_inventory()->scan_complete && hswep_spd_accessible(io);
+}
+
+static bool spd_busy(void)
+{
+#if CONFIG(HASWELL_EP_SPPR_NATIVE)
+	if (hswep_dq_state().mask)
+		return true;
+#endif
+	return mt_active();
+}
+
+/* The service owns one transaction at a time. Never stop a running probe
+ * or repeat pre-training DDRIO setup on a trained controller. */
+static void spd_frame(struct early_menu *menu)
+{
+	struct hswep_smbus_io io;
+	char reply[SPD_REPLY_SIZE];
+	const char *hex = menu->input.data + sizeof(HSWEP_DIAG_SPD_PREFIX) - 1;
+	bool ready = !spd_busy() && spd_available(menu, &io);
+
+	if (ready && !menu->spd_prepared && hswep_early_diag_current() == HSWEP_DIAG_MEMORY) {
+		ready = hswep_prepare_spd_bus(&io);
+		menu->spd_prepared = ready;
+		menu->spd_fault = !ready;
+	}
+
+	bool usable = spd_service(ready ? &io : NULL, hex, strlen(hex), reply, udelay);
+	if (ready && !usable)
+		menu->spd_fault = true;
+	if (reply[0])
+		printk(BIOS_INFO, "SPD1 %s\n", reply);
+	if (menu->spd_fault)
+		printk(BIOS_INFO, "EARLY DIAG spd1=unavailable\n");
 }
 
 static void status(const struct early_menu *menu)
 {
 	enum hswep_early_diag_stage stage = hswep_early_diag_current();
 
+	struct hswep_smbus_io io;
+
+	if (CONFIG(X99Z_V500_MEMORY_SERVICE))
+		printk(BIOS_INFO, "EARLY DIAG service=memory\n");
+	printk(BIOS_INFO, "EARLY DIAG mt-scope=1 mt-line=1 mt-pair=1 dq-max=9999\n");
+	printk(BIOS_INFO, "EARLY DIAG spd1=%s\n",
+	       spd_available(menu, &io) ? "ready" : "unavailable");
+	if (CONFIG(X99Z_V500_MEMORY_SERVICE))
+		printk(BIOS_INFO, "EARLY DIAG dqs=%x isolated=%x\n",
+		       stage == HSWEP_DIAG_FAILED && hswep_map_phase() == MAP_NONE ?
+		       training_debug_probe_mask() : 0, hswep_diag_channel_mask());
 	printk(BIOS_INFO, "EARLY DIAG stage=%s", hswep_early_diag_stage_name(stage));
 	if (stage == HSWEP_DIAG_FAILED)
 		printk(BIOS_INFO, " last-attempt=%s reset-required",
 		       hswep_early_diag_stage_name(menu->attempted));
 	printk(BIOS_INFO, "\n");
-	if (CONFIG(HASWELL_EP_SPPR_NATIVE))
+	if (stage == HSWEP_DIAG_FAILED)
+		training_debug_summary();
+	if (stage == HSWEP_DIAG_ECC)
+		mt_report();
+	if (CONFIG(HASWELL_EP_SPPR_NATIVE)) {
+		hswep_early_diag_dq_status();
 		printk(BIOS_INFO, "EARLY DIAG sPPR=soft phase-window=%s scan=64\n",
 		       hswep_early_diag_sppr_window_open() ? "trained/pre-normal" : "closed");
-	else if (CONFIG(HASWELL_EP_SPPR_LAB))
+	} else if (CONFIG(HASWELL_EP_SPPR_LAB))
 		printk(BIOS_INFO, "EARLY DIAG sPPR=preview-only\n");
 }
 
@@ -343,9 +424,58 @@ static void cpu_ratio_command(struct early_menu *menu, enum hswep_early_diag_com
 	       names[menu->ratio]);
 }
 
+static void memory_test(struct early_menu *menu)
+{
+	const enum hswep_early_diag_stage stage = hswep_early_diag_current();
+	const char *line = menu->input.data;
+
+	if (CONFIG(X99Z_V500_MEMORY_SERVICE) &&
+	    (stage == HSWEP_DIAG_MEMORY || stage == HSWEP_DIAG_ROWS)) {
+		if (!mt_valid_request(line)) {
+			printk(BIOS_INFO, "MT rejected\n");
+			return;
+		}
+		if (stage == HSWEP_DIAG_MEMORY) {
+			menu->attempted = stage;
+			hswep_early_diag_rows(menu->trace);
+		}
+		if (hswep_early_diag_current() == HSWEP_DIAG_ROWS)
+			step(menu, true);
+		status(menu);
+		if (hswep_early_diag_current() != HSWEP_DIAG_ECC)
+			return;
+	}
+	if (!mt_command(line))
+		printk(BIOS_INFO, "MT rejected\n");
+	mt_report();
+}
+
+/* The service never hands DRAM to CBMEM or leaves the request loop. */
+static bool service_command(enum hswep_early_diag_command command)
+{
+	switch (command) {
+	case HSWEP_DIAG_STEP:
+	case HSWEP_DIAG_BOOT_ECC:
+	case HSWEP_DIAG_CONTINUE:
+	case HSWEP_DIAG_TRAINING_PLAN:
+	case HSWEP_DIAG_ECC_TEST:
+	case HSWEP_DIAG_ECC_PATTERN:
+	case HSWEP_DIAG_ECC_CPU:
+	case HSWEP_DIAG_ECC_REVERSE:
+	case HSWEP_DIAG_ECC_HOLD:
+	case HSWEP_DIAG_ECC_RANKS:
+		return false;
+	default:
+		return true;
+	}
+}
+
 static void dispatch(struct early_menu *menu, enum hswep_early_diag_command command)
 {
 	switch (command) {
+	case HSWEP_DIAG_MT:
+		memory_test(menu);
+		break;
 	case HSWEP_DIAG_HELP:
 		help();
 		break;
@@ -378,19 +508,39 @@ static void dispatch(struct early_menu *menu, enum hswep_early_diag_command comm
 		if (CONFIG(HASWELL_EP_SPPR_NATIVE))
 			hswep_early_diag_row_status();
 		break;
+	case HSWEP_DIAG_DQS:
+		if (CONFIG(X99Z_V500_MEMORY_SERVICE) && !spd_busy() &&
+		    hswep_early_diag_current() == HSWEP_DIAG_FAILED &&
+		    hswep_map_phase() == MAP_NONE)
+			training_debug_probe(menu->input.data[4] - '0', menu->input.data[5] - '0');
+		else
+			printk(BIOS_INFO, "DQS unavailable\n");
+		break;
+	case HSWEP_DIAG_ISOLATE:
+		if (CONFIG(X99Z_V500_MEMORY_SERVICE) && !spd_busy() &&
+		    hswep_early_diag_current() == HSWEP_DIAG_MEMORY) {
+			menu->attempted = HSWEP_DIAG_MEMORY;
+			hswep_early_diag_isolate(menu->trace, menu->input.data[9] - '0');
+			hswep_early_diag_row_status();
+		}
+		status(menu);
+		break;
 	case HSWEP_DIAG_ROW_MODE:
 	case HSWEP_DIAG_ROW_TEST:
 	case HSWEP_DIAG_ROW_SCAN:
+	case HSWEP_DIAG_DQ_TRACE:
+	case HSWEP_DIAG_SPPR_A5:
 	case HSWEP_DIAG_SOFT_PPR:
 #if CONFIG(HASWELL_EP_SPPR_NATIVE)
 		if (command == HSWEP_DIAG_ROW_MODE) {
-			menu->attempted = HSWEP_DIAG_MEMORY;
+			menu->attempted = hswep_early_diag_current();
 			hswep_early_diag_rows(menu->trace);
 			hswep_early_diag_row_status();
 		} else {
-			bool repair = command == HSWEP_DIAG_SOFT_PPR;
+			const char *args = strchr(menu->input.data, ' ');
 
-			hswep_early_diag_row(menu->input.data + (repair ? 5 : 9), command);
+			if (args)
+				hswep_early_diag_row(args + 1, command);
 		}
 		status(menu);
 #else
@@ -540,7 +690,28 @@ void mainboard_early_diag(struct hswep_trace_plan *trace, uintptr_t base)
 			menu.input.invalid = true;
 		} else if (us & UART8250_LSR_DR) {
 			if (hswep_early_diag_line_byte(&menu.input, inb(menu.base), &command)) {
-				if (command == HSWEP_DIAG_TRAINING_PLAN) {
+				if (CONFIG(HASWELL_EP_SPPR_NATIVE) && command == HSWEP_DIAG_DQ_KEEP) {
+					hswep_early_diag_dq_keep();
+					continue;
+				}
+				if (command == HSWEP_DIAG_SPD_FRAME) {
+					spd_frame(&menu);
+					continue;
+				}
+				if (mt_active() && command != HSWEP_DIAG_MT &&
+				    command != HSWEP_DIAG_STATUS && command != HSWEP_DIAG_RESET &&
+				    command != HSWEP_DIAG_IDENTITY && command != HSWEP_DIAG_PING) {
+					printk(BIOS_INFO, "MT busy; use mt-stop\n");
+				} else if (CONFIG(X99Z_V500_MEMORY_SERVICE) &&
+					   !service_command(command)) {
+					printk(BIOS_INFO, "EARLY DIAG invalid service command\n");
+				} else if (CONFIG(X99Z_V500_MEMORY_SERVICE) &&
+					   command == HSWEP_DIAG_MT && spd_busy() && !mt_active()) {
+					printk(BIOS_INFO, "MT rejected\n");
+				} else if (CONFIG(HASWELL_EP_SPPR_NATIVE) &&
+				    hswep_early_diag_dq_command(command, menu.input.data)) {
+					status(&menu);
+				} else if (command == HSWEP_DIAG_TRAINING_PLAN) {
 					if (start_monitor(&menu))
 						return;
 				} else {
@@ -548,7 +719,8 @@ void mainboard_early_diag(struct hswep_trace_plan *trace, uintptr_t base)
 				}
 				printk(BIOS_INFO, "EARLY-DIAG>\n");
 			}
-		} else {
+		} else if (!mt_poll() && (!CONFIG(HASWELL_EP_SPPR_NATIVE) ||
+					 !hswep_early_diag_dq_poll())) {
 			udelay(10);
 		}
 	}

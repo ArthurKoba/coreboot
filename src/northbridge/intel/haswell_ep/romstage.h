@@ -19,6 +19,7 @@ void hswep_force_training(bool diagnostic);
 void hswep_set_ddr_limit(const char *text);
 bool hswep_start_memory(struct hswep_trace_plan *trace, enum hswep_memory_target target);
 bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_target target);
+bool hswep_resume_training(void);
 bool hswep_begin_normal(void);
 bool hswep_finish_normal(void);
 bool hswep_finish_memory(void);

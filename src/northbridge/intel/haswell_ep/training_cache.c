@@ -8,11 +8,11 @@
 #include "training_cache.h"
 
 /* Invalidate on any change to the register layout or training policy. */
-#define TRAINING_VERSION (CONFIG(HASWELL_EP_EXPERIMENTAL_DDR4) ? 6 : 4)
+#define TRAINING_VERSION (CONFIG(HASWELL_EP_EXPERIMENTAL_DDR4) ? 8 : 7)
 
 struct hswep_training_key {
 	uint32_t cpu, capid1, capid3, capid4, capid6;
-	uint32_t mts, channels, mr[7];
+	uint32_t mts, channels, mr[HSWEP_CHANNELS][7];
 	spd_ddr4_raw_data spd[HSWEP_CHANNELS];
 };
 
@@ -35,7 +35,7 @@ static bool pending;
 bool hswep_prepare_training_cache(
 	const struct hswep_dimm_slot slots[][HSWEP_SLOTS_PER_CHANNEL],
 	const struct hswep_spd_inventory *inventory, const struct hswep_memory_caps *caps,
-	uint32_t cpu, uint32_t capid4, uint32_t mask, const uint32_t mr[7])
+	uint32_t cpu, uint32_t capid4, uint32_t mask, const uint32_t mr[HSWEP_CHANNELS][7])
 {
 	pending = false;
 	if (!inventory->scan_complete || !inventory->timing_constraints_valid ||

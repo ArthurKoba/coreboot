@@ -203,7 +203,7 @@ static void report_timing_candidate(void)
 		for (unsigned int sa = 0; sa < 8; sa++) {
 			const struct hswep_spd_endpoint *ep = &inventory.endpoint[seg][sa];
 
-			if (!ep->valid)
+			if (ep->excluded || !ep->valid)
 				continue;
 			if (!ep->geometry_valid ||
 			    (ep->dimm.dimm_type != SPD_DDR4_DIMM_TYPE_UDIMM &&
@@ -265,31 +265,43 @@ static void hswep_report_spd_ppr(unsigned int segment, unsigned int slave,
 		       segment, 0x50 + slave, names[spd_ddr4_ppr_capability(spd, size)]);
 }
 
-bool hswep_collect_spd(void)
+bool hswep_prepare_spd_bus(struct hswep_smbus_io *io)
 {
-	struct hswep_smbus_io io;
-	bool timing_error = false;
-
-	if (!hswep_spd_io(&io))
+	if (!hswep_spd_io(io))
 		return false;
-	memset(&inventory, 0, sizeof(inventory));
-	uint32_t init = spd_read_config(io.ctx, 0xb4);
-	if (!hswep_imc_prepare_spd(&io)) {
+	uint32_t init = spd_read_config(io->ctx, 0xb4);
+	if (!hswep_imc_prepare_spd(io)) {
 		printk(BIOS_ERR, "Haswell-EP pre-SPD reset state not qualified\n");
 		spd_controller_uncertain = true;
 		return false;
 	}
 	printk(BIOS_INFO, "Haswell-EP pre-SPD INIT=%08x -> %08x\n",
-	       init, spd_read_config(io.ctx, 0xb4));
+	       init, spd_read_config(io->ctx, 0xb4));
 	if (!mainboard_pre_spd()) {
 		printk(BIOS_ERR, "Mainboard pre-SPD preparation failed\n");
 		spd_controller_uncertain = true;
 		return false;
 	}
+	return true;
+}
+
+bool hswep_collect_spd(void)
+{
+	struct hswep_smbus_io io;
+	bool timing_error = false;
+	const unsigned int mask = CONFIG(HASWELL_EP_MEMORY_SERVICE) ?
+		hswep_diag_channel_mask() : 0;
+
+	memset(&inventory, 0, sizeof(inventory));
+	if (!hswep_prepare_spd_bus(&io))
+		return false;
 	for (unsigned int seg = 0; seg < 2; seg++) {
 		for (unsigned int sa = 0; sa < 8; sa++) {
 			struct hswep_spd_endpoint *ep = &inventory.endpoint[seg][sa];
 
+			/* Keep the electrical inventory intact. Only selected DIMMs
+			 * constrain training, but a bus timeout is always fatal. */
+			ep->excluded = mask && !mainboard_spd_selected(mask, seg, sa);
 			ep->result = hswep_smbus_read_ddr4_spd(&io, seg, sa, ep->raw);
 			printk(BIOS_INFO, "SPD segment %u address %02x: result=%u\n",
 			       seg, 0x50 + sa, ep->result);
@@ -297,7 +309,7 @@ bool hswep_collect_spd(void)
 				continue;
 			if (ep->result == HSWEP_SMBUS_BAD_SPD ||
 			    ep->result == HSWEP_SMBUS_ERROR) {
-				timing_error = true;
+				timing_error |= !ep->excluded;
 				continue;
 			}
 			if (ep->result != HSWEP_SMBUS_OK) {
@@ -307,12 +319,13 @@ bool hswep_collect_spd(void)
 			hswep_report_spd_ppr(seg, sa, ep->raw, sizeof(ep->raw));
 			ep->decode_status = spd_decode_ddr4(&ep->dimm, ep->raw);
 			if (ep->decode_status != SPD_STATUS_OK) {
-				timing_error = true;
+				timing_error |= !ep->excluded;
 				printk(BIOS_ERR, "DDR4 SPD decode failed: %d\n", ep->decode_status);
 				continue;
 			}
 			ep->valid = true;
-			inventory.count++;
+			if (!ep->excluded)
+				inventory.count++;
 			ep->geometry_valid = hswep_plan_dimm_geometry(&ep->dimm, &ep->geometry);
 			if (ep->geometry_valid)
 				printk(BIOS_INFO, "DDR4 geometry %u:%02x rows=%u columns=%u BA=%u BG=%u DIMMMTR candidate=%08x rankmask=%02x\n",
@@ -332,9 +345,11 @@ bool hswep_collect_spd(void)
 			if (ep->timing_status != SPD_STATUS_OK) {
 				printk(BIOS_ERR, "DDR4 SPD timings unavailable: %d\n",
 				       ep->timing_status);
-				timing_error = true;
+				timing_error |= !ep->excluded;
 				continue;
 			}
+			if (ep->excluded)
+				continue;
 			if (inventory.count == 1)
 				inventory.common_timings = ep->timings;
 			else if (!ddr4_merge_timings(&inventory.common_timings, &ep->timings))
@@ -477,6 +492,17 @@ bool hswep_begin_normal(void)
 	       hswep_pcu_notify(PCU_PHASE_MEMORY);
 }
 
+bool hswep_resume_training(void)
+{
+	if (!CONFIG(HASWELL_EP_MEMORY_SERVICE) || map_state != MAP_DONE || cbmem_online())
+		return false;
+	map_state = MAP_FAILED;
+	if (!hswep_leave_normal(&decoders, &memory_map))
+		return false;
+	map_state = MAP_READY;
+	return true;
+}
+
 bool hswep_finish_memory(void)
 {
 	return hswep_begin_normal() && hswep_complete_handoff(&decoders, &memory_map) &&
@@ -495,7 +521,7 @@ bool hswep_finish_normal(void)
 }
 
 static bool full_training(struct hswep_rcven_config *training,
-			  const struct hswep_imc_geometry *plan, uint32_t mr[7],
+			  const struct hswep_imc_geometry *plan, const uint32_t mrs[HSWEP_CHANNELS][7],
 			  unsigned int rx_channels, struct hswep_trace_plan *trace)
 {
 	uint8_t trained[HSWEP_CHANNELS];
@@ -506,7 +532,7 @@ static bool full_training(struct hswep_rcven_config *training,
 	 * populated channel and report its measured DQS window separately.
 	 */
 	enum hswep_rcven_result result = hswep_train_receive_enable(
-		training, mr, trace, trained);
+		training, mrs[__builtin_ctz(plan->channel_mask)], trace, trained);
 	if (result == HSWEP_RCVEN_UNSAFE)
 		die("IMC recovery incomplete; controller reset required\n");
 	if (result == HSWEP_RCVEN_ERROR)
@@ -522,11 +548,11 @@ static bool full_training(struct hswep_rcven_config *training,
 				continue;
 			struct hswep_mpr_result read;
 			enum mpr_status status = hswep_train_read_mpr(
-				training, ch, rank, mr[3], &read);
+				training, ch, rank, mrs[ch][3], &read);
 			if (status == MPR_UNSAFE)
 				die("IMC MPR cleanup failed; reinitialize IMC\n");
 			if (CONFIG(HASWELL_EP_DIAGNOSTICS))
-				training_debug_center(ch, rank, &read);
+				training_debug_center(ch, rank, &read, status);
 			printk(BIOS_INFO, "IMC CH%u rank%u MPR valid=%05x errors=%05x "
 			       "min=%u status=%u\n", ch, rank, read.valid,
 			       read.errors, read.min_width, status);
@@ -552,11 +578,11 @@ static bool full_training(struct hswep_rcven_config *training,
 				continue;
 			struct hswep_wl_result wl;
 			enum hswep_wl_status status = hswep_train_write_level(
-				training, ch, rank, mr, &wl);
+				training, ch, rank, mrs[ch], &wl);
 			if (status == WL_UNSAFE)
 				die("IMC write leveling cleanup failed; reinitialize IMC\n");
 			if (CONFIG(HASWELL_EP_DIAGNOSTICS))
-				training_debug_wl(ch, rank, &wl);
+				training_debug_wl(ch, rank, &wl, status);
 			printk(BIOS_INFO, "IMC CH%u rank%u WL valid=%05x min=%u "
 			       "TxDQS0=%u/%u status=%u\n", ch, rank, wl.valid,
 			       wl.min_width, wl.delay[0], wl.delay[1], status);
@@ -569,7 +595,7 @@ static bool full_training(struct hswep_rcven_config *training,
 			leveled |= 1u << ch;
 	}
 	if (CONFIG(HASWELL_EP_DIAGNOSTICS))
-		training_debug_bind(training, mr, trained);
+		training_debug_bind(training, mrs, trained);
 	printk(BIOS_INFO, "IMC channels present=%x aligned=%x MPR centered=%x WL=%x\n",
 	       plan->channel_mask, aligned, centered, leveled);
 	if (rx_channels != plan->channel_mask || aligned != plan->channel_mask ||
@@ -663,8 +689,10 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 	int bus = hswep_uncore_bus();
 
 	if (!cfg.global || bus < 0 || !inventory.candidate_mts ||
-	    !mainboard_get_dimm_slots(&inventory, slots) ||
-	    !hswep_plan_imc_geometry(slots, &plan) ||
+	    !mainboard_get_dimm_slots(&inventory, slots))
+		return false;
+
+	if (!hswep_plan_imc_geometry(slots, &plan) ||
 	    !hswep_read_memory_caps(&caps) || (caps.capid3 & plan.channel_mask))
 		return false;
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
@@ -687,9 +715,9 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 	const bool custom_wtr = CONFIG(HASWELL_EP_DIAGNOSTICS) &&
 		hswep_apply_wtr_floors(&ddr_limit, &inventory.candidate);
 	/* Reject unsupported populations before changing any controller state. */
-	struct hswep_ddr4_policy policy;
+	struct hswep_ddr4_policy policy[HSWEP_CHANNELS] = { 0 };
 	const uint32_t cpu_id = cpuid_eax(1);
-	if (cpu_id != 0x306f2 || !mainboard_ddr4_policy(slots, inventory.candidate_mts, &policy)) {
+	if (cpu_id != 0x306f2 || !mainboard_ddr4_policy(slots, inventory.candidate_mts, policy)) {
 		printk(BIOS_ERR, "Haswell-EP common DDRIO profile unavailable\n");
 		return false;
 	}
@@ -705,15 +733,21 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 		return false;
 	}
 	const bool rdimm = plan.slot[__builtin_ctz(plan.channel_mask)][0].rcd.valid;
-	uint32_t mr[7];
-	if (!hswep_plan_mrs(&inventory.candidate, inventory.candidate_mts, &policy, mr)) {
-		printk(BIOS_ERR, "Haswell-EP JEDEC MR plan invalid\n");
-		return false;
+	const unsigned int first = __builtin_ctz(plan.channel_mask);
+	uint32_t mrs[HSWEP_CHANNELS][7] = { 0 };
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+		if (!(plan.channel_mask & (1u << ch)))
+			continue;
+		if (!hswep_plan_mrs(&inventory.candidate, inventory.candidate_mts,
+				    &policy[ch], mrs[ch])) {
+			printk(BIOS_ERR, "IMC CH%u JEDEC MR plan invalid\n", ch);
+			return false;
+		}
 	}
 	const uint32_t capid4 = read_config(PCI_DEV(bus, 30, 3), 0x94);
 	if (CONFIG(HASWELL_EP_DDR4_2400_RESEARCH_DIAGNOSTICS))
 		hswep_diag_ddr_plan(bus, capid4, read_config(PCI_DEV(bus, 30, 3), 0x98),
-				    &plan, mr);
+				    &plan, mrs[first]);
 	if (capid4 == UINT32_MAX || !hswep_configure_imc_geometry(&cfg, &plan))
 		return false;
 	printk(BIOS_INFO, "Haswell-EP IMC geometry programmed: %u MiB channels=%02x ECC-capable=%u\n",
@@ -842,7 +876,7 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 		struct hswep_rcven_config training = {
 			.global = cfg.global, .ras = ras, .channel_mask = plan.channel_mask,
 			.mts = inventory.candidate_mts,
-			.read_dqs_offset = policy.read_dqs_offset,
+			.read_dqs_offset = policy[first].read_dqs_offset,
 			.ubox_b0 = read_config(PCI_DEV(bus, 16, 5), 0xb0),
 		};
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
@@ -862,13 +896,15 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 			return false;
 		}
 		if (CONFIG(HASWELL_EP_DIAGNOSTICS))
-			training_debug_mrs(mr);
+			for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
+				if (plan.channel_mask & (1u << ch))
+					training_debug_mrs(mrs[ch]);
 		for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
 			if (CONFIG(HASWELL_EP_DIAGNOSTICS) && (plan.channel_mask & (1u << ch)))
 				training_debug_apply(DBG_JEDEC, ch, &feedback[ch], csr[ch],
 						     training.channel[ch].aux);
 		if (!hswep_jedec_init(&cfg, ras, csr, &plan,
-				       inventory.candidate_mts, mr)) {
+				       inventory.candidate_mts, mrs)) {
 			printk(BIOS_ERR, "Haswell-EP JEDEC initialization incomplete\n");
 			return false;
 		}
@@ -876,7 +912,7 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 			if (CONFIG(HASWELL_EP_DIAGNOSTICS) && (plan.channel_mask & (1u << ch)))
 				training_debug_apply(DBG_RX, ch, &feedback[ch], csr[ch], NULL);
 		unsigned int rx_channels;
-		if (!hswep_ddrio_calibrate_rx(&training, mr[5], &rx_channels))
+		if (!hswep_ddrio_calibrate_rx(&training, mrs[first][5], &rx_channels))
 			die("Haswell-EP RX transaction failed; reinitialize IMC\n");
 		if (!hswep_ddrio_select_clocks(feedback, plan.channel_mask)) {
 			printk(BIOS_ERR, "Haswell-EP clock selection failed\n");
@@ -899,14 +935,14 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 			target != HSWEP_ROWS &&
 			rx_channels == plan.channel_mask &&
 			hswep_prepare_training_cache(slots, &inventory, &caps, cpu_id, capid4,
-						     plan.channel_mask, mr);
+						     plan.channel_mask, mrs);
 		enum hswep_cache_status cache = cacheable && !force_training ?
 			hswep_restore_training(&training) : CACHE_MISS;
 		replayed = cache != CACHE_MISS;
 		if (cache == CACHE_FAILED)
 			return false;
 		if (!replayed) {
-			if (!full_training(&training, &plan, mr, rx_channels, trace))
+			if (!full_training(&training, &plan, mrs, rx_channels, trace))
 				return false;
 			if (cacheable)
 				hswep_capture_training(&training);
@@ -937,7 +973,7 @@ bool hswep_initialize_memory(struct hswep_trace_plan *trace, enum hswep_memory_t
 			hswep_diag_ddr_trained((void *)HSWEP_ECAM_FN(bus, 30, 1),
 						&caps, uncore.lo, rdimm);
 		if (target == HSWEP_ROWS && (!CONFIG(HASWELL_EP_SPPR_NATIVE) ||
-		    (caps.capid6 & BIT(29)) || !hswep_diag_save_rows(&training, mr))) {
+		    (caps.capid6 & BIT(29)) || !hswep_diag_save_rows(&training, mrs))) {
 			hswep_abort_memory();
 			return false;
 		}

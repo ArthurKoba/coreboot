@@ -9,29 +9,35 @@
 #include "raminit_internal.h"
 #include "romstage.h"
 
+struct hswep_mca_record hswep_read_mca(unsigned int bank)
+{
+	msr_t status = rdmsr(IA32_MC_STATUS(bank));
+
+	if (!mca_valid(status))
+		return (struct hswep_mca_record){ 0 };
+	return (struct hswep_mca_record) {
+		.status = status.raw,
+		.addr = mca_addrv(status) ? msr_read(IA32_MC_ADDR(bank)) : 0,
+		.misc = mca_miscv(status) ? msr_read(IA32_MC_MISC(bank)) : 0,
+	};
+}
+
 /* Warm RESET can retain records across boots. Snapshot before SPD and
  * compare every valid field, without acknowledging any machine checks.
  * Destructive diagnostics still require a completely clean starting point. */
 bool hswep_check_mca(enum hswep_mca_check mode)
 {
-	static struct mca_record {
-		uint64_t status, addr, misc;
-	} before[MCA_BANKS_MASK];
+	static struct hswep_mca_record before[MCA_BANKS_MASK];
 	const unsigned int banks = mca_get_bank_count();
 	bool clean = true;
 
 	for (unsigned int bank = 0; bank < banks; bank++) {
-		msr_t status = rdmsr(IA32_MC_STATUS(bank));
-		if (!mca_valid(status)) {
+		struct hswep_mca_record record = hswep_read_mca(bank);
+		if (!record.status) {
 			if (mode == HSWEP_MCA_SNAPSHOT)
 				before[bank].status = 0;
 			continue;
 		}
-		struct mca_record record = {
-			.status = status.raw,
-			.addr = mca_addrv(status) ? msr_read(IA32_MC_ADDR(bank)) : 0,
-			.misc = mca_miscv(status) ? msr_read(IA32_MC_MISC(bank)) : 0,
-		};
 		if (mode == HSWEP_MCA_DELTA && before[bank].status == record.status &&
 		    before[bank].addr == record.addr && before[bank].misc == record.misc)
 			continue;
@@ -41,8 +47,8 @@ bool hswep_check_mca(enum hswep_mca_check mode)
 		else
 			clean = false;
 		printk(prior ? BIOS_WARNING : BIOS_ERR,
-		       "%s MC%u_STATUS=%08x%08x addr=%llx misc=%llx\n",
-		       prior ? "MCA before SPD" : "ECC", bank, status.hi, status.lo,
+		       "%s MC%u_STATUS=%016llx addr=%llx misc=%llx\n",
+		       prior ? "MCA before SPD" : "ECC", bank, (unsigned long long)record.status,
 		       (unsigned long long)record.addr, (unsigned long long)record.misc);
 	}
 	return clean;

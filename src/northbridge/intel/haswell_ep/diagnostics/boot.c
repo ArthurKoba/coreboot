@@ -37,7 +37,7 @@ void hswep_early_diag_row_status(void)
 	}
 }
 
-bool hswep_diag_save_rows(const struct hswep_rcven_config *training, const uint32_t mr[7])
+bool hswep_diag_save_rows(const struct hswep_rcven_config *training, const uint32_t mrs[HSWEP_CHANNELS][7])
 {
 	row_session = (struct hswep_row_session){ .training = *training };
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
@@ -49,7 +49,7 @@ bool hswep_diag_save_rows(const struct hswep_rcven_config *training, const uint3
 			return false;
 		for (unsigned int rank = 0; rank < d->ranks; rank++) {
 			struct hswep_ppr_caps *p = &row_session.caps[ch][rank];
-			p->status = hswep_read_ppr_caps(training, ch, rank, mr, p);
+			p->status = hswep_read_ppr_caps(training, ch, rank, mrs[ch], p);
 			if (p->status == MPR_UNSAFE)
 				return false;
 		}
@@ -57,7 +57,11 @@ bool hswep_diag_save_rows(const struct hswep_rcven_config *training, const uint3
 	/* Geometry expires on return. Row commands rebind each cached RCD. */
 	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
 		row_session.training.channel[ch].ddrio.rcd = NULL;
+	const uint32_t *mr = mrs[__builtin_ctz(training->channel_mask)];
 	row_session.mr0 = mr[0];
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++)
+		row_session.mr2[ch] = mrs[ch][2];
+	row_session.mr3 = mr[3];
 	row_session.mr4 = mr[4];
 	return true;
 }
@@ -190,8 +194,214 @@ bool hswep_early_diag_sppr_window_open(void)
 }
 
 #if CONFIG(HASWELL_EP_SPPR_NATIVE)
+static bool dq_leased;
+static struct stopwatch dq_deadline;
+static struct {
+	struct mono_time last;
+	unsigned int hz, duty, period, on, phase, bursts;
+	bool driven;
+} pulse;
+
+/* Gate complete IOSAV transfers, never change the memory PLL. Account
+ * for time spent handling UART without issuing missed bursts in a row. */
+static bool dq_in_window(void)
+{
+	if (!pulse.period)
+		return true;
+	struct mono_time now;
+
+	timer_monotonic_get(&now);
+	pulse.phase += mono_time_diff_microseconds(&pulse.last, &now);
+	pulse.last = now;
+	if (pulse.phase >= pulse.period) {
+		pulse.phase %= pulse.period;
+		pulse.driven = false;
+	}
+	if (pulse.phase >= pulse.on)
+		return false;
+	if (!pulse.driven)
+		pulse.bursts++;
+	pulse.driven = true;
+	return true;
+}
+
+void hswep_early_diag_dq_keep(void)
+{
+	if (dq_leased)
+		stopwatch_init_msecs_expire(&dq_deadline, 5000);
+}
+
+void hswep_early_diag_dq_status(void)
+{
+	const struct hswep_dq_status state = hswep_dq_state();
+
+	printk(BIOS_INFO, "DQ-LOOP state=%s ch=%u rank=%u mask=%05x cycles=%u "
+	       "r0=%05x r1=%05x n0=%u n1=%u leased=%u hz=%u duty=%u bursts=%u\n",
+	       state.mask ? "active" : "off", state.channel, state.rank, state.mask,
+	       state.cycles, state.masks[0], state.masks[1], state.transfers[0],
+	       state.transfers[1], dq_leased, pulse.hz, pulse.duty, pulse.bursts);
+}
+
+static void dq_error(enum hswep_row_status status)
+{
+	if (status == ROW_UNSAFE) {
+		hswep_abort_memory();
+		early_stage = HSWEP_DIAG_FAILED;
+	}
+	printk(BIOS_ERR, "DQ-ERROR %s\n", status == ROW_CONTROL_FAILED ? "mask" :
+	       status == ROW_INVALID ? "target" : status == ROW_UNSAFE ? "reset" : "io");
+}
+
+bool hswep_early_diag_dq_poll(void)
+{
+	if (dq_leased && stopwatch_expired(&dq_deadline)) {
+		dq_leased = false;
+		enum hswep_row_status stopped = hswep_dq_stop();
+
+		if (stopped != ROW_CLEAN)
+			dq_error(stopped);
+		hswep_early_diag_dq_status();
+		printk(BIOS_INFO, "EARLY DIAG stage=%s\n", hswep_early_diag_stage_name(early_stage));
+		return false;
+	}
+	if (dq_leased && !dq_in_window())
+		return true;
+	enum hswep_row_status status = hswep_dq_poll();
+
+	if (status == ROW_TRACED)
+		return true;
+	dq_leased = false;
+	if (status != ROW_CLEAN) {
+		dq_error(status);
+		hswep_early_diag_dq_status();
+		printk(BIOS_INFO, "EARLY DIAG stage=%s\n", hswep_early_diag_stage_name(early_stage));
+	}
+	return false;
+}
+
+/* Return ownership to the menu before any other hardware operation. */
+bool hswep_early_diag_dq_command(enum hswep_early_diag_command command, const char *text)
+{
+	if (command == HSWEP_DIAG_STATUS || command == HSWEP_DIAG_HELP ||
+	    command == HSWEP_DIAG_PING || command == HSWEP_DIAG_INVALID)
+		return false;
+	dq_leased = false;
+	memset(&pulse, 0, sizeof(pulse));
+	bool active = hswep_dq_state().mask != 0;
+	enum hswep_row_status status = hswep_dq_stop();
+
+	if (status != ROW_CLEAN) {
+		dq_error(status);
+		return true;
+	}
+	if (command == HSWEP_DIAG_DQ_SET) {
+		struct hswep_dq_request req;
+
+		if (!hswep_early_diag_sppr_window_open() || !hswep_dq_parse_set(text, &req)) {
+			dq_error(ROW_INVALID);
+			return true;
+		}
+		status = hswep_dq_select(&row_session, hswep_spd_inventory(),
+					 req.channel, req.masks);
+		if (status == ROW_TRACED) {
+			pulse.hz = req.hz;
+			pulse.duty = req.duty;
+			if (req.hz) {
+				pulse.period = (1000000 + req.hz / 2) / req.hz;
+				pulse.on = pulse.period * req.duty / 100;
+			}
+			timer_monotonic_get(&pulse.last);
+			dq_leased = true;
+			hswep_early_diag_dq_keep();
+		} else {
+			dq_error(status);
+		}
+		return true;
+	}
+	if (command == HSWEP_DIAG_DQ_LOOP) {
+		uint32_t target;
+
+		if (!hswep_early_diag_sppr_window_open() || !hswep_dq_parse(text, &target)) {
+			dq_error(ROW_INVALID);
+			return true;
+		}
+		status = hswep_dq_start(&row_session, hswep_spd_inventory(), target >> 28,
+					(target >> 20) & 1, target & 0x3ffff);
+		if (status != ROW_TRACED)
+			dq_error(status);
+		return true;
+	}
+	if (command == HSWEP_DIAG_DQ_STOP)
+		return true;
+	if (active)
+		hswep_early_diag_dq_status();
+	return false;
+}
+
+/* MPR reads verify IOSAV and rank selection after CPU ownership. Do not
+ * carry a previous row failure over a CPU test or lose occupied spares. */
+static bool verify_row_session(void)
+{
+	struct hswep_rcven_config cfg = row_session.training;
+
+	row_session.candidate = 0;
+	if (!cfg.channel_mask)
+		return false;
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+		if (!(cfg.channel_mask & BIT(ch)))
+			continue;
+		unsigned int seg, addr;
+		const struct hswep_spd_endpoint *ep = hswep_diag_slot(ch, 0, &seg, &addr);
+		const uint32_t mr[7] = { [2] = row_session.mr2[ch], [3] = row_session.mr3 };
+		struct hswep_ddrio_feedback_config *d = &cfg.channel[ch].ddrio;
+
+		if (!ep || !d->ranks || d->ranks > ARRAY_SIZE(row_session.caps[ch]))
+			return false;
+		d->rcd = ep->dimm.rcd.valid ? &ep->dimm.rcd : NULL;
+		for (unsigned int rank = 0; rank < d->ranks; rank++) {
+			struct hswep_ppr_caps caps = { 0 };
+			const struct hswep_ppr_caps *old = &row_session.caps[ch][rank];
+			enum mpr_status status = hswep_read_ppr_caps(&cfg, ch, rank, mr, &caps);
+
+			printk(BIOS_INFO, "IMC return CH%u rank%u MPR=%u valid=%05x\n",
+			       ch, rank, status, caps.valid);
+			if (status != MPR_COMPLETE || !caps.valid || caps.valid != old->valid ||
+			    caps.soft != old->soft || caps.hard != old->hard)
+				return false;
+		}
+	}
+	return true;
+}
+
+/* One training plan per CAR session. A reset always restores the full inventory. */
+static unsigned int selected_channels;
+
+unsigned int hswep_diag_channel_mask(void)
+{
+	return selected_channels;
+}
+
+void hswep_early_diag_isolate(struct hswep_trace_plan *trace, unsigned int ch)
+{
+	if (!CONFIG(HASWELL_EP_MEMORY_SERVICE) || early_stage != HSWEP_DIAG_MEMORY ||
+	    hswep_map_phase() != MAP_NONE || cbmem_online() || ch >= HSWEP_CHANNELS)
+		return;
+	selected_channels = 1u << ch;
+	hswep_early_diag_rows(trace);
+}
+
 void hswep_early_diag_rows(struct hswep_trace_plan *trace)
 {
+	if (CONFIG(HASWELL_EP_MEMORY_SERVICE) && early_stage == HSWEP_DIAG_ECC) {
+		if (hswep_resume_training() && verify_row_session()) {
+			early_stage = HSWEP_DIAG_ROWS;
+		} else {
+			hswep_abort_memory();
+			early_stage = HSWEP_DIAG_FAILED;
+			printk(BIOS_ERR, "IMC return to IOSAV failed\n");
+		}
+		return;
+	}
 	if (early_stage != HSWEP_DIAG_MEMORY || hswep_map_phase() != MAP_NONE || cbmem_online()) {
 		printk(BIOS_INFO, "EARLY DIAG invalid phase for row-mode\n");
 		return;
@@ -202,7 +412,13 @@ void hswep_early_diag_rows(struct hswep_trace_plan *trace)
 
 void hswep_early_diag_row(const char *args, enum hswep_early_diag_command command)
 {
-	const bool repair = command == HSWEP_DIAG_SOFT_PPR;
+	enum hswep_row_op op = ROW_TEST;
+	if (command == HSWEP_DIAG_SOFT_PPR)
+		op = ROW_REPAIR;
+	else if (command == HSWEP_DIAG_SPPR_A5)
+		op = ROW_SPPR_A5;
+	else if (command == HSWEP_DIAG_DQ_TRACE)
+		op = ROW_DQ_TRACE;
 	const bool scan = command == HSWEP_DIAG_ROW_SCAN;
 	static const char *const names[] = {
 		[ROW_CLEAN] = "clean", [ROW_CANDIDATE] = "candidate", [ROW_UNSTABLE] = "unstable",
@@ -210,12 +426,14 @@ void hswep_early_diag_row(const char *args, enum hswep_early_diag_command comman
 		[ROW_INVALID] = "invalid", [ROW_MISMATCH] = "mismatch", [ROW_VERIFIED] = "verified",
 		[ROW_FAILED] = "failed", [ROW_IO_ERROR] = "io-error",
 		[ROW_UNSAFE] = "reset-required", [ROW_OCCUPIED] = "occupied",
+		[ROW_TRACED] = "traced", [ROW_NORMAL_WRITE] = "ordinary-write",
+		[ROW_INCONCLUSIVE] = "inconclusive", [ROW_CONTROL_FAILED] = "control-failed",
 	};
 	struct hswep_sppr_request request;
 	struct hswep_row_result result;
 	char target[HSWEP_SPPR_LAB_ARG_LEN + 1] = "00000000000";
 
-	memcpy(target, args, repair ? 11 : 9);
+	memcpy(target, args, op == ROW_TEST ? 9 : 11);
 	if (!hswep_early_diag_sppr_window_open() ||
 	    !hswep_sppr_lab_parse(target, 11, &request)) {
 		printk(BIOS_INFO, "EARLY DIAG invalid row target or phase\n");
@@ -229,7 +447,7 @@ void hswep_early_diag_row(const char *args, enum hswep_early_diag_command comman
 					&result, &checked);
 	} else {
 		status = hswep_row_run(&row_session, hswep_spd_inventory(), &request,
-				       repair, &result);
+				       op, &result);
 		checked = result.checked;
 	}
 	if (status == ROW_UNSAFE) {
@@ -240,6 +458,12 @@ void hswep_early_diag_row(const char *args, enum hswep_early_diag_command comman
 		for (unsigned int i = 0; i < 4; i++)
 			target[8 - i] = "0123456789abcdef"[(request.address.row >> (4 * i)) & 15];
 	}
+	if (op == ROW_SPPR_A5)
+		printk(BIOS_INFO, "MRS target=%s mr2-changed=%05x mr2-restored=%05x\n",
+		       target, result.mr2_changed, result.mr2_restored);
+	if (op == ROW_SPPR_A5 || op == ROW_DQ_TRACE)
+		printk(BIOS_INFO, "DQ target=%s control=%05x changed=%05x select-errors=%05x\n",
+		       target, result.control, result.changed, result.select_errors);
 	target[9] = '\0';
 	printk(BIOS_INFO, "ROW target=%s status=%s first=%05x repeat=%05x adjacent=%05x "
 	       "after=%05x soft=%u issued=%s checked=%u\n", target, names[status],

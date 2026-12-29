@@ -31,9 +31,17 @@ config X99Z_V500_EARLY_DIAG_MENU
 	  memory, ECC and CBMEM stages, continue boot or submit a one-boot
 	  training plan. Leave disabled for automatic boot.
 
+config X99Z_V500_MEMORY_SERVICE
+	bool "Dedicated UART memory diagnostics without OS boot"
+	depends on X99Z_V500_EARLY_DIAG_MENU && HASWELL_EP_SPPR_NATIVE && PAYLOAD_NONE
+	select HASWELL_EP_MEMORY_SERVICE
+	help
+	  Keep the board in CAR and accept EEPROM requests before training.
+	  Prepare DRAM on demand for row diagnostics or a memory test.
+
 config X99Z_V500_PAUSE_BEFORE_POSTCAR
 	bool "Run through CBMEM and wait for continue before PostCAR"
-	depends on X99Z_V500_EARLY_DIAG_MENU
+	depends on X99Z_V500_EARLY_DIAG_MENU && !X99Z_V500_MEMORY_SERVICE
 	default n
 	help
 	  Step the diagnostic menu through memory training, ECC initialization

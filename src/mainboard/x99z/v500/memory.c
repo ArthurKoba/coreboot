@@ -4,6 +4,16 @@
 
 /* The two DDR4 connectors are wired to address 54h on separate
  * segments. Preserve the physical channel number with either one empty. */
+static unsigned int ddr4_channel(unsigned int segment)
+{
+	return 2 * segment + 1;
+}
+
+bool mainboard_spd_selected(unsigned int mask, unsigned int segment, unsigned int slave)
+{
+	return segment < 2 && slave == 4 && (mask & (1u << ddr4_channel(segment)));
+}
+
 bool mainboard_get_dimm_slots(const struct hswep_spd_inventory *inv,
 	struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL])
 {
@@ -19,11 +29,11 @@ bool mainboard_get_dimm_slots(const struct hswep_spd_inventory *inv,
 	unsigned int populated = 0;
 	for (unsigned int seg = 0; seg < 2; seg++) {
 		const struct hswep_spd_endpoint *ep = &inv->endpoint[seg][4];
-		if (ep->result == HSWEP_SMBUS_NO_RESPONSE)
+		if (ep->excluded || ep->result == HSWEP_SMBUS_NO_RESPONSE)
 			continue;
 		if (ep->result != HSWEP_SMBUS_OK || !ep->valid || !ep->geometry_valid)
 			return false;
-		slots[2 * seg + 1][0] = (struct hswep_dimm_slot) {
+		slots[ddr4_channel(seg)][0] = (struct hswep_dimm_slot) {
 			.state = HSWEP_SLOT_POPULATED, .dimm = &ep->dimm,
 		};
 		populated++;
@@ -32,41 +42,17 @@ bool mainboard_get_dimm_slots(const struct hswep_spd_inventory *inv,
 }
 
 /* Initial 1DPC settings. Final ODT and Vref require training. */
-bool mainboard_ddr4_policy(
-	const struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL],
-	unsigned int mts, struct hswep_ddr4_policy *policy)
+static struct hswep_ddr4_policy dimm_policy(const struct dimm_attr_ddr4_st *d,
+					     unsigned int mts)
 {
-	const struct dimm_attr_ddr4_st *first = NULL;
-	if (!slots || !policy)
-		return false;
-	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
-		for (unsigned int slot = 0; slot < HSWEP_SLOTS_PER_CHANNEL; slot++) {
-			const struct hswep_dimm_slot *s = &slots[ch][slot];
-			if (s->state != HSWEP_SLOT_POPULATED)
-				continue;
-			const struct dimm_attr_ddr4_st *d = s->dimm;
-			if (!(ch & 1) || slot || !d || !hswep_training_profile_supported(d))
-				return false;
-			/* The controller shares mode registers and a training loop. */
-			if (first && (d->dimm_type != first->dimm_type ||
-				      d->ranks != first->ranks ||
-				      d->sdram_width != first->sdram_width ||
-				      d->ecc_extension != first->ecc_extension))
-				return false;
-			first = d;
-		}
-	}
-	if (!first)
-		return false;
-
 	/* AAX99018, FFDEB090: 1DPC slot 0 uses 0x09 (1R) or 0x8c (2R)
 	 * for each populated rank across all supported speed bins.
 	 */
-	const bool dual = first->ranks == 2;
-	const bool tuned_1rx8 = !dual && first->sdram_width == 1 && !first->ecc_extension;
+	const bool dual = d->ranks == 2;
+	const bool tuned_1rx8 = !dual && d->sdram_width == 1 && !d->ecc_extension;
 	const unsigned int vref = dual ? 74 : (tuned_1rx8 ? 75 : 71);
-	*policy = (struct hswep_ddr4_policy) {
-		.x4 = first->sdram_width == 0,
+	return (struct hswep_ddr4_policy) {
+		.x4 = d->sdram_width == 0,
 		.rtt_nom = dual ? DDR4_MR1_RTT_NOM_RZQ_1 : DDR4_MR1_RTT_NOM_RZQ_4,
 		.drive = DDR4_MR1_ODIMP_RZQ_7,
 		.rtt_wr = dual ? DDR4_MR2_RTT_WR_RZQ_1 : DDR4_MR2_RTT_WR_OFF,
@@ -78,5 +64,34 @@ bool mainboard_ddr4_policy(
 		 * The measured stable region spans -6 to -2 PI steps. */
 		.read_dqs_offset = tuned_1rx8 && mts == 2666 ? -4 : 0,
 	};
-	return true;
+}
+
+bool mainboard_ddr4_policy(
+	const struct hswep_dimm_slot slots[HSWEP_CHANNELS][HSWEP_SLOTS_PER_CHANNEL],
+	unsigned int mts, struct hswep_ddr4_policy policy[HSWEP_CHANNELS])
+{
+	const struct dimm_attr_ddr4_st *first = NULL;
+
+	if (!slots || !policy)
+		return false;
+	for (unsigned int ch = 0; ch < HSWEP_CHANNELS; ch++) {
+		for (unsigned int slot = 0; slot < HSWEP_SLOTS_PER_CHANNEL; slot++) {
+			const struct hswep_dimm_slot *s = &slots[ch][slot];
+			const struct dimm_attr_ddr4_st *d = s->dimm;
+
+			if (s->state != HSWEP_SLOT_POPULATED)
+				continue;
+			if (!(ch & 1) || slot || !d || !hswep_training_profile_supported(d))
+				return false;
+			/* RDIMM termination, chip selects and Vref are per channel. */
+			if (first && (d->dimm_type != first->dimm_type ||
+				      (!d->rcd.valid && d->ranks != first->ranks) ||
+				      d->sdram_width != first->sdram_width ||
+				      d->ecc_extension != first->ecc_extension))
+				return false;
+			first = d;
+			policy[ch] = dimm_policy(d, mts);
+		}
+	}
+	return first != NULL;
 }
